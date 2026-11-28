@@ -220,6 +220,9 @@ function dashboardFor(state, viewer, workflow, person, client = "") {
 // Who may screen in a portfolio. Profiles made before roles existed screen their one portfolio (or all). Profiles with an explicit role list screen only where they hold the screener role.
 // A profile made before role lists existed screens, unless a manager gave it QC or medical review and no screener role: those are what the person is for.
 const legacyScreens = (state, p) => { const mem = (state.memberships || []).filter(m => m.email === p.email); return !mem.some(m => m.role === "qc" || m.role === "medical_reviewer") || mem.some(m => m.role === "screener"); };
+const canReceiveInitialAllocation = (state, p) => p.active && (Array.isArray(p.roles)
+  ? p.roles.includes("screener")
+  : p.role === "reviewer" && legacyScreens(state, p));
 const isScreenerFor = (state, p, portfolio) => {
   if (!p.active || p.role !== "reviewer") return false; const pf = String(portfolio || "").toLowerCase();
   if (!p.roles) return legacyScreens(state, p) && (!p.portfolio || p.portfolio.toLowerCase() === pf);
@@ -6275,7 +6278,7 @@ async function apiCore(request, env, path) {
       // Numbered within each client: every client card starts at 1.
       const seq = {}; rows.forEach(r => { r.no = (seq[r.client] = (seq[r.client] || 0) + 1); });
       const awayIn = p => Boolean(p.awayFrom && from && to && p.awayFrom <= to && (!p.awayUntil || p.awayUntil >= from)), awayAll = p => Boolean(p.awayFrom && from && to && p.awayFrom <= from && (!p.awayUntil || p.awayUntil >= to));
-      const people = state.profiles.filter(p => p.active).map(p => ({ email:p.email, name:p.name || p.email, capacity:Number(p.capacity) > 0 ? Number(p.capacity) : null, away:awayAll(p) ? "week" : awayIn(p) ? "part" : "", de:(state.memberships || []).some(m => m.email === p.email && m.role === "screener") || (!(state.memberships || []).some(m => m.email === p.email && (m.role === "qc" || m.role === "medical_reviewer")) && (p.role === "reviewer" || state.assignments.some(a => a.reviewer === p.email))), qc:(state.memberships || []).some(m => m.email === p.email && m.role === "qc"), mr:(state.memberships || []).some(m => m.email === p.email && m.role === "medical_reviewer") }));
+      const people = state.profiles.filter(p => p.active).map(p => ({ email:p.email, name:p.name || p.email, capacity:Number(p.capacity) > 0 ? Number(p.capacity) : null, away:awayAll(p) ? "week" : awayIn(p) ? "part" : "", de:canReceiveInitialAllocation(state, p), qc:(state.memberships || []).some(m => m.email === p.email && m.role === "qc"), mr:(state.memberships || []).some(m => m.email === p.email && m.role === "medical_reviewer") }));
       // How many articles each person holds, as DE and as QC, in the same IRD dates (whatever the Articles filter), in total and per client.
       const load = teamLoad(state, from, to);
       return json({ from, to, rows, people, teams:state.allocTeams || [], load, clients:(state.clients || []).map(c => ({ id:c.id, name:c.name })) });
@@ -6288,6 +6291,7 @@ async function apiCore(request, env, path) {
       if (!ids.length) return json({ error:"A range has no articles." }, 400);
       if (!g.de && !g.qc) return json({ error:"Choose a DE or a QC for every range." }, 400);
       if (!active(g.de) || !active(g.qc)) return json({ error:"Choose active team members." }, 400);
+      if (g.de && !state.profiles.some(p => p.email === g.de && canReceiveInitialAllocation(state, p))) return json({ error:"Choose a user with the DE role for initial allocation. Use Reassign work to move existing assignments." }, 400);
       if (g.de && g.de === g.qc) return json({ error:"The DE and the QC of a range must be different people." }, 400);
       for (const id of ids) { if (seen.has(id)) return json({ error:"Ranges overlap: an article is in two ranges." }, 400); seen.add(id); }
     }
@@ -10896,7 +10900,8 @@ function alcAutoPlan(rows,teams,people,load){
 }
 function alcDraw(){
   const box=$("alcbox"),r=alcState.out;if(!box||!r)return;
-  const pn=e=>((r.people.find(p=>p.email===e)||{}).name||e||""),teams=r.teams||[];
+  const pn=e=>((r.people.find(p=>p.email===e)||{}).name||e||""),savedTeams=r.teams||[];
+  const teams=savedTeams.filter(t=>r.people.some(p=>p.email===t.de&&p.de));
   const opt=(list,v,ph)=>'<option value="">'+ph+'</option>'+list.map(p=>'<option value="'+esc(p.email)+'"'+(p.email===v?" selected":"")+'>'+esc(p.name)+'</option>').join("");
   const des=r.people.filter(p=>p.de),qcs=r.people.filter(p=>p.qc).length?r.people.filter(p=>p.qc):r.people;
   const byC={};r.rows.forEach(x=>(byC[x.client]||=[]).push(x));const names=Object.keys(byC).sort();
@@ -10972,8 +10977,8 @@ function alcDraw(){
     if(t.dataset.alcplango){t.disabled=true;try{await api("allocation-apply",{groups:alcState.plan.map(p=>({label:p.client+" No. "+p.start+" to "+p.end,de:p.team.de,qc:p.team.qc,ids:p.ids}))}).then(res=>{message("Allocated "+res.moved+" articles between "+teams.length+" teams"+(res.skipped.length?"; skipped "+res.skipped.length:"")+".");if(res.skipped.length)alert("Skipped: "+res.skipped.slice(0,10).map(x=>(x.pmid?"PMID "+x.pmid:x.id)+" ("+x.why+")").join(", "));});await loadAllocation();}catch(e){alert(e.message);t.disabled=false;}return;}
     if(t.dataset.alcteamadd){alcState.teamDraft={de:"",qc:"",mr:""};return alcDraw();}
     if(t.dataset.alcteamcancel){alcState.teamDraft=null;return alcDraw();}
-    if(t.dataset.alcteamsave){const d=alcState.teamDraft;if(!d.de){alert("Choose the DE.");return;}return saveTeams(teams.concat([{de:d.de,qc:d.qc,mr:d.mr}]));}
-    if(t.dataset.alcteamdel){if(!confirm("Remove Team "+(Number(t.dataset.alcteamdel)+1)+"? Articles already allocated stay with their DE and QC."))return;return saveTeams(teams.filter((x,i)=>i!==Number(t.dataset.alcteamdel)));}
+    if(t.dataset.alcteamsave){const d=alcState.teamDraft;if(!d.de){alert("Choose the DE.");return;}return saveTeams(savedTeams.concat([{de:d.de,qc:d.qc,mr:d.mr}]));}
+    if(t.dataset.alcteamdel){if(!confirm("Remove Team "+(Number(t.dataset.alcteamdel)+1)+"? Articles already allocated stay with their DE and QC."))return;return saveTeams(savedTeams.filter(t=>t!==teams[Number(t.dataset.alcteamdel)]));}
     const ci=Number(t.dataset.alccustom??t.dataset.alcshow??t.dataset.c),c=names[ci];
     if(t.dataset.alccustom!==undefined){alcState.custom[c]=!alcState.custom[c];return alcDraw();}
     if(t.dataset.alcshow!==undefined){alcState.open[c]=!alcState.open[c];return alcDraw();}
