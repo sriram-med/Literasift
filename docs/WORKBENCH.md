@@ -776,3 +776,7 @@ In the Screen citation window, **Previous / Next** buttons and the **Left / Righ
 
 - When an article is **Excluded**, the Screen citation window shows a "Rejected article list" card: it states the article is in the client's Word file for that IRD week (DE comment first, QC comment just below), with **Download Word** and **Open in Screened**.
 - Previous / Next, the arrow keys, the position counter and **Save & next** are the same window for every role, so they work for DE, QC, medical reviewer and manager from any list that has Open buttons (My Queue, My Desk, All Assignments). The Screened cards also got an **Open** button, so QC, medical reviewers and managers can step through the rejected or safety-present list article by article.
+
+## Country of the adverse event, highlighted in screening
+
+Every role sees it in the Screen citation window (a highlighted bar under the title: green when the patient's country is stated in the abstract, amber when it is inferred from the first author's affiliation or the journal, red "Not found" with a hint to check the full text), as a badge on every Screened card, and in the Word export as a highlighted "Country of the event" line under each article.
