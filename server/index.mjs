@@ -302,17 +302,44 @@ async function tickSynchrony() {
 }
 setTimeout(tickSynchrony,15000);
 setInterval(tickSynchrony,60000);
-// Daily consistent backup of the SQLite store with an integrity check; the newest 14 are kept.
+// Daily consistent backup of the SQLite store with an integrity check; the newest 14 are kept. Each backup is then opened as a copy and checked
+// (checksum, integrity, object count), and the result is recorded for the Settings page, so a backup that cannot be restored is noticed.
+async function testBackup(file) {
+  const { readFileSync, existsSync } = await import("node:fs"), { DatabaseSync } = await import("node:sqlite"), { createHash } = await import("node:crypto");
+  const at = new Date().toISOString();
+  try {
+    const expected = existsSync(file + ".sha256") ? readFileSync(file + ".sha256", "utf8").trim() : "", actual = createHash("sha256").update(readFileSync(file)).digest("hex");
+    if (expected && expected !== actual) return { at, ok: false, reason: "checksum does not match" };
+    const db = new DatabaseSync(file, { readOnly: true });
+    try { const ok = Object.values(db.prepare("PRAGMA integrity_check").get())[0] === "ok", objects = db.prepare("SELECT COUNT(*) AS n FROM objects").get().n, state = db.prepare("SELECT COUNT(*) AS n FROM objects WHERE key = ?").get("bench.json").n;
+      return { at, ok: ok && state === 1, objects, reason: ok ? (state === 1 ? "" : "the app data is missing from the backup") : "integrity check failed" }; }
+    finally { db.close(); }
+  } catch (error) { return { at, ok: false, reason: String(error.message || error).slice(0, 200) }; }
+}
+async function backupStatus(extra = {}) {
+  const { readdirSync, statSync, existsSync } = await import("node:fs"), dir = dataDir + "/backups";
+  const files = existsSync(dir) ? readdirSync(dir).filter(n => /^state-.*\.db$/.test(n)).sort().reverse().map(n => ({ name: n, bytes: statSync(dir + "/" + n).size, at: statSync(dir + "/" + n).mtime.toISOString() })) : [];
+  const prev = await bucket.get("system/backup-status.json").then(r => r ? r.json() : {}).catch(() => ({}));
+  const status = { ...prev, store: useSqlite ? "sqlite" : "files", dir, files: files.slice(0, 14), ...extra, updatedAt: new Date().toISOString() };
+  await bucket.put("system/backup-status.json", JSON.stringify(status), { httpMetadata: { contentType: "application/json" } });
+  return status;
+}
 async function backupDaily() {
-  if (!useSqlite) return;
+  if (!useSqlite) { await backupStatus({ note: "File store: backups are made by deploy/enable-backups.sh into /var/backups/literasift." }).catch(() => {}); return; }
   const { readdirSync, unlinkSync } = await import("node:fs");
   const check = bucket.check();
-  if (!check.ok) { console.error("SQLITE INTEGRITY CHECK FAILED"); return; }
-  const done = bucket.backup(dataDir + "/backups/state-" + new Date().toISOString().slice(0, 10) + ".db");
+  if (!check.ok) { console.error("SQLITE INTEGRITY CHECK FAILED"); await backupStatus({ last: { at: new Date().toISOString(), ok: false, reason: "integrity check of the live database failed" } }); return; }
+  const done = bucket.backup(dataDir + "/backups/state-" + new Date(Date.now() + 19800000).toISOString().slice(0, 10) + ".db");
   const old = readdirSync(dataDir + "/backups").filter(n => /^state-.*\.db$/.test(n)).sort().slice(0, -14);
   for (const name of old) for (const f of [name, name + ".sha256"]) try { unlinkSync(dataDir + "/backups/" + f); } catch { /* already gone */ }
   console.log("Backup written: " + done.destination + " (" + done.bytes + " bytes, " + check.objects + " objects)");
+  const test = await testBackup(done.destination);
+  await backupStatus({ last: { at: new Date().toISOString(), ok: true, file: done.destination.split("/").pop(), bytes: done.bytes, sha256: done.sha256, objects: check.objects }, test });
+  return done;
 }
+// The Settings page can ask for a backup now, or for the newest backup to be tested again.
+env.BACKUP_NOW = async () => { await backupDaily(); return backupStatus(); };
+env.BACKUP_TEST = async () => { const st = await backupStatus(); const f = (st.files || [])[0]; if (!f) return backupStatus({ test: { at: new Date().toISOString(), ok: false, reason: "no backup yet" } }); return backupStatus({ test: { ...(await testBackup(dataDir + "/backups/" + f.name)), file: f.name } }); };
 setTimeout(() => backupDaily().catch(err => console.error("Backup:", err.message)), 90000);
 setInterval(() => backupDaily().catch(err => console.error("Backup:", err.message)), 24 * 3600000);
 // Verify the whole audit chain every day and record the result, so tampering is noticed without anyone having to look.

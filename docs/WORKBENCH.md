@@ -704,3 +704,14 @@ Every time shown in the app, and in its exports, is India time (IST, UTC+05:30) 
 - version history and the Settings cards.
 
 "Today", "this week" and the date ranges also follow the India date, so between midnight and 05:30 the app no longer uses yesterday's date. Times are still stored in UTC. Case signature text shows the IST time with the stored UTC time beside it, and the audit CSV has both columns: "Time (IST)" and "Time (UTC, as stored)".
+
+## Backups (Settings → Backups, managers)
+
+- Every day the server copies the whole database (with a checksum). It then opens the copy on its own as a **restore test**: the checksum matches, the integrity check passes, and the app data is present. The newest 14 copies are kept.
+- The card shows:
+  - the latest backup (time in IST, size and number of records; red if it is more than 30 hours old);
+  - the latest restore test;
+  - the files kept.
+- **Back up now** and **Test the latest backup** do the same on demand. Both are recorded in the audit trail.
+- On a file-store deployment, backups come from `deploy/enable-backups.sh` and the card says so.
+- Copy backups off the server now and then.
