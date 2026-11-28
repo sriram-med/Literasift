@@ -157,7 +157,11 @@ async function handler(req, res) {
   const signedIn = Boolean(session) && Object.hasOwn(users, session.email) && Boolean(users[session.email].hash) && (users[session.email].v || 0) === session.v;
   const email = signedIn ? session.email : "";
   const service = bearer && (path === "/api/scheduled" || path === "/mcp");
-  if (!signedIn && !service) {
+  // Client portal: a read-only page reached by a long random link, without signing in. Only this exact shape passes, GET only, at most 60 views
+  // per address in 15 minutes. The app checks the link against its stored hash and shows only that client's week.
+  const portal = (req.method === "GET" || req.method === "HEAD") && /^\/portal\/[A-Za-z0-9_-]{43}(\/word)?$/.test(path);
+  if (portal && !signedIn) { if (blocked("portal-" + ip, 60)) return send(res, 429, "Too many requests. Try again later.", { "Content-Type": "text/plain; charset=utf-8" }); fail("portal-" + ip); }
+  if (!signedIn && !service && !portal) {
     if (path.startsWith("/api/") || path.startsWith("/host/") || path === "/mcp") return reply(res, 401, { error: "Sign-in required." });
     return send(res, 303, "", { Location: "/login" });
   }
