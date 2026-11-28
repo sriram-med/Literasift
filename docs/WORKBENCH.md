@@ -767,3 +767,7 @@ The manager's "Overview" tab is gone. **This Week** is the single home screen: t
 ## Dismiss all PubMed alerts
 
 The missed-article panel (Search & Pull → PubMed alerts) has a **Dismiss all (n)** button when more than one alert is listed. It asks for one reason, clears every alert the person may see (a manager: all; others: their own clients), and writes one audit entry with the counts.
+
+## Screening: move through the list without closing
+
+In the Screen citation window, **Previous / Next** buttons and the **Left / Right arrow keys** open the neighbouring article from the list the screener clicked in (the queue as filtered). The header shows the position and what is left ("3 of 100 · 97 left"). **Save & next** saves the disposition and opens the next article. Arrow keys do nothing while typing in a note or choosing in a list. Also fixed oversized headings in the disposition and "Patients, drugs and events" cards.
