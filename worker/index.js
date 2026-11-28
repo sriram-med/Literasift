@@ -3440,6 +3440,28 @@ function myPortfolios(state, viewer) {
   return (!prof?.portfolio && !ms.length) || ms.some(m => m.portfolio === "*") ? all : mine;
 }
 const designatedOwner = (state, portfolio, molecule, key, exclude = "") => { const e = watchFor(state, portfolio, molecule || "")?.[key], today = day(), p = e && state.profiles.find(x => x.email === e && x.active); return !p || e === exclude || (p.awayFrom && p.awayFrom <= today && (!p.awayUntil || p.awayUntil >= today)) ? "" : e; };
+// ---- Assigned people. A DE sends work only to their assigned QC; QC sends only to the assigned medical reviewer or back to the owning DE.
+// Assigned QC, most specific first: the QC set for that item when it was allocated, the QC of the DE's team (Allocation), the molecule's QC owner,
+// then the least busy QC. Never the DE themself. The medical reviewer follows the QC's team the same way.
+const activeEmail = (state, e) => Boolean(e) && state.profiles.some(p => p.email === e && p.active);
+const teamOfDe = (state, de) => (state.allocTeams || []).find(t => t.de === de);
+const teamOfQc = (state, qc) => (state.allocTeams || []).find(t => t.qc === qc);
+function assignedQcFor(state, de, portfolio, molecule, explicit) {
+  if (explicit && explicit !== de && activeEmail(state, explicit)) return explicit;
+  const t = teamOfDe(state, de); if (t?.qc && t.qc !== de && activeEmail(state, t.qc)) return t.qc;
+  return pickRole(state, portfolio, "qc", de, molecule);
+}
+function assignedMedicalFor(state, hint, portfolio, molecule, exclude, explicit) {
+  if (explicit && explicit !== exclude && activeEmail(state, explicit)) return explicit;
+  const t = (state.allocTeams || []).find(x => (hint?.qc && x.qc === hint.qc) || (hint?.de && x.de === hint.de));
+  if (t?.mr && t.mr !== exclude && activeEmail(state, t.mr)) return t.mr;
+  return pickMedical(state, portfolio, exclude, molecule);
+}
+// The DE who owns an article or case: where a send-back goes.
+function owningDe(state, kind, x) {
+  if (kind === "case") return x.screener || state.assignments.find(a => a.id === x.provenance?.assignmentId || (a.pmid === x.pmid && a.portfolio === x.portfolio))?.reviewer || "";
+  return x.reviewer || x.disposition?.by || "";
+}
 function pickRole(state, portfolio, role, exclude = "", molecule = "") {
   const chosen = designatedOwner(state, portfolio, molecule, role === "qc" ? "qcOwner" : role === "medical_reviewer" ? "medicalOwner" : "owner", exclude); if (chosen) return chosen;
   const today = day(), away = p => p.awayFrom && p.awayFrom <= today && (!p.awayUntil || p.awayUntil >= today);
@@ -3450,12 +3472,15 @@ function pickRole(state, portfolio, role, exclude = "", molecule = "") {
 function pickArticleQc(state, item) {
   // A QC chosen by the manager in Allocation comes first, if that person is active and is not the screener.
   if (item.qcPlanned && item.qcPlanned !== item.reviewer && state.profiles.some(p => p.email === item.qcPlanned && p.active)) return item.qcPlanned;
+  const tq = teamOfDe(state, item.reviewer)?.qc; if (tq && tq !== item.reviewer && activeEmail(state, tq)) return tq;
   const chosen = designatedOwner(state, item.portfolio, (item.molecules || [])[0] || "", "qcOwner", item.reviewer); if (chosen) return chosen;
   const pool = state.profiles.filter(p => p.active && p.email !== item.reviewer && rolesIn(state,p.email,item.portfolio).has("qc"));
   const load = p => state.assignments.filter(a => a.qc?.reviewer === p.email && a.qc.status === "pending").length;
   return pool.map(p => ({ p, n:load(p) })).sort((a,b) => a.n-b.n || a.p.email.localeCompare(b.p.email))[0]?.p.email || "";
 }
-function pickMedical(state, portfolio, exclude = "", molecule = "") {
+function pickMedical(state, portfolio, exclude = "", molecule = "", hint = null) {
+  const team = hint && (state.allocTeams || []).find(t => (hint.qc && t.qc === hint.qc) || (hint.de && t.de === hint.de));
+  if (team?.mr && team.mr !== exclude && activeEmail(state, team.mr)) return team.mr;
   const chosen = designatedOwner(state, portfolio, molecule, "medicalOwner", exclude); if (chosen) return chosen;
   const today = day(), away = p => p.awayFrom && p.awayFrom <= today && (!p.awayUntil || p.awayUntil >= today);
   const pool = state.profiles.filter(p => p.active && p.email !== exclude && !away(p) && (state.memberships || []).some(m => m.email === p.email && m.role === "medical_reviewer" && (m.portfolio === "*" || m.portfolio === portfolio)));
@@ -5336,7 +5361,7 @@ async function screenSynchrony(env, state, limit) {
       item.disposition = { value:"potential_icsr", reason:"", note, by:"system", at, evidence:evidenceRef(article) };
       item.status = needsQc ? "Awaiting QC" : "Complete";
       if (needsQc) item.qc = { status:"pending", reviewer, requestedAt:at, rounds:0, reason:"all potential ICSRs are checked" };
-      else item.medicalReviewer = pickMedical(fresh,item.portfolio,item.reviewer,(item.molecules || [])[0] || "") || undefined;
+      else item.medicalReviewer = pickMedical(fresh,item.portfolio,item.reviewer,(item.molecules || [])[0] || "", { de:item.reviewer }) || undefined;
       delete item.stage;
       delete item.routedToMedical;
       return { patients:result.patients.length, qc:needsQc };
@@ -5956,13 +5981,15 @@ async function apiCore(request, env, path) {
   const manager = viewer?.role === "manager";
   if (!viewer && !service) return json({ error:"Your account needs a Literature Bench profile." }, 403);
   if (request.method === "GET" && path === "/api/state") {
+    const nameOf = e => e && activeEmail(state, e) ? { email:e, name:state.profiles.find(p => p.email === e)?.name || e } : null;
+    const routing = { qc:nameOf(teamOfDe(state, email)?.qc), medical:nameOf(teamOfQc(state, email)?.mr) };
     const archivedArticles = archivedList(state, viewer), myPf = myPortfolios(state, viewer);
     const missedAlerts = (state.missedAlerts || []).filter(x => manager || state.watches.some(w => w.client === x.client && myPf.includes(w.portfolio))).map(x => ({ ...x, clientName:(state.clients || []).find(c => c.id === x.client)?.name || "" }));
     const byPmid = new Map(); for (const x of state.assignments) { if (!byPmid.has(x.pmid)) byPmid.set(x.pmid, []); byPmid.get(x.pmid).push(x); }
     const assignments = state.assignments.filter(a => !a.archived && mayAccess(state, viewer, a)).map(a => ({ ...((byPmid.get(a.pmid) || []).length > 1 ? { others:sameArticleElsewhere(state, a, byPmid) } : {}), ...a, ird:irdOf(state, a), wdLeft:a.dueAt ? workingDaysBetween(day(), a.dueAt, timelines(state)) : null, ...(a.synchrony ? { synchrony:{ status:a.synchrony.status, mode:a.synchrony.mode, at:a.synchrony.at, issues:a.synchrony.issues, patients:a.synchrony.patients, created:a.synchrony.created, ai:a.synchrony.ai, shadowCount:a.synchrony.shadowCount, error:a.synchrony.error } } : {}), ...scoreArticle(state.articles[a.pmid], a.molecules), ...(!a.disposition ? { suggest:suggestDecision(state.articles[a.pmid], a.molecules) } : {}), client:clientIdFor(state, a), ...((a.molecules || []).length > 1 ? { countedUnder:primaryMolecule(a.molecules), overlap:overlapOf(state, clientIdFor(state, a)) } : {}) }));
     return json({ viewer, clients:(state.clients || []).map(c => ({ ...c, portal:c.portal ? { createdAt:c.portal.createdAt, expires:c.portal.expires, views:c.portal.views || 0, lastView:c.portal.lastView || "" } : undefined, molecules:state.watches.filter(w => w.client === c.id).map(w => ({ portfolio:w.portfolio, molecule:w.molecule || "", ...(w.overlap ? { overlap:w.overlap } : {}) })) })), library:manager ? libraryLayout(state) : (() => { const ok = new Set(state.assignments.filter(a => mayAccess(state, viewer, a)).map(a => a.pmid)); return libraryLayout(state).filter(e => ok.has(e.pmid)); })(),
       cases:await Promise.all((state.cases || []).filter(c => caseVisible(state, viewer, c)).map(async c => { const a = localAssessment(c.data); return { ...c, evidenceReviewPending:caseEvidenceDelta(state, c).changes.length>0, canEdit:canEditCase(state, viewer, c), signature_intact:await signatureIntact("case", c, state.articles[c.pmid]), assessment:{ valid:a.validity.valid_icsr, missing:a.validity.missing, score:a.qc.score, ready:a.qc.ready_for_medical_review } }; })),
-      archivedArticles, missedAlerts, missedCheck:state.missedCheck || null, dictionaries:manager ? (state.dictionaries || {}) : {}, memberships:manager ? (state.memberships || []) : [], meddraInfo:state.meddra || null, stages:STAGE_LABEL, caseMeta:Object.fromEntries((state.cases || []).filter(c => caseVisible(state, viewer, c)).map(c => [c.id, { timeline:caseTimeline(state, c), clinical:clinicalSummary(c), triage:triageFor(state, c), ird:caseIrd(state, c), stageDue:caseStageDue(state, c), wdLeft:(() => { const d = caseStageDue(state, c); return d ? workingDaysBetween(day(), d, timelines(state)) : null; })(), client:watchFor(state, c.portfolio, c.molecule || "")?.client || "" }])), assignmentStages:Object.fromEntries(state.assignments.filter(a => mayAccess(state, viewer, a)).map(a => [a.id, stageOf(a)])), caseFolders:state.caseFolders || [], standardTags:STANDARD_TAGS, archiveReasons:ARCHIVE_REASONS, deletedCases:manager ? (state.deletedCases || []).slice(-200) : [], viewerRoles:[...new Set([...(state.memberships || []).filter(m => m.email === viewer?.email).map(m => m.role), ...(state.profiles.find(p => p.email === viewer?.email && p.role === "reviewer" && !p.roles && legacyScreens(state, p)) ? ["screener"] : [])])],
+      routing, archivedArticles, missedAlerts, missedCheck:state.missedCheck || null, dictionaries:manager ? (state.dictionaries || {}) : {}, memberships:manager ? (state.memberships || []) : [], meddraInfo:state.meddra || null, stages:STAGE_LABEL, caseMeta:Object.fromEntries((state.cases || []).filter(c => caseVisible(state, viewer, c)).map(c => [c.id, { timeline:caseTimeline(state, c), clinical:clinicalSummary(c), triage:triageFor(state, c), ird:caseIrd(state, c), stageDue:caseStageDue(state, c), wdLeft:(() => { const d = caseStageDue(state, c); return d ? workingDaysBetween(day(), d, timelines(state)) : null; })(), client:watchFor(state, c.portfolio, c.molecule || "")?.client || "" }])), assignmentStages:Object.fromEntries(state.assignments.filter(a => mayAccess(state, viewer, a)).map(a => [a.id, stageOf(a)])), caseFolders:state.caseFolders || [], standardTags:STANDARD_TAGS, archiveReasons:ARCHIVE_REASONS, deletedCases:manager ? (state.deletedCases || []).slice(-200) : [], viewerRoles:[...new Set([...(state.memberships || []).filter(m => m.email === viewer?.email).map(m => m.role), ...(state.profiles.find(p => p.email === viewer?.email && p.role === "reviewer" && !p.roles && legacyScreens(state, p)) ? ["screener"] : [])])],
       monitoring:monitoringCounts(state, viewer),
       series:seriesSummary((state.cases || []).filter(c => caseVisible(state, viewer, c) && !c.archived)), config:{ syncAiAuthorizedText:manager && state.settings?.syncAiAuthorizedText === true, timelines:timelines(state), myPortfolios:myPortfolios(state, viewer), syncAutoScreen:state.settings?.syncAutoScreen !== false, syncActivePortfolios:state.settings?.syncActivePortfolios || [], syncMode:syncMode(state), syncAiPortfolios:manager ? (state.settings?.syncAiPortfolios || []) : [], automation:{ submit:state.settings?.automation?.submit !== false, auto:state.settings?.automation?.auto !== false, smpc:state.settings?.automation?.smpc !== false, ai:state.settings?.automation?.ai === true }, ai:(() => { const c = aiConfig(env, state); return { available:c.enabled && c.hasKey && c.monthlyTokens > 0, paused:c.paused, ...(manager ? { enabled:state.settings?.ai?.enabled === true, model:c.model, monthlyTokens:c.monthlyTokens, perCaseTokens:c.perCaseTokens, hasKey:c.hasKey, keySource:c.keySource, used:aiUsed(state), month:aiMonth() } : {}) }; })(), retrievalKeys:{ core:Boolean(env.CORE_API_KEY || state.settings?.coreApiKey), springer:Boolean(env.SPRINGER_API_KEY || state.settings?.springerApiKey), wiley:Boolean(env.WILEY_TDM_TOKEN || state.settings?.wileyTdmToken), elsevier:Boolean(env.ELSEVIER_API_KEY || state.settings?.elsevierApiKey), elsevierInst:Boolean(env.ELSEVIER_INSTTOKEN || state.settings?.elsevierInsttoken) }, sender:{ org:state.settings?.senderOrg || "", name:state.settings?.senderName || "", email:state.settings?.senderEmail || "", phone:state.settings?.senderPhone || "", country:state.settings?.senderCountry || "", type:state.settings?.senderType || "" }, whoUmc:WHO_UMC, ageGroups:AGE_GROUPS, proxyPrefix:state.settings?.proxyPrefix || "", autoIcsr:state.settings?.autoIcsr !== false, qcAllExcluded:state.settings?.qcAllExcluded !== false, irdWeekday:irdWeekday(state), countDefault:state.settings?.countDefault === "publication" ? "publication" : "alerts", qcCodes:QC_CODES, overlapDefault:state.settings?.overlapDefault === "once" ? "once" : "each", autoArchiveRejected:state.settings?.autoArchiveRejected !== false, autoAssignCases:state.settings?.autoAssignCases !== false, e2b:{ sender:state.settings?.senderId || "", receiver:state.settings?.receiverId || "" }, esign:{ approvers:state.settings?.esignApprovers || "manager", fourEyes:state.settings?.esignFourEyes === true, reauth:Boolean(env.HOST_ACCOUNTS) }, ime:await loadIme(env).then(v => v?.info?.count ? { loaded:true, ...v.info } : { loaded:false }), imePromotions:manager ? state.settings?.imePromotions || [] : [], ma:state.settings?.marketAuth || [], countries:COUNTRIES.map(c => c[0]), caseStatuses, pvNexus:{ url:manager ? state.settings?.pvNexusUrl || "" : "", urlFromEnv:Boolean(env.PV_NEXUS_URL), tokenSet:Boolean(env.PV_NEXUS_TOKEN || state.settings?.pvNexusToken), configured:Boolean(env.PV_NEXUS_URL || state.settings?.pvNexusUrl) }, ncbi:{ email:state.settings?.ncbiEmail || "", emailFromEnv:Boolean(env.NCBI_EMAIL), keySet:Boolean(env.NCBI_API_KEY || state.settings?.ncbiApiKey), keyFromEnv:Boolean(env.NCBI_API_KEY) }, sources:sourceRegistry, libraryPath:env.LIBRARY_PATH || "", storeRestricted:state.settings?.storeRestricted !== false, grobid:Boolean(env.GROBID_URL), terms:safetyTerms, accounts:Boolean(env.HOST_ACCOUNTS), screenshots:Boolean(env.SCREENSHOT_FN || (env.SCREENSHOT_ENDPOINT && env.SCREENSHOT_TOKEN)), unpaywall:Boolean(env.UNPAYWALL_EMAIL || state.settings?.unpaywallEmail), unpaywallFromEnv:Boolean(env.UNPAYWALL_EMAIL),
       unpaywallEmail:manager ? state.settings?.unpaywallEmail || "" : "" },
@@ -6193,11 +6220,13 @@ async function apiCore(request, env, path) {
   if (path === "/api/alloc-teams" && viewer) {
     // Teams: saved DE + QC pairs the weekly allocation shares articles between.
     if (viewer.role !== "manager") return json({ error:"Manager access required." }, 403);
-    const list = (Array.isArray(body.teams) ? body.teams : []).slice(0, 20).map(t => ({ id:String(t.id || crypto.randomUUID()).slice(0, 40), de:String(t.de || ""), qc:String(t.qc || "") }));
+    const list = (Array.isArray(body.teams) ? body.teams : []).slice(0, 20).map(t => ({ id:String(t.id || crypto.randomUUID()).slice(0, 40), de:String(t.de || ""), qc:String(t.qc || ""), mr:String(t.mr || "") }));
     for (const t of list) {
       if (!t.de || !state.profiles.some(p => p.email === t.de && p.active)) return json({ error:"Every team needs an active DE." }, 400);
       if (t.qc && !state.profiles.some(p => p.email === t.qc && p.active)) return json({ error:"Choose an active QC." }, 400);
       if (t.qc && t.qc === t.de) return json({ error:"A team's DE and QC must be different people." }, 400);
+      if (t.mr && !state.profiles.some(p => p.email === t.mr && p.active)) return json({ error:"Choose an active medical reviewer." }, 400);
+      if (t.mr && (t.mr === t.de || t.mr === t.qc)) return json({ error:"The medical reviewer must be a different person from the DE and the QC." }, 400);
     }
     if (new Set(list.map(t => t.de)).size !== list.length) return json({ error:"Each DE can be in one team only." }, 400);
     await write(env, data => { data.allocTeams = list; });
@@ -6416,6 +6445,15 @@ async function apiCore(request, env, path) {
       if (a.qc?.status === "pending") add("qcWaiting"); if (a.qc?.status === "approved") add("qcAgreed"); if (a.qc?.status === "returned") add("sentBack");
       if (a.archived) add("archived");
     }
+    // Needs a manager: sent back three times or more, or waiting with someone who is away.
+    const today0 = day(), awayNow = e => { const p = state.profiles.find(x => x.email === e); return Boolean(p?.awayFrom && p.awayFrom <= today0 && (!p.awayUntil || p.awayUntil >= today0)); }, pn = e => state.profiles.find(p => p.email === e)?.name || e || "";
+    const attention = [];
+    for (const a of state.assignments || []) { if (a.archived) continue; const st = stageOf(a); if (st === "closed") continue; const t = state.articles?.[a.pmid]?.title || "";
+      if ((a.qc?.rounds || 0) >= 3) attention.push({ kind:"assignment", id:a.id, ref:"PMID " + a.pmid, title:t, role:"qc", why:"Sent back " + a.qc.rounds + " times", who:pn(a.reviewer) + " / " + pn(a.qc?.reviewer) });
+      else if (st === "qc" && awayNow(a.qc?.reviewer)) attention.push({ kind:"assignment", id:a.id, ref:"PMID " + a.pmid, title:t, role:"qc", why:"QC away: " + pn(a.qc.reviewer), who:pn(a.qc.reviewer) });
+      else if (st === "screening" && !a.disposition && awayNow(a.reviewer)) attention.push({ kind:"assignment", id:a.id, ref:"PMID " + a.pmid, title:t, role:"de", why:"DE away: " + pn(a.reviewer), who:pn(a.reviewer) });
+      else if (st === "medical_review" && awayNow(a.medicalReviewer)) attention.push({ kind:"assignment", id:a.id, ref:"PMID " + a.pmid, title:t, role:"medical", why:"Medical reviewer away: " + pn(a.medicalReviewer), who:pn(a.medicalReviewer) }); }
+    for (const c of state.cases || []) { if (c.archived || caseClosed(c) || !awayNow(c.assignee)) continue; const st = c.stage || "medical_review"; attention.push({ kind:"case", id:c.id, ref:c.number, title:state.articles?.[c.pmid]?.title || "", role:st === "qc" ? "qc" : st === "screening" ? "de" : "medical", why:"Holder away: " + pn(c.assignee), who:pn(c.assignee) }); }
     const missed = (state.missedAlerts || []).reduce((n, x) => n + x.pmids.length, 0);
     // Same article for several clients this week, and whether their decisions agree.
     const groups = new Map(); for (const a of state.assignments || []) { const ird = irdOf(state, a); if (ird < wk.from || ird > wk.to) continue; if (!groups.has(a.pmid)) groups.set(a.pmid, []); groups.get(a.pmid).push(a); }
@@ -6428,7 +6466,7 @@ async function apiCore(request, env, path) {
     const docs = (state.screenedDocs || []).filter(d => String(new Date(Date.parse(d.at) + 5.5 * 3600000).toISOString()).slice(0, 10) >= wk.from && String(new Date(Date.parse(d.at) + 5.5 * 3600000).toISOString()).slice(0, 10) <= wk.to);
     return json({ week:off, from:wk.from, to:wk.to, totals:tot, clients:Object.entries(per).map(([name, v]) => ({ name, ...v })).sort((a, b) => b.open - a.open || b.pulled - a.pulled || a.name.localeCompare(b.name)),
       teams:state.allocTeams || [], load:teamLoad(state, wk.from, wk.to), people:state.profiles.filter(p => p.active).map(p => ({ email:p.email, name:p.name || p.email })),
-      missed, missedCheck:state.missedCheck || null, shared, retractions, docs:{ sent:docs.length, done:docs.filter(d => d.status === "reviewed").length }, lastPull:(state.runs || []).map(r => r.time).filter(Boolean).sort().pop() || "" });
+      missed, attention:attention.slice(0, 40), missedCheck:state.missedCheck || null, shared, retractions, docs:{ sent:docs.length, done:docs.filter(d => d.status === "reviewed").length }, lastPull:(state.runs || []).map(r => r.time).filter(Boolean).sort().pop() || "" });
   }
   if (path === "/api/qc-stats" && viewer) {
     // QC accuracy: per DE, how many of their decisions QC checked, agreed with and sent back, the codes for the send-backs, and the reasons that were sent back most.
@@ -6518,6 +6556,56 @@ async function apiCore(request, env, path) {
       (a.history ||= []).push({ status:a.status, note:"IRD set to the batch day: " + ird + (a.ird ? " (was " + a.ird + ")" : ""), by:email, at }); a.ird = ird; a.dueAt = screenDueFor(data, a); n++; } });
     await audit(env, { by:email, action:"ird.reapplied", target:n + " articles", detail:{ client:only || "all", weekday:irdWeekday(state) === 1 ? "Monday" : "Sunday" } });
     return json({ ok:true, changed:n });
+  }
+  if (path === "/api/reassign-work" && viewer) {
+    // Managers only. Moves work to another person at any open stage: the DE, the QC or the medical reviewer. Comments, flags and history stay with the item.
+    // By ids (kind + ids + role) or for everything a person holds (from, optional role and client). preview:true only counts.
+    if (viewer.role !== "manager") return json({ error:"Manager access required." }, 403);
+    const role = ["de", "qc", "medical"].includes(body.role) ? body.role : "", to = String(body.to || "").trim().toLowerCase(), from = String(body.from || "").trim().toLowerCase(), reason = String(body.reason || "").trim(), at = new Date().toISOString();
+    if (!activeEmail(state, to)) return json({ error:"Choose an active person to move the work to." }, 400);
+    if (!body.preview && reason.length < 5) return json({ error:"Give a reason of at least 5 characters." }, 400);
+    const kind = body.kind === "case" ? "case" : "assignment", ids = new Set((Array.isArray(body.ids) ? body.ids : []).map(String));
+    if (!from && !ids.size) return json({ error:"Choose the items, or the person whose work moves." }, 400);
+    if (!from && !role) return json({ error:"Choose which role changes: DE, QC or medical reviewer." }, 400);
+    const cname = pf => (state.clients || []).find(c => c.id === (state.watches.find(w => w.portfolio === pf && w.client) || {}).client)?.name || pf;
+    const onlyClient = String(body.client || "");
+    const found = [];
+    const add = (k, x, r, why) => found.push({ kind:k, id:x.id, role:r, ref:k === "case" ? x.number : "PMID " + x.pmid, portfolio:x.portfolio, client:cname(x.portfolio), title:k === "case" ? (state.articles?.[x.pmid]?.title || "") : (state.articles?.[x.pmid]?.title || "") });
+    for (const a of state.assignments || []) { if (a.archived || (kind === "case" && !from) || (ids.size && !ids.has(a.id)) || (!from && kind !== "assignment")) continue; const st = stageOf(a); if (st === "closed") continue;
+      const roles = from ? ["de", "qc", "medical"].filter(r => !role || r === role) : [role];
+      for (const r of roles) { const holds = !from || (r === "de" ? a.reviewer === from : r === "qc" ? (st === "qc" && a.qc?.reviewer === from) || (st !== "qc" && a.qcPlanned === from) : st === "medical_review" && a.medicalReviewer === from);
+        if (holds) add("assignment", a, r); } }
+    for (const c of state.cases || []) { if (c.archived || caseClosed(c) || (kind === "assignment" && !from) || (ids.size && !ids.has(c.id)) || (!from && kind !== "case")) continue; const st = c.stage || "medical_review";
+      const roles = from ? ["de", "qc", "medical"].filter(r => !role || r === role) : [role];
+      for (const r of roles) { const holds = !from || (r === "de" ? c.screener === from || (st === "screening" && c.assignee === from) : r === "qc" ? (st === "qc" && c.assignee === from) || c.qcAssigned === from : (st === "medical_review" && c.assignee === from) || c.medicalAssigned === from);
+        if (holds) add("case", c, r); } }
+    const list = found.filter(f => !onlyClient || f.client === onlyClient), skipped = [], todo = [];
+    for (const f of list) {
+      const x = f.kind === "case" ? state.cases.find(c => c.id === f.id) : state.assignments.find(a => a.id === f.id);
+      if (f.kind === "case" && x.locked) { skipped.push({ ...f, why:"signed: reopen it first" }); continue; }
+      const rl = rolesIn(state, to, x.portfolio), de = owningDe(state, f.kind, x);
+      if (f.role === "qc" && !(rl.has("qc") || rl.has("manager"))) { skipped.push({ ...f, why:"the person is not a QC for this client" }); continue; }
+      if (f.role === "medical" && !(rl.has("medical_reviewer") || rl.has("manager"))) { skipped.push({ ...f, why:"the person is not a medical reviewer for this client" }); continue; }
+      if (f.role === "qc" && to === de) { skipped.push({ ...f, why:"the QC cannot be the DE" }); continue; }
+      if (f.role === "de" && (f.kind === "assignment" ? x.qc?.reviewer === to : x.assignee === to && (x.stage === "qc"))) { skipped.push({ ...f, why:"the DE cannot be the QC of the same item" }); continue; }
+      todo.push(f);
+    }
+    const sum = {}; for (const f of todo) { const k = f.role + "|" + f.client; sum[k] = (sum[k] || 0) + 1; }
+    if (body.preview === true) return json({ ok:true, preview:true, count:todo.length, skipped:skipped.slice(0, 50), by:Object.entries(sum).map(([k, n]) => ({ role:k.split("|")[0], client:k.split("|")[1], n })), items:todo.slice(0, 50) });
+    await write(env, data => {
+      for (const f of todo) {
+        const note = (r) => "Reassigned by " + email + ": " + r + " to " + to + " (" + reason.slice(0, 200) + ")";
+        if (f.kind === "case") { const c = data.cases.find(y => y.id === f.id), st = c.stage || "medical_review";
+          if (f.role === "de") { c.screener = to; if (st === "screening") { c.assignee = to; c.assignedAt = at; } }
+          else if (f.role === "qc") { if (st === "qc") { c.assignee = to; c.assignedAt = at; } else c.qcAssigned = to; }
+          else { if (st === "medical_review") { c.assignee = to; c.assignedAt = at; } else c.medicalAssigned = to; }
+          c.updatedAt = at; (c.history ||= []).push({ at, by:email, action:note(f.role === "de" ? "DE" : f.role === "qc" ? "QC" : "medical reviewer") }); }
+        else { const a = data.assignments.find(y => y.id === f.id), st = stageOf(a);
+          if (f.role === "de") a.reviewer = to; else if (f.role === "qc") { if (a.qc?.status === "pending") a.qc.reviewer = to; a.qcPlanned = to; } else a.medicalReviewer = to;
+          (a.history ||= []).push({ status:a.status, note:note(f.role === "de" ? "DE" : f.role === "qc" ? "QC" : "medical reviewer"), by:email, at }); }
+      } });
+    await audit(env, { by:email, action:"work.reassigned", target:todo.length + " item" + (todo.length === 1 ? "" : "s"), detail:{ from:from || "", to, role:role || "all", client:onlyClient || "all", reason:reason.slice(0, 300), skipped:skipped.length } });
+    return json({ ok:true, moved:todo.length, skipped:skipped.slice(0, 50) });
   }
   if (path === "/api/dashboard" && viewer) {
     const wf = ["screening", "qc", "medical"].includes(body.workflow) ? body.workflow : "screening", mgr = viewer.role === "manager";
@@ -7328,7 +7416,7 @@ async function apiCore(request, env, path) {
       if (!canEditCase(state, viewer, c)) return json({ error:"Only the person doing the data entry can submit it." }, 403);
       const a = localAssessment(normalizeCase(c.data)), problems = [...a.validity.missing.map(m => "Missing: " + m), ...a.qc.findings.filter(f => f.severity === "critical" || f.severity === "major").map(f => f.title), ...synchronyChecks(state,c).filter(f=>f.severity==="major"&&f.field==="source").map(f=>f.text)];
       if (problems.length) return json({ error:"Finish the data entry first: " + problems.slice(0, 6).join("; ") + ".", problems }, 409);
-      const next = pickRole(state, c.portfolio, "qc", email, c.molecule || ""); if (!next) return json({ error:"No QC reviewer is set up. A manager must add one in Team." }, 409);
+      const next = assignedQcFor(state, email, c.portfolio, c.molecule || "", c.qcAssigned); if (!next) return json({ error:"No QC is assigned to you. A manager must set your team in Allocation or add a QC in Team." }, 409);
       // Flagged fields QC returned: record which ones changed, and rebuild a narrative nobody edited so it follows the corrected fields.
       let recheck = null;
       if ((c.qc?.flags || []).some(f => f.status === "open")) { const nd = normalizeCase(c.data), flags = c.qc.flags.map(f => ({ ...f, status:f.status === "open" ? (getCasePath(nd, f.path) !== f.was ? "fixed" : "unchanged") : f.status })); recheck = { fixed:flags.filter(f => f.status === "fixed").length, unchanged:flags.filter(f => f.status === "unchanged").length, flags }; }
@@ -7343,7 +7431,7 @@ async function apiCore(request, env, path) {
     const flagPaths = (Array.isArray(body.fields) ? body.fields : []).slice(0, 30).map(f => ({ path:String(f?.path || ""), reason:String(f?.reason || "").trim().slice(0, 300) })).filter(f => QC_PATH.test(f.path));
     if (decision === "return" && note.length < 5 && !flagPaths.length) return json({ error:"Say what the screener must fix (at least 5 characters), or flag the fields.", }, 400);
     if (flagPaths.some(f => f.reason.length < 3)) return json({ error:"Give a reason for every flagged field." }, 400);
-    const target = decision === "approve" ? pickRole(state, c.portfolio, "medical_reviewer", email, c.molecule || "") : (c.screener || state.assignments.find(x => x.id === c.provenance?.assignmentId || (x.pmid === c.pmid && x.portfolio === c.portfolio))?.reviewer || c.createdBy || ""), tp = state.profiles.find(p => p.email === target && p.active);
+    const target = decision === "approve" ? assignedMedicalFor(state, { qc:email }, c.portfolio, c.molecule || "", email, c.medicalAssigned) : (c.screener || state.assignments.find(x => x.id === c.provenance?.assignmentId || (x.pmid === c.pmid && x.portfolio === c.portfolio))?.reviewer || c.createdBy || ""), tp = state.profiles.find(p => p.email === target && p.active);
     if (!tp) return json({ error:decision === "approve" ? "No medical reviewer is set up. A manager must add one in Team." : "The screener is no longer active; route the case to someone with Route." }, 409);
     await write(env, data => { const x = data.cases.find(y => y.id === c.id); x.stage = decision === "approve" ? "medical_review" : "screening"; x.assignee = target; x.assignedAt = at; x.status = "Draft"; const q = x.qc ||= {}; q.status = decision === "approve" ? "approved" : "returned"; q.by = email; q.at = at; q.note = note; q.rounds = (q.rounds || 0) + (decision === "return" ? 1 : 0); refreshDue(data, x); x.updatedAt = at;
       if (decision === "return") { const nd = normalizeCase(x.data); q.flags = flagPaths.map(f => ({ path:f.path, reason:f.reason, was:getCasePath(nd, f.path), status:"open", by:email, at })); } else q.flags = (q.flags || []).map(f => ({ ...f, status:f.status === "open" ? "accepted" : f.status }));
@@ -7381,16 +7469,33 @@ async function apiCore(request, env, path) {
   if (path === "/api/route" && viewer) {
     const stage = String(body.stage || ""), to = String(body.to || "").trim().toLowerCase(), reason = String(body.reason || "").trim(), ids = new Set((Array.isArray(body.ids) ? body.ids : []).map(String)), at = new Date().toISOString();
     if (!STAGES.includes(stage)) return json({ error:"Choose a stage: " + STAGES.join(", ") + "." }, 400);
-    if (stage !== "closed" && !state.profiles.some(p => p.email === to && p.active)) return json({ error:"Choose an active person to route to." }, 400);
     if (reason.length < 5) return json({ error:"Give a reason of at least 5 characters." }, 400);
     const kind = body.kind === "case" ? "case" : "assignment", holds = x => kind === "case" ? x.assignee === email : (x.qc?.reviewer === email || x.medicalReviewer === email), may = x => isPortfolioManager(state, viewer, x.portfolio) || rolesIn(state, email, x.portfolio).has("medical_reviewer") || holds(x);
     const pool = kind === "case" ? (state.cases || []).filter(c => ids.has(c.id) && caseVisible(state, viewer, c)) : state.assignments.filter(a => ids.has(a.id) && mayAccess(state, viewer, a));
     if (!pool.length) return json({ error:"Choose at least one item." }, 400);
     if (pool.some(x => !may(x))) return json({ error:"You can route only work that is currently with you (managers and medical reviewers can route any)." }, 403);
     if (kind === "assignment" && stage === "qc" && pool.some(a => !a.disposition)) return json({ error:"There is no disposition to send to QC yet." }, 409);
+    // Who each item goes to. A manager chooses the person. Everyone else sends only to the assigned person: a DE to their QC; QC to the assigned
+    // medical reviewer or back to the owning DE; a medical reviewer back to the DE or the QC. The person chosen on screen is ignored for them.
+    const targets = new Map();
+    for (const x of pool) {
+      if (isPortfolioManager(state, viewer, x.portfolio)) { if (stage !== "closed" && !activeEmail(state, to)) return json({ error:"Choose an active person to route to." }, 400); targets.set(x.id, to); continue; }
+      const now = kind === "case" ? (x.stage || "medical_review") : stageOf(x), mol = (kind === "case" ? x.molecule : (x.molecules || [])[0]) || "", de = owningDe(state, kind, x);
+      let t = "";
+      if (stage === "closed") { if (now !== "medical_review") return json({ error:"Only the medical review can close an item." }, 403); targets.set(x.id, ""); continue; }
+      if (now === "screening" && stage === "qc") t = assignedQcFor(state, email, x.portfolio, mol, x.qcAssigned || x.qcPlanned);
+      else if (now === "qc" && stage === "screening") t = de;
+      else if (now === "qc" && stage === "medical_review") t = assignedMedicalFor(state, { qc:email, de }, x.portfolio, mol, email, x.medicalAssigned);
+      else if (now === "medical_review" && stage === "screening") t = de;
+      else if (now === "medical_review" && stage === "qc") t = x.qc?.decidedBy || x.qc?.reviewer || assignedQcFor(state, de, x.portfolio, mol, x.qcPlanned);
+      else return json({ error:"From " + STAGE_LABEL[now] + " you can send work only " + (now === "screening" ? "to your assigned QC" : now === "qc" ? "back to the DE or on to the assigned medical reviewer" : "back to the DE or the QC") + "." }, 403);
+      if (!activeEmail(state, t)) return json({ error:(stage === "screening" ? "The DE is no longer active." : stage === "qc" ? "No QC is assigned." : "No medical reviewer is assigned.") + " A manager must set the team in Allocation or reassign it." }, 409);
+      targets.set(x.id, t);
+    }
     const moved = [];
     await write(env, data => {
       for (const x of pool) {
+        const to = targets.get(x.id) ?? "";
         const label = STAGE_LABEL[stage] + (stage === "closed" ? "" : " (" + to + ")");
         if (kind === "case") { const c = data.cases.find(y => y.id === x.id); if (c.locked) continue; const from = c.stage || "medical_review"; c.stage = stage; if (stage !== "closed") { c.assignee = to; c.assignedAt = at; } if (stage === "screening" || stage === "qc") { c.status = "Draft"; delete c.approval; if (c.data) delete c.data.approval; }
           refreshDue(data, c); c.updatedAt = at; (c.history ||= []).push({ at, by:email, action:"routed " + from + " to " + label + ": " + reason.slice(0, 200) }); moved.push(c.number + " " + from + " to " + label); continue; }
@@ -7642,7 +7747,7 @@ async function apiCore(request, env, path) {
         a.status = value === "full_text_needed" ? "Full text needed" : needsQc ? "Awaiting QC" : "Complete";
         a.qc = needsQc ? { status:"pending", reviewer:qcReviewer, requestedAt:at, rounds:(a.qc?.rounds || 0) + (a.qc?.status === "returned" ? 1 : 0), reason:value === "potential_icsr" ? "all potential ICSRs are checked" : allRejected ? "every rejection is re-checked by QC" : "sampled" } : undefined;
         delete a.stage; delete a.routedToMedical;
-        if (!needsQc && value === "potential_icsr") { a.medicalReviewer = pickMedical(data, a.portfolio, a.reviewer, (a.molecules || [])[0] || "") || a.medicalReviewer || undefined; a.history.push({ status:a.status, note:"Routed to medical review" + (a.medicalReviewer ? ": " + a.medicalReviewer : " (no medical reviewer available)"), by:"routing", at }); } });
+        if (!needsQc && value === "potential_icsr") { a.medicalReviewer = pickMedical(data, a.portfolio, a.reviewer, (a.molecules || [])[0] || "", { de:a.reviewer }) || a.medicalReviewer || undefined; a.history.push({ status:a.status, note:"Routed to medical review" + (a.medicalReviewer ? ": " + a.medicalReviewer : " (no medical reviewer available)"), by:"routing", at }); } });
       await audit(env, { by:email, action:"review.disposition", entityType:"Assignment", entityId:"PMID " + item.pmid, detail:{ portfolio:item.portfolio, value, reason, qc:needsQc ? (qcReviewer || "no QC reviewer available") : "not required" } });
       return json({ ok:true, qc:needsQc ? { reviewer:qcReviewer } : null });
     }
@@ -7658,7 +7763,7 @@ async function apiCore(request, env, path) {
         a.qc = { ...a.qc, status:decision === "approve" ? "approved" : "returned", decidedBy:email, decidedAt:at, note, ...(decision === "return" && code ? { code } : { code:undefined }), reviewer:a.qc.reviewer || email, evidence:evidenceRef(data.articles[a.pmid]) }; a.status = decision === "approve" ? "Complete" : "QC returned"; delete a.stage;
         // A rejection QC agrees with is finished work: it moves to the Archive (and can be restored from there).
         if (decision === "approve" && a.disposition?.value === "excluded" && data.settings?.autoArchiveRejected !== false) { a.archived = { at, by:"system", reason:"Rejection agreed by QC", qcBy:email }; a.history.push({ status:a.status, note:"Archived: rejection agreed by QC", by:"system", at }); }
-        if (decision === "approve" && a.disposition?.value === "potential_icsr") { a.medicalReviewer = pickMedical(data, a.portfolio, a.reviewer, (a.molecules || [])[0] || "") || a.medicalReviewer || undefined; a.history.push({ status:a.status, note:"Routed to medical review" + (a.medicalReviewer ? ": " + a.medicalReviewer : " (no medical reviewer available)"), by:"routing", at }); } });
+        if (decision === "approve" && a.disposition?.value === "potential_icsr") { a.medicalReviewer = pickMedical(data, a.portfolio, a.reviewer, (a.molecules || [])[0] || "", { qc:email, de:a.reviewer }) || a.medicalReviewer || undefined; a.history.push({ status:a.status, note:"Routed to medical review" + (a.medicalReviewer ? ": " + a.medicalReviewer : " (no medical reviewer available)"), by:"routing", at }); } });
       await audit(env, { by:email, action:"review.qc", entityType:"Assignment", entityId:"PMID " + item.pmid, detail:{ portfolio:item.portfolio, decision, note, screener:item.reviewer } });
       if (decision === "approve" && state.settings?.autoIcsr !== false) {
         const made = await write(env, data => icsrIntake(data, "system", a => syncModeFor(data, a.portfolio)!=="active" && a.id === item.id, 1));

@@ -22,13 +22,13 @@ test("an item moves screener -> QC -> medical reviewer on its own, and the medic
   const st = (await t.get(MEDICAL, "/api/state").then(r => r.json())); assert.equal(st.assignmentStages.a1, "medical_review");
 });
 
-test("a medical reviewer or manager re-routes any item to anybody at any stage, with a reason; nobody else can", async () => {
+test("a manager re-routes any item to anybody at any stage; a medical reviewer sends back only to the DE or the QC; both need a reason; nobody else can", async () => {
   const t = await setup(); await t.call(SCREENER, "/api/disposition", { id: "a1", value: "potential_icsr" }); await t.call(QC, "/api/qc-decision", { id: "a1", decision: "approve" });
   const route = (who, body) => t.call(who, "/api/route", { kind: "assignment", ids: ["a1"], ...body });
   assert.equal((await route(SCREENER, { stage: "qc", to: QC, reason: "I want QC again" })).status, 403, "a screener cannot route");
   assert.equal((await route(MEDICAL, { stage: "qc", to: QC, reason: "no" })).status, 400);
-  assert.equal((await route(MEDICAL, { stage: "qc", to: "nobody@example.org", reason: "Second QC look" })).status, 400);
-  assert.equal((await route(MEDICAL, { stage: "qc", to: QC, reason: "Second QC look needed" })).status, 200);
+  assert.equal((await route(MEDICAL, { stage: "medical_review", to: MEDICAL, reason: "Medical review again" })).status, 403, "a medical reviewer sends back to the DE or the QC only");
+  assert.equal((await route(MEDICAL, { stage: "qc", to: "nobody@example.org", reason: "Second QC look needed" })).status, 200, "the person on screen is ignored: it goes to the QC who approved");
   let a = (await t.state()).assignments[0]; assert.equal(worker.stageOf(a), "qc"); assert.equal(a.qc.reviewer, QC);
   assert.equal((await route(MANAGER, { stage: "screening", to: SCREENER2, reason: "Reporter evidence misread" })).status, 200);
   a = (await t.state()).assignments[0]; assert.equal(worker.stageOf(a), "screening"); assert.equal(a.reviewer, SCREENER2); assert.equal(a.status, "Pending");
