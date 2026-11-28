@@ -606,11 +606,11 @@ Every **Dashboard** (manager, DE, QC, medical reviewer) also has **Team counts (
   **Excel** downloads the same table to send with the weekly email.
 - Uploaded emails are kept (search, date sent, PMIDs), so later reconciliations use them. Every upload, pull and reconciliation is recorded in the audit trail.
 
-## Missed-article alarm (Dashboard)
+## Missed-article alarm (Search & Pull → PubMed alerts)
 
-- Once a day the scheduler searches **last week** (Monday to Sunday, India time) again, by date added to PubMed, for every molecule of every active client. Any article PubMed now has that the app does not hold is listed at the top of the Dashboard, by client and molecule, with its PMIDs.
+- Once a day the scheduler searches **last week** (Monday to Sunday, India time) again, by date added to PubMed, for every molecule of every active client. Any article PubMed now has that the app does not hold is listed at the top of **Search & Pull → PubMed alerts** (and the tab's subtitle shows how many are missed), by client and molecule, with its PMIDs. It is no longer on the Dashboard or This Week screens.
 - **Pull** brings those articles in. **Dismiss** clears the alert and asks for a reason for the audit trail. Managers can press **Check now** at any time.
-- DE and QC users see the alerts for the clients they work on. Pulls, dismissals and checks are recorded in the audit trail.
+- DE and QC users see the alerts for the clients they work on, on the same tab. Pulls, dismissals and checks are recorded in the audit trail.
 
 ## Suggested decisions and one-by-one screening (My Queue)
 

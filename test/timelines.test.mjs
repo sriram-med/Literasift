@@ -60,7 +60,7 @@ test("a manager moves one item's date; the change is recorded and the item sorts
 
 test("a QC checker and a medical reviewer get their own workflow dashboards with only their own work", async () => {
   const t = await makeEnv({ profiles: PROFILES, memberships: MEMBERS, watches: [{ portfolio: "Antivirals", molecule: "aciclovir", query: "q" }], articles: { 1: { id: "1", title: "Aciclovir rash", abstract: "x", authors: ["A"] } },
-    assignments: [{ id: "a1", pmid: "1", portfolio: "Antivirals", molecules: ["aciclovir"], reviewer: SCREENER, status: "Awaiting QC", ird: dAgo(4), disposition: { value: "potential_icsr", at: dAgo(3) + "T09:00:00Z", by: SCREENER }, qc: { status: "pending", reviewer: QC, requestedAt: dAgo(3) + "T09:00:00Z" } }] });
+    assignments: [{ id: "a1", pmid: "1", portfolio: "Antivirals", molecules: ["aciclovir"], reviewer: SCREENER, status: "Awaiting QC", ird: dAgo(11), disposition: { value: "potential_icsr", at: dAgo(10) + "T09:00:00Z", by: SCREENER }, qc: { status: "pending", reviewer: QC, requestedAt: dAgo(10) + "T09:00:00Z" } }] });
   const qc = (await t.call(QC, "/api/dashboard", { workflow: "qc" })).body; assert.equal(qc.kpi.open, 1); assert.equal(qc.kpi.overdue, 1, "QC had 2 working days, which have passed"); assert.equal(qc.label, "QC");
   const other = (await t.call("qc2@example.org", "/api/dashboard", { workflow: "qc" })).body; assert.equal(other.kpi.open, 0, "another checker sees none of it");
   const med = (await t.call(MEDICAL, "/api/dashboard", { workflow: "medical" })).body; assert.equal(med.kpi.open, 0); assert.equal(med.label, "Medical review");
@@ -151,7 +151,7 @@ test("an older profile that was given QC or medical review is shown, and routed,
 
 test("the dashboard counts serious and non-serious cases at each stage, divides them by listedness, and carries their IRD and due dates", async () => {
   const f = x => ({ value: x, state: "edited", evidence: [] });
-  const mk = (id, stage, serious, listed, assignee = SCREENER) => ({ id, number: "LS-" + id, pmid: "1", portfolio: "Antivirals", molecule: "aciclovir", status: "Draft", stage, assignee, createdAt: dAgo(4) + "T09:00:00Z", assignedAt: dAgo(4) + "T09:00:00Z", updatedAt: dAgo(4), history: [], versions: [],
+  const mk = (id, stage, serious, listed, assignee = SCREENER) => ({ id, number: "LS-" + id, pmid: "1", portfolio: "Antivirals", molecule: "aciclovir", status: "Draft", stage, assignee, createdAt: dAgo(11) + "T09:00:00Z", assignedAt: dAgo(11) + "T09:00:00Z", updatedAt: dAgo(4), history: [], versions: [],
     data: worker.normalizeCase({ products: [{ role: "suspect", name: f("aciclovir") }], events: [{ verbatim: f("rash"), seriousness: serious ? { serious: true, hospitalization: true } : {}, listedness: listed ? f(listed) : undefined }] }) });
   const t = await makeEnv({ profiles: PROFILES, memberships: MEMBERS, watches: [{ portfolio: "Antivirals", molecule: "aciclovir", query: "q" }], articles: { 1: { id: "1", title: "Aciclovir rash", abstract: "x", authors: ["A"] } },
     assignments: [{ id: "a1", pmid: "1", portfolio: "Antivirals", molecules: ["aciclovir"], reviewer: SCREENER, status: "Complete", ird: dAgo(6) }],
