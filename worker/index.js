@@ -4610,6 +4610,7 @@ function screenedDocx(rows, kind, range, sent) {
     });
   }
   if (!rows.length) P.push(["No articles match these filters."]);
+  if (sent && sent.locked) P.push({ runs:[{ text:"Signed: " + (sent.sendTo === "medical" ? "medical review" : "QC") + " completed by " + (sent.qcName || "") + " on " + String(sent.reviewedAt || "").slice(0, 16).replace("T", " ") + " UTC. This document is locked.", bold:true, color:"0E6A5D" }], before:360 });
   return docxFile(P);
 }
 function zipFiles(files) {
@@ -6076,7 +6077,7 @@ async function apiCore(request, env, path) {
     if (viewer.role !== "manager" && !screenedRows(state, viewer, { kind:d.kind, ids:new Set(d.ids) }).some(r => toMr ? r.canMrComment : r.canQcComment)) return json({ error:"Only " + (toMr ? "the medical reviewer" : "QC") + " can mark this document done." }, 403);
     if (body.undo !== true && !toMr) { const open = (state.assignments || []).filter(a => d.ids.includes(a.id) && a.qc?.status === "pending").length;
       if (open) return json({ error:open + " article" + (open === 1 ? " is" : "s are") + " still waiting for QC. Press Agree or Send back on " + (open === 1 ? "it" : "each") + " first (or select all and use QC agree all)." }, 409); }
-    await write(env, data => { const x = data.screenedDocs.find(y => y.id === d.id); x.status = body.undo === true ? "sent" : "reviewed"; x.qcBy = email; x.reviewedAt = new Date().toISOString(); });
+    await write(env, data => { const x = data.screenedDocs.find(y => y.id === d.id); x.status = body.undo === true ? "sent" : "reviewed"; x.qcBy = email; x.reviewedAt = new Date().toISOString(); x.locked = body.undo !== true; if (body.undo === true) { x.reopenedBy = email; x.reopenedAt = x.reviewedAt; } });
     await audit(env, { by:email, action:"screened.qc_document", target:d.client, detail:{ id:d.id, status:body.undo === true ? "sent" : "reviewed" } });
     return json({ ok:true });
   }
@@ -6107,6 +6108,8 @@ async function apiCore(request, env, path) {
     for (const id of ids) {
       const r = rows.get(id);
       if (!r) { skipped.push({ id, why:"not found" }); continue; }
+      const lockedBy = (state.screenedDocs || []).find(d => d.locked && d.ids.includes(id));
+      if (lockedBy) { skipped.push({ id, pmid:r.pmid, why:"in a signed document (reopen it to change comments)" }); continue; }
       if (as === "de" ? !r.canDeComment : as === "mr" ? !r.canMrComment : !r.canQcComment) { skipped.push({ id, pmid:r.pmid, why:as === "de" ? "not your article" : as === "mr" ? "not a safety article you review" : "you cannot QC your own article" }); continue; }
       if (as === "qc" && !decision && r.qc === "pending") { skipped.push({ id, pmid:r.pmid, why:"waiting for QC: use Agree or Send back with the comment" }); continue; }
       if (decision) {
@@ -10393,8 +10396,8 @@ async function loadScreened(){
       +(canDe?'<button type="button" class="btn sm" data-scbulk="de">Add as DE comment</button>':"")
       +(canM?'<button type="button" class="btn sm" data-scbulk="mr">Add as medical comment</button>':"")+(canQ?'<button type="button" class="btn sm" data-scbulk="qc">Add as QC comment</button><button type="button" class="btn sm" data-scbulk="approve">QC agree all</button><span class="scall">'+qcCodeSel('id="scbulkcode"')+'</span><button type="button" class="btn outline sm" data-scbulk="return">Send back all</button>':"")+'</div>':"";
     const docs=(dl.docs||[]);
-    const dcard=d=>'<div class="scdocrow'+(r.doc&&r.doc.id===d.id?" on":"")+'"><span class="badge '+(d.status==="reviewed"?"green":"amber")+'">'+(d.status==="reviewed"?(d.sendTo==="medical"?"Medical review done":"QC done"):(d.sendTo==="medical"?"Waiting for medical review":"Waiting for QC"))+'</span><b>'+(d.kind==="safety"?"Safety present":"Rejected")+' &middot; '+esc(d.client)+'</b><span class="sub">'+d.count+' article'+(d.count===1?"":"s")+(d.from||d.to?" &middot; IRD "+esc(d.from||"start")+" to "+esc(d.to||"today"):"")+' &middot; from '+esc(d.byName)+' &middot; '+esc(d.at.slice(0,10))+(d.status==="reviewed"&&d.qcName?" &middot; "+(d.sendTo==="medical"?"reviewed by ":"QC ")+esc(d.qcName):"")+'</span>'+(d.note?'<span class="sub">"'+esc(d.note)+'"</span>':"")+
-      '<span style="margin-left:auto;display:flex;gap:6px"><button type="button" class="btn sm" data-scdocopen="'+esc(d.id)+'">'+(d.mine?"Open":d.sendTo==="medical"?"Open for review":"Open for QC")+'</button><button type="button" class="btn outline sm" data-scdocword="'+esc(d.id)+'">Word</button>'+(!d.mine?(d.status==="reviewed"?'<button type="button" class="btn outline sm" data-scdocundo="'+esc(d.id)+'">Reopen</button>':'<button type="button" class="btn outline sm" data-scdocdone="'+esc(d.id)+'">'+(d.sendTo==="medical"?"Mark review done":"Mark QC done")+'</button>'):"")+'</span></div>';
+    const dcard=d=>'<div class="scdocrow'+(r.doc&&r.doc.id===d.id?" on":"")+'"><span class="badge '+(d.status==="reviewed"?"green":"amber")+'">'+(d.status==="reviewed"?(d.sendTo==="medical"?"Medical review done":"QC done"):(d.sendTo==="medical"?"Waiting for medical review":"Waiting for QC"))+'</span><b>'+(d.kind==="safety"?"Safety present":"Rejected")+' &middot; '+esc(d.client)+'</b><span class="sub">'+d.count+' article'+(d.count===1?"":"s")+(d.from||d.to?" &middot; IRD "+esc(d.from||"start")+" to "+esc(d.to||"today"):"")+' &middot; from '+esc(d.byName)+' &middot; '+esc(d.at.slice(0,10))+(d.status==="reviewed"&&d.qcName?" &middot; "+(d.sendTo==="medical"?"signed by ":"QC signed by ")+esc(d.qcName)+(d.locked?" &#128274;":""):"")+'</span>'+(d.note?'<span class="sub">"'+esc(d.note)+'"</span>':"")+
+      '<span style="margin-left:auto;display:flex;gap:6px"><button type="button" class="btn sm" data-scdocopen="'+esc(d.id)+'">'+(d.mine?"Open":d.sendTo==="medical"?"Open for review":"Open for QC")+'</button><button type="button" class="btn outline sm" data-scdocword="'+esc(d.id)+'">Word</button>'+(!d.mine?(d.status==="reviewed"?'<button type="button" class="btn outline sm" data-scdocundo="'+esc(d.id)+'">Reopen</button>':'<button type="button" class="btn outline sm" data-scdocdone="'+esc(d.id)+'">'+(d.sendTo==="medical"?"Sign: review done":"Sign: QC done")+'</button>'):"")+'</span></div>';
     const earlier=dl.earlier?'<div class="sub" style="padding:6px 0">'+(scState.docsAll?'<button type="button" class="linkbtn" data-scdocsall="0">Show only this week</button>':dl.earlier+' document'+(dl.earlier===1?"":"s")+' from earlier weeks hidden. <button type="button" class="linkbtn" data-scdocsall="1">Show them</button>')+'</div>':"";
     const docsBox=docs.length||dl.earlier?'<details class="scdocs"'+(docs.some(d=>!d.mine&&d.status!=="reviewed")||r.doc?" open":"")+'><summary><b>Word documents sent to QC and medical review</b> <span class="sub">'+(scState.docsAll?"all weeks":"this week")+' · '+docs.filter(d=>d.status!=="reviewed").length+' waiting</span></summary>'+(docs.length?docs.map(dcard).join(""):'<div class="sub" style="padding:6px 0">Nothing sent this week yet.</div>')+earlier+'</details>':"";
     const docBanner=r.doc?'<div class="scbanner">Showing the document '+esc(r.doc.byName)+' sent on '+esc(r.doc.at.slice(0,10))+' ('+r.doc.count+' articles). '+(r.doc.sendTo==="medical"?"Add the medical review comment":"Add the QC comment")+' under each DE comment, then use Word to download it with both. <button type="button" class="btn outline sm" data-scdocclose="1">Back to all articles</button></div>':"";
@@ -10407,6 +10410,8 @@ async function loadScreened(){
     if(t.dataset.scdocopen){scState.doc=t.dataset.scdocopen;scState.qc="all";scSel.clear();return loadScreened();}
     if(t.dataset.scdocclose){scState.doc="";scSel.clear();return loadScreened();}
     if(t.dataset.scdocword){t.disabled=true;try{await downloadPost("/api/screened-docx",{doc:t.dataset.scdocword},"literasift-screened.docx");}catch(e){alert(e.message);}t.disabled=false;return;}
+    if(t.dataset.scdocdone&&!confirm("Sign this document? It is locked: comments cannot change until someone reopens it, and the Word file carries your name and the time."))return;
+    if(t.dataset.scdocundo&&!confirm("Reopen this document? The signature is removed and comments can change again (recorded in the audit trail)."))return;
     if(t.dataset.scdocdone||t.dataset.scdocundo){t.disabled=true;try{await api("screened-doc-done",{id:t.dataset.scdocdone||t.dataset.scdocundo,undo:!!t.dataset.scdocundo});await loadScreened();}catch(e){alert(e.message);t.disabled=false;}return;}
     if(t.dataset.scsend){const note=prompt("Send this list to "+(scState.kind==="safety"?"the medical reviewer":"QC")+" as a Word document. Optional note:","");if(note===null)return;t.disabled=true;
       try{const res=await api("screened-send",{kind:scState.kind,client:scState.client,from:scState.from,to:scState.to,qc:scState.qc,note});message("Sent to "+(res.doc.sendTo==="medical"?"the medical reviewer":"QC")+": "+res.doc.count+" article"+(res.doc.count===1?"":"s")+".");await loadScreened();}catch(e){alert(e.message);t.disabled=false;}return;}

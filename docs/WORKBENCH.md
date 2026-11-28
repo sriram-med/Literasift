@@ -664,3 +664,12 @@ Managers now land on **This Week**: the week by IRD (‹ › for earlier weeks),
   - the codes and the reasons that were sent back most.
 
 The missed-article alarm now checks each client the way that client counts: alert clients by date added to PubMed, the others by publication date. Before this change, publication-date clients were checked by date added, which listed articles outside their scope as missed. Press **Check now** after deploying to replace the old list.
+
+### Signing a document
+
+**Sign: QC done** and **Sign: review done** (formerly "Mark … done") sign the document and lock it:
+- No DE, QC or medical comment on its articles can change.
+- The Word file ends with "Signed: … completed by <name> on <date and time> UTC. This document is locked."
+- **Reopen** removes the signature, so comments can change again.
+
+Both actions ask for confirmation first and are recorded in the audit trail.

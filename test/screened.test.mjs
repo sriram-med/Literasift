@@ -224,3 +224,20 @@ test("QC send-back codes are stored, shown in the Word file and counted in QC ac
   const doc = readZip(await (await t.raw(MANAGER, "/api/screened-docx", { kind: "rejected" })).arrayBuffer()).get("word/document.xml").toString("utf8");
   assert.match(doc, /Sent back to DE: Missed adverse event/);
 });
+
+test("signing a document locks its comments; the Word file carries the signature; reopening unlocks", async () => {
+  const t = await makeEnv({ ...team(), profiles: [...team().profiles, { email: "meera@example.org", name: "Meera", role: "reviewer", portfolio: "Navinta", active: true, capacity: 20 }] });
+  const MR = "meera@example.org";
+  await t.call(MANAGER, "/api/membership-save", { email: MR, portfolio: "Navinta", role: "medical_reviewer" });
+  await t.call(SCREENER, "/api/disposition", { id: "a2", value: "aggregate_safety", note: "Cohort" });
+  const doc = (await t.call(SCREENER, "/api/screened-send", { kind: "safety" })).body.doc;
+  await t.call(MR, "/api/screened-comment", { ids: ["a2"], as: "mr", note: "Aggregate only" });
+  assert.equal((await t.call(MR, "/api/screened-doc-done", { id: doc.id })).status, 200);
+  const late = (await t.call(MR, "/api/screened-comment", { ids: ["a2"], as: "mr", note: "Changed my mind" })).body;
+  assert.equal(late.done, 0); assert.match(late.skipped[0].why, /signed document/);
+  assert.equal((await t.call(SCREENER, "/api/screened-comment", { ids: ["a2"], as: "de", note: "edit" })).body.done, 0, "the DE cannot change it either");
+  const xml = readZip(await (await t.raw(SCREENER, "/api/screened-docx", { doc: doc.id })).arrayBuffer()).get("word/document.xml").toString("utf8");
+  assert.match(xml, /Signed: medical review completed by Meera on .* This document is locked\./);
+  await t.call(MR, "/api/screened-doc-done", { id: doc.id, undo: true });
+  assert.equal((await t.call(MR, "/api/screened-comment", { ids: ["a2"], as: "mr", note: "Aggregate only; PSUR" })).body.done, 1, "reopened: comments can change again");
+});
