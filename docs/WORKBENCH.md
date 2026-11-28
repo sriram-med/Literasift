@@ -784,3 +784,7 @@ Every role sees it in the Screen citation window (a highlighted bar under the ti
 ## This Week: medical review
 
 A **Medical review** tile and a **Medical review** column in both the Clients and Teams tables. Every safety present article (potential ICSR or aggregate safety) of the week counts as *waiting* until the medical reviewer writes a comment, then as *done*. The Teams column also names the team's medical reviewer and counts per DE.
+
+## Allocation by number (image)
+
+Allocation tab → **Allocation by number (image)**: a PNG per week with, for each client, the article numbers and who has them ("No. 1 to 10: DE, QC", with the article count). Consecutive numbers with the same DE and QC are joined; unallocated numbers show "not allocated". It never shows molecule names, article titles or PMIDs, so it can be shared.

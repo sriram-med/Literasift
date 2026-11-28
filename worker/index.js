@@ -10827,6 +10827,26 @@ function alcTeamImage(r,w){
   line("Team / client",cols,"head");rows.forEach(x=>line(x.label,x.v,x.kind));
   cv.toBlob(b=>{const a=document.createElement("a");a.href=URL.createObjectURL(b);a.download="literasift-teams-"+w.from+"-to-"+w.to+".png";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),4000);},"image/png");
 }
+// Allocation by number as a picture: per client, "No. 1 to 10: DE, QC". No molecule or article names, so it can be shared.
+function alcNumbersImage(r,w){
+  const byC={};(r.rows||[]).forEach(x=>(byC[x.client]||=[]).push(x));const blocks=[];
+  Object.keys(byC).sort().forEach(c=>{const L=byC[c].slice().sort((a,b)=>a.no-b.no),runs=[];
+    L.forEach(x=>{const k=(x.de||"")+"|"+(x.qc||""),last=runs[runs.length-1];if(last&&last.k===k&&last.end===x.no-1){last.end=x.no;last.n++;}else runs.push({k,start:x.no,end:x.no,n:1,de:x.deName||"",qc:x.qcName||"",has:!!x.de});});
+    blocks.push({client:c,total:L.length,runs});});
+  if(!blocks.length){message("Nothing to show for this week.",true);return;}
+  const sc=2,pad=24,rowH=28,cw=[130,150,90,230,230],W=pad*2+cw.reduce((a,b)=>a+b,0),rowsN=blocks.reduce((n,b)=>n+1+b.runs.length,0),H=pad*2+64+rowH*(rowsN+1);
+  const cv=document.createElement("canvas");cv.width=W*sc;cv.height=H*sc;const g=cv.getContext("2d");g.scale(sc,sc);
+  g.fillStyle="#fff";g.fillRect(0,0,W,H);g.fillStyle="#0e6a5d";g.font="600 18px system-ui, sans-serif";g.fillText("Allocation by article number",pad,pad+16);
+  g.fillStyle="#555";g.font="13px system-ui, sans-serif";g.fillText("IRD "+w.from+" to "+w.to+" · "+istToday(),pad,pad+38);
+  let y=pad+54;const fit=(t,m)=>{t=String(t);if(g.measureText(t).width<=m)return t;while(t.length>1&&g.measureText(t+"…").width>m)t=t.slice(0,-1);return t+"…";};
+  const x0=[],wd=[];cw.reduce((acc,w,i)=>{x0[i]=acc+8;return acc+w;},pad);
+  const cells=(a,font,col)=>{g.font=font;g.fillStyle=col;a.forEach((t,i)=>{if(t!=="")g.fillText(fit(t,(i===0&&a[1]==="")?cw[0]+cw[1]-14:cw[i]-14),x0[i],y+18);});};
+  g.fillStyle="#0e6a5d";g.fillRect(pad,y,W-pad*2,rowH);cells(["Client","Numbers","Articles","DE (data entry)","QC"],"600 12px system-ui, sans-serif","#fff");y+=rowH;
+  blocks.forEach((b,bi)=>{g.fillStyle="#e7f1ef";g.fillRect(pad,y,W-pad*2,rowH);cells([b.client+" · "+b.total+" article"+(b.total===1?"":"s"),"","","",""],"600 13px system-ui, sans-serif","#0e3b35");y+=rowH;
+    b.runs.forEach(rn=>{g.strokeStyle="#eee";g.beginPath();g.moveTo(pad,y+rowH);g.lineTo(W-pad,y+rowH);g.stroke();
+      cells(["","No. "+(rn.start===rn.end?rn.start:rn.start+" to "+rn.end),String(rn.n),rn.has?rn.de:"not allocated",rn.has?(rn.qc||"automatic"):""],"13px system-ui, sans-serif",rn.has?"#222":"#b45309");y+=rowH;});});
+  cv.toBlob(bl=>{const a=document.createElement("a");a.href=URL.createObjectURL(bl);a.download="literasift-allocation-by-number-"+w.from+"-to-"+w.to+".png";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),4000);},"image/png");
+}
 function alcWeek(off){const now=new Date(Date.now()+5.5*3600000),dow=(now.getUTCDay()+6)%7,mon=new Date(Date.UTC(now.getUTCFullYear(),now.getUTCMonth(),now.getUTCDate()-dow+7*off));return {from:mon.toISOString().slice(0,10),to:new Date(mon.getTime()+6*864e5).toISOString().slice(0,10)};}
 async function loadAllocation(){
   const box=$("alcbox");if(!box)return;const w=alcWeek(alcState.week);
@@ -10870,7 +10890,7 @@ function alcDraw(){
   const teamCards=teams.map((t,i)=>{const a=ld(t.de),q=t.qc?ld(t.qc):null;const pp=r.people.find(p=>p.email===t.de)||{},capTxt=pp.away==="week"?'<span class="badge red">away this week</span>':(pp.capacity?'<span class="sub">capacity '+pp.capacity+', free '+Math.max(0,pp.capacity-a.deOpen)+'</span>':'<span class="sub">no capacity set</span>')+(pp.away==="part"?' <span class="badge amber">away part of the week</span>':"");
     return '<div class="alcteam" style="border-top:4px solid '+ALC_COL[i%ALC_COL.length]+'"><div class="alcteam-h"><b>Team '+(i+1)+'</b><button type="button" class="alcx" data-alcteamdel="'+i+'" title="Remove team">&times;</button></div><div class="alcteam-p"><span class="sub">DE</span> '+esc(pn(t.de))+' <span class="alcn" title="To screen">'+a.deOpen+'</span></div><div class="alcteam-p">'+capTxt+'</div><div class="alcteam-p"><span class="sub">QC</span> '+(t.qc?esc(pn(t.qc))+' <span class="alcn" title="Allocated to this QC">'+(q.qcPlanned+q.qcWaiting)+'</span>':'<span class="sub">automatic</span>')+'</div><div class="alcteam-p"><span class="sub">Medical</span> '+(t.mr?esc(pn(t.mr)):'<span class="sub">automatic</span>')+'</div></div>';}).join("");
   const addTeam=draft?'<div class="alcteam alcteam-new"><div class="alcteam-h"><b>New team</b></div><select id="alctde">'+opt(des.filter(p=>!teams.some(t=>t.de===p.email)),draft.de,"DE…")+'</select><select id="alctqc">'+opt(qcs,draft.qc,"QC: automatic")+'</select><select id="alctmr">'+opt(r.people.filter(p=>p.mr),draft.mr,"Medical reviewer: automatic")+'</select><div style="display:flex;gap:6px"><button type="button" class="btn sm" data-alcteamsave="1">Add</button><button type="button" class="linkbtn" data-alcteamcancel="1">Cancel</button></div></div>':'<button type="button" class="alcteam alcteam-add" data-alcteamadd="1">+ Add team<span class="sub">a DE and their QC</span></button>';
-  const teamsBox='<section class="alcteams"><div class="alch"><b>Teams</b><span class="sub">Each team is a DE and the QC who checks their rejections. Numbers are articles to screen / allocated to the QC this week.</span><button type="button" class="btn outline sm" data-alcteamimg="1" style="margin-left:auto">Team counts (image)</button></div><div class="alcteamrow">'+teamCards+addTeam+'</div></section>';
+  const teamsBox='<section class="alcteams"><div class="alch"><b>Teams</b><span class="sub">Each team is a DE and the QC who checks their rejections. Numbers are articles to screen / allocated to the QC this week.</span><button type="button" class="btn outline sm" data-alcnumimg="1" style="margin-left:auto" title="Per client: No. 1 to 10 to this DE and QC. No molecule names">Allocation by number (image)</button><button type="button" class="btn outline sm" data-alcteamimg="1">Team counts (image)</button></div><div class="alcteamrow">'+teamCards+addTeam+'</div></section>';
   // 3. plan preview
   const plan=alcState.plan;
   const planBox=plan?'<section class="alcplan"><div class="alch"><b>Plan</b><span class="sub">'+plan.reduce((n,p)=>n+p.ids.length,0)+' articles shared between '+teams.length+' team'+(teams.length===1?"":"s")+'. Shared by free capacity (Team tab), carried-over articles first. Nothing changes until you press Allocate.</span></div>'+
@@ -10915,6 +10935,7 @@ function alcDraw(){
       if(!confirm("Move "+(rsState.prev&&rsState.prev.count)+" item(s)? The change is recorded in each item history and the audit trail."))return;
       if(await rsRun(false))return loadAllocation();return alcDraw();}
     const sb=ev.target.closest("[data-alcsel]");if(sb){alcState.sel=names[Number(sb.dataset.alcsel)];alcState.pick.clear();alcState.q="";return alcDraw();}
+    if(ev.target.closest("[data-alcnumimg]"))return alcNumbersImage(r,alcWeek(alcState.week));
     if(ev.target.closest("[data-alcteamimg]"))return alcTeamImage(r,alcWeek(alcState.week));
     if(ev.target.closest("[data-alcgive2]")){const what=(box.querySelector("[data-alcgivewhat]")||{}).value,to=(box.querySelector("[data-alcgiveto]")||{}).value;if(to===""){alert("Choose the team.");return;}
       const tm=teams[Number(to)],L0=byC[cur]||[],ids=what==="picked"?L0.filter(x=>alcState.pick.has(x.id)).map(x=>x.id):L0.map(x=>x.id);if(!ids.length){alert("Tick the articles first.");return;}
