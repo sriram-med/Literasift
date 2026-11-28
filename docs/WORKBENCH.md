@@ -763,3 +763,7 @@ This is why, for example, a methimazole week could show 0 articles: by publicati
 ## Manager home: This Week and Overview merged
 
 The manager's "Overview" tab is gone. **This Week** is the single home screen: the week's tiles and panels first, then "Overview and central monitoring" below (monitoring tiles, totals, screening progress, sources, open access, needs attention, recent batches). Nothing was removed.
+
+## Dismiss all PubMed alerts
+
+The missed-article panel (Search & Pull → PubMed alerts) has a **Dismiss all (n)** button when more than one alert is listed. It asks for one reason, clears every alert the person may see (a manager: all; others: their own clients), and writes one audit entry with the counts.

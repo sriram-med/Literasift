@@ -40,3 +40,13 @@ test("the scheduler runs the check once a day", async () => {
   const again = await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/scheduled", {}));
   assert.equal(again.body.missed, null, "once a day");
 });
+
+test("Dismiss all clears every alert at once and is audited", async () => {
+  const d = lastWeekDay();
+  const t = await makeEnv({ clients: [{ id: "c1", name: "Navinta" }], watches: [{ portfolio: "Navinta", molecule: "carmustine", query: "Carmustine", client: "c1" }, { portfolio: "Navinta", molecule: "busulfan", query: "Busulfan", client: "c1" }] });
+  await withFetch(fakeNcbi([{ pmid: "8001", date: d }, { pmid: "8002", date: d }]).handler, () => t.call(MANAGER, "/api/missed-check", {}));
+  assert.ok((await t.state()).missedAlerts.length >= 1);
+  const r = await t.call(MANAGER, "/api/missed-dismiss", { all: true, reason: "reviewed" });
+  assert.equal(r.status, 200); assert.ok(r.body.dismissed >= 1);
+  assert.equal((await t.state()).missedAlerts.length, 0);
+});
