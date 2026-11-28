@@ -6424,6 +6424,32 @@ async function apiCore(request, env, path) {
     const des = Object.values(per).map(x => ({ ...x, accuracy:x.checked ? Math.round(x.agreed / x.checked * 100) : null, codes:top(x.codes), reasons:top(x.reasons) })).sort((p, q) => (p.accuracy ?? 101) - (q.accuracy ?? 101) || q.checked - p.checked);
     return json({ weeks, from, to, des, qcs:Object.values(qcs).sort((p, q) => q.decided - p.decided), codes:top(codes).concat([]).length ? Object.entries(codes).sort((p, q) => q[1] - p[1]).map(([label, n]) => ({ label, n })) : [], codeList:QC_CODES });
   }
+  if (path === "/api/client-pack" && viewer) {
+    // Everything a client receives for a week, in one ZIP: the Word files (rejected, safety present) with the DE and QC comments, the article list (Excel),
+    // the counts picture made in the browser, the reconciliation (Excel, when asked for) and a short summary.
+    const c = (state.clients || []).find(x => x.id === body.client); if (!c) return json({ error:"Choose one client." }, 400);
+    const isMgr = viewer.role === "manager" || viewer.canManageClients === true;
+    if (!isMgr && !state.watches.some(w => w.client === c.id && myPortfolios(state, viewer).includes(w.portfolio))) return json({ error:"You do not work on this client." }, 403);
+    if (!isDate(body.from) || !isDate(body.to) || body.from > body.to) return json({ error:"Choose the week." }, 400);
+    const enc = new TextEncoder(), files = [], safe = String(c.name).replace(/[^A-Za-z0-9]+/g, "_"), tag = safe + "_" + body.from + "_to_" + body.to;
+    const inner = async (route, b) => { const res = await apiCore(new Request("http://local" + route, { method:"POST", headers:{ "oai-authenticated-user-email":email, "content-type":"application/json" }, body:JSON.stringify(b) }), env, route); if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || route + " failed"); return new Uint8Array(await res.arrayBuffer()); };
+    const opts = k => ({ kind:k, client:c.name, from:body.from, to:body.to, qc:"all" });
+    const rej = screenedRows(state, viewer, opts("rejected")), saf = screenedRows(state, viewer, opts("safety"));
+    files.push({ name:tag + "_rejected.docx", data:screenedDocx(rej, "rejected", opts("rejected")) });
+    files.push({ name:tag + "_safety_present.docx", data:screenedDocx(saf, "safety", opts("safety")) });
+    files.push({ name:tag + "_articles.xlsx", data:await inner("/api/pulled-articles", { from:body.from, to:body.to, client:c.id, format:"xlsx" }) });
+    const img = String(body.image || ""), m = /^data:image\/png;base64,([A-Za-z0-9+/=]+)$/.exec(img);
+    if (m && m[1].length < 7e6) { const bin = atob(m[1]), bytes = Uint8Array.from(bin, ch => ch.charCodeAt(0)); if (bytes[0] === 0x89 && bytes[1] === 0x50) files.push({ name:tag + "_counts.png", data:bytes }); }
+    let recon = "not included";
+    if (body.reconcile === true) { try { files.push({ name:tag + "_reconciliation.xlsx", data:await inner("/api/reconcile-week", { client:c.id, from:body.from, to:body.to, format:"xlsx" }) }); recon = "included"; } catch (error) { recon = "failed: " + String(error.message || error).slice(0, 120); } }
+    const qcDone = rej.filter(r => r.qc === "approved").length;
+    files.push({ name:tag + "_summary.txt", data:enc.encode(["LiteraSift client pack", "Client: " + c.name, "IRD: " + body.from + " to " + body.to, "Made by: " + (viewer.name || email) + " on " + new Date().toISOString().slice(0, 16).replace("T", " ") + " UTC", "",
+      "Rejected articles: " + rej.length + " (QC agreed: " + qcDone + ", waiting for QC: " + rej.filter(r => r.qc === "pending").length + ", sent back: " + rej.filter(r => r.qc === "returned").length + ")",
+      "Safety present articles: " + saf.length + " (potential ICSR: " + saf.filter(r => r.value === "potential_icsr").length + ", aggregate: " + saf.filter(r => r.value === "aggregate_safety").length + ")",
+      "Counts picture: " + (files.some(f => f.name.endsWith(".png")) ? "included" : "not included"), "Reconciliation: " + recon, ""].join("\r\n")) });
+    await audit(env, { by:email, action:"client.pack", target:c.name, detail:{ from:body.from, to:body.to, rejected:rej.length, safety:saf.length, files:files.map(f => f.name) } });
+    return new Response(zipFiles(files), { headers:{ "Content-Type":"application/zip", "Content-Disposition":'attachment; filename="literasift-pack-' + tag + '.zip"' } });
+  }
   if (path === "/api/dashboard" && viewer) {
     const wf = ["screening", "qc", "medical"].includes(body.workflow) ? body.workflow : "screening", mgr = viewer.role === "manager";
     return json({ ...dashboardFor(state, viewer, wf, mgr ? String(body.person || "") : email, String(body.client || "")), clients:(state.clients || []).map(c => ({ id:c.id, name:c.name })) });
@@ -10377,7 +10403,7 @@ async function loadScreened(){
     const kinds='<span class="seg" role="group" aria-label="Which articles"><button type="button" class="segb'+(isRej?" on":"")+'" data-sckind="rejected">Rejected'+(isRej?" ("+c.all+")":" ("+other+")")+'</button><button type="button" class="segb'+(!isRej?" on":"")+'" data-sckind="safety">Safety present'+(!isRej?" ("+c.all+")":" ("+other+")")+'</button></span>';
     const F=[["all","All",c.all],["pending","Waiting for QC",c.pending],["approved","QC agreed",c.approved],["returned","Sent back",c.returned]];
     const chips='<div class="fbar">'+F.map(f=>'<button type="button" class="fchip'+(scState.qc===f[0]?" on":"")+'" data-scqc="'+f[0]+'">'+f[1]+'<b>'+f[2]+'</b></button>').join("")+'</div>';
-    const bar='<div class="filters slim" style="border:0;padding:8px 0 10px;display:flex;gap:8px;flex-wrap:wrap;align-items:end"><label class="fl"><span class="sub">Client</span><select id="sccl"><option value="all">All clients</option>'+r.clients.map(x=>'<option'+(scState.client===x?" selected":"")+'>'+esc(x)+'</option>').join("")+'</select></label><label class="fl"><span class="sub">IRD from</span><input type="date" id="scfrom" value="'+esc(scState.from)+'"></label><label class="fl"><span class="sub">IRD to</span><input type="date" id="scto" value="'+esc(scState.to)+'"></label><span class="scwk">'+(isWeek?'<span class="badge green">This week</span>':'<button type="button" class="linkbtn" data-scweek="1">Back to this week</button>')+'</span><button type="button" class="btn" data-scdoc="1">Download Word</button><button type="button" class="btn outline" data-sccounts="1" title="Articles per client and drug, with rejected, safety present and QC counts, as a picture">Counts per client (image)</button>'+(r.rows.some(x=>x.canDeComment)&&!r.doc?'<button type="button" class="btn outline" data-scsend="1" title="'+(isRej?"QC":"The medical reviewer")+' gets this list as a document, comments under each of your comments, and can download it with both">'+(isRej?"Send to QC":"Send to medical reviewer")+'</button>':"")+'</div>';
+    const bar='<div class="filters slim" style="border:0;padding:8px 0 10px;display:flex;gap:8px;flex-wrap:wrap;align-items:end"><label class="fl"><span class="sub">Client</span><select id="sccl"><option value="all">All clients</option>'+r.clients.map(x=>'<option'+(scState.client===x?" selected":"")+'>'+esc(x)+'</option>').join("")+'</select></label><label class="fl"><span class="sub">IRD from</span><input type="date" id="scfrom" value="'+esc(scState.from)+'"></label><label class="fl"><span class="sub">IRD to</span><input type="date" id="scto" value="'+esc(scState.to)+'"></label><span class="scwk">'+(isWeek?'<span class="badge green">This week</span>':'<button type="button" class="linkbtn" data-scweek="1">Back to this week</button>')+'</span><button type="button" class="btn" data-scdoc="1">Download Word</button><button type="button" class="btn outline" data-scpack="1" title="One ZIP for the client and week: Word files, article list, counts picture, reconciliation and summary">Client pack (ZIP)</button><button type="button" class="btn outline" data-sccounts="1" title="Articles per client and drug, with rejected, safety present and QC counts, as a picture">Counts per client (image)</button>'+(r.rows.some(x=>x.canDeComment)&&!r.doc?'<button type="button" class="btn outline" data-scsend="1" title="'+(isRej?"QC":"The medical reviewer")+' gets this list as a document, comments under each of your comments, and can download it with both">'+(isRej?"Send to QC":"Send to medical reviewer")+'</button>':"")+'</div>';
     const mineNote=c.mine?'<p class="sub" style="margin:0 0 8px"><b>'+c.mine+'</b> waiting for your QC.</p>':"";
     const qcTone=s=>s==="approved"?"green":s==="returned"?"red":s==="pending"?"amber":"";
     const groups=[...new Set(r.rows.map(x=>x.client))];
@@ -10406,7 +10432,11 @@ async function loadScreened(){
     const docBanner=r.doc?'<div class="scbanner">Showing the document '+esc(r.doc.byName)+' sent on '+esc(r.doc.at.slice(0,10))+' ('+r.doc.count+' articles). '+(r.doc.sendTo==="medical"?"Add the medical review comment":"Add the QC comment")+' under each DE comment, then use Word to download it with both. <button type="button" class="btn outline sm" data-scdocclose="1">Back to all articles</button></div>':"";
     box.innerHTML=docsBox+docBanner+'<div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">'+(r.doc?"":kinds)+'</div>'+(r.doc?'<div style="margin:6px 0"><button type="button" class="btn" data-scdocword="'+esc(r.doc.id)+'">Download Word with '+(r.doc.sendTo==="medical"?"medical review":"QC")+' comments</button></div>':bar)+chips+mineNote+bulk+list+foot;
   }catch(e){box.innerHTML='<div class="empty">'+esc(e.message)+'</div>';}
-  box.onclick=async ev=>{const t=ev.target.closest("[data-sckind],[data-scqc],[data-scok],[data-scback],[data-scdoc],[data-sccounts],[data-scweek],[data-scdocsall],[data-scbulk],[data-scsend],[data-scmrsave],[data-scdocopen],[data-scdocword],[data-scdocdone],[data-scdocundo],[data-scdocclose],[data-scqcsave]");if(!t)return;
+  box.onclick=async ev=>{const t=ev.target.closest("[data-sckind],[data-scqc],[data-scok],[data-scback],[data-scdoc],[data-scpack],[data-sccounts],[data-scweek],[data-scdocsall],[data-scbulk],[data-scsend],[data-scmrsave],[data-scdocopen],[data-scdocword],[data-scdocdone],[data-scdocundo],[data-scdocclose],[data-scqcsave]");if(!t)return;
+    if(t.dataset.scpack){if(scState.client==="all"){alert("Choose one client first.");return;}const cl=(data.clients||[]).find(c=>c.name===scState.client);if(!cl){alert("Client not found.");return;}
+      if(!scState.from||!scState.to){alert("Choose the IRD dates first.");return;}const rec=confirm("Include the PubMed reconciliation? It asks PubMed for every drug of the client and takes longer. OK = include, Cancel = without.");
+      t.disabled=true;t.textContent="Making the pack…";try{const pr=await api("pulled-articles",{from:scState.from,to:scState.to,client:cl.id});const image=pr.rows.length?paCountsImage(pr,"Articles per client: "+cl.name,true):"";
+        await downloadPost("/api/client-pack",{client:cl.id,from:scState.from,to:scState.to,image,reconcile:rec},"literasift-pack.zip");}catch(e){alert(e.message);}t.disabled=false;t.textContent="Client pack (ZIP)";return;}
     if(t.dataset.sccounts){t.disabled=true;try{const pr=await api("pulled-articles",{from:scState.from,to:scState.to,client:"all"});const cl=scState.client;if(cl!=="all")pr.rows=pr.rows.filter(x=>x.client===cl);paCountsImage(pr);}catch(e){alert(e.message);}t.disabled=false;return;}
     if(t.dataset.scweek){scThisWeek();scSel.clear();return loadScreened();}
     if(t.dataset.scdocsall){scState.docsAll=t.dataset.scdocsall==="1";return loadScreened();}
@@ -10485,7 +10515,7 @@ function paCounts(rows){
   const n=list=>cols.map(c=>list.filter(c[1]).length);
   return {cols:cols.map(c=>c[0]),clients:Object.keys(by).sort().map(k=>({client:k,counts:n(by[k].rows),drugs:Object.keys(by[k].drugs).sort().map(d=>({drug:d,counts:n(by[k].drugs[d])}))})),total:n(rows)};
 }
-function paCountsImage(r,title){
+function paCountsImage(r,title,asDataUrl){
   const k=paCounts(r.rows),sc=2,pad=24,rowH=28,first=260,cw=104,W=pad*2+first+cw*k.cols.length,lines=k.clients.reduce((m,c)=>m+1+c.drugs.length,0)+2;
   const H=pad*2+64+rowH*lines;
   const c=document.createElement("canvas");c.width=W*sc;c.height=H*sc;const g=c.getContext("2d");g.scale(sc,sc);
@@ -10501,6 +10531,7 @@ function paCountsImage(r,title){
   row("Client / drug",k.cols,"head");
   k.clients.forEach(cl=>{row(cl.client,cl.counts,"client");cl.drugs.forEach(d=>row(d.drug,d.counts,"drug"));});
   row("Total",k.total,"total");
+  if(asDataUrl)return c.toDataURL("image/png");
   c.toBlob(b=>{const a=document.createElement("a");a.href=URL.createObjectURL(b);a.download="literasift-counts-"+(r.from||"all")+"-to-"+(r.to||"today")+".png";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),4000);},"image/png");
 }
 function paCountsTable(r){const k=paCounts(r.rows);if(!k.clients.length)return "";

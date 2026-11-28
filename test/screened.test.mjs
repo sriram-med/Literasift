@@ -241,3 +241,20 @@ test("signing a document locks its comments; the Word file carries the signature
   await t.call(MR, "/api/screened-doc-done", { id: doc.id, undo: true });
   assert.equal((await t.call(MR, "/api/screened-comment", { ids: ["a2"], as: "mr", note: "Aggregate only; PSUR" })).body.done, 1, "reopened: comments can change again");
 });
+
+test("client pack: one ZIP with both Word files, the article list, the counts picture and a summary", async () => {
+  const t = await makeEnv(team());
+  await t.call(MANAGER, "/api/membership-save", { email: QC, portfolio: "Navinta", role: "qc" });
+  await t.call(SCREENER, "/api/disposition", { id: "a1", value: "excluded", reason: "No adverse event", note: "PK only" });
+  await t.call(SCREENER, "/api/disposition", { id: "a2", value: "aggregate_safety", note: "Cohort" });
+  const png = "data:image/png;base64," + Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]).toString("base64");
+  const r = await t.raw(MANAGER, "/api/client-pack", { client: "c1", from: "2026-11-15", to: "2026-11-28", image: png });
+  assert.equal(r.status, 200); assert.match(r.headers.get("content-type"), /zip/);
+  const z = readZip(await r.arrayBuffer()), names = [...z.keys()];
+  for (const end of ["_rejected.docx", "_safety_present.docx", "_articles.xlsx", "_counts.png", "_summary.txt"]) assert.ok(names.some(n => n.endsWith(end)), end);
+  const summary = z.get(names.find(n => n.endsWith("_summary.txt"))).toString("utf8");
+  assert.match(summary, /Rejected articles: 1 \(QC agreed: 0, waiting for QC: 1/); assert.match(summary, /Safety present articles: 1/);
+  const rej = readZip(z.get(names.find(n => n.endsWith("_rejected.docx")))).get("word/document.xml").toString("utf8");
+  assert.match(rej, /No adverse event - PK only/); assert.doesNotMatch(rej, /Levetiracetam/, "only this client");
+  assert.equal((await t.call(MANAGER, "/api/client-pack", { client: "nope", from: "2026-11-15", to: "2026-11-28" })).status, 400);
+});

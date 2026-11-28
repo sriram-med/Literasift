@@ -678,3 +678,14 @@ Both actions ask for confirmation first and are recorded in the audit trail.
 
 - **Carry-over.** Articles from earlier weeks that are still not screened, or were sent back by QC, are listed with this week's, first in each client and marked "carried over". The client list shows how many each client has. They are given out before the new ones.
 - **Capacity.** "Share the week between teams" uses each DE's capacity (set on the Team tab) minus the articles they still have to screen. A DE away for the whole week gets nothing; a DE away for part of the week gets a smaller share. Team cards show the capacity and the free capacity. With no capacities set, the shares are equal.
+
+## Client pack (Screened → Client pack (ZIP))
+
+Choose one client and the IRD dates, then press **Client pack (ZIP)**. The ZIP holds:
+- the rejected and safety-present Word files with the DE and QC comments;
+- the article list (Excel);
+- the counts picture;
+- the PubMed reconciliation (Excel, if you choose to include it);
+- a short summary: counts, QC state, and who made the pack and when.
+
+Each pack is recorded in the audit trail.
