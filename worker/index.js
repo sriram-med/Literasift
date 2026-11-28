@@ -12204,20 +12204,21 @@ function clientsHtml(){
 function stat(label,value,icon,warn){return '<div class="card tilt'+(warn&&value?" warn":"")+'"><div class="lbl">'+label+ic(icon)+'</div><b data-count="'+value+'">0</b></div>';}
 function render() {
   const manager=data.viewer.role==="manager";
-  const tabs=(manager?["This Week","Overview","Dashboard","Planner","My Desk","Search & Pull","Library","My Queue","Screened","Allocation","All Assignments","Clients","Synchrony","Line Listing","Batches","Watchlists","Team","Admin","Audit","Settings"]:["Dashboard","Planner","My Desk","Search & Pull","Library","My Queue","Screened","Synchrony","Line Listing","Watchlists"].concat(data.clientAdmin?["Clients"]:[])).concat(["Search","Discover"]).concat(canMedical()||(data.viewerRoles||[]).includes("qc")?["Archive"]:[]).concat(data.config.accounts?["Account"]:[]);
+  const tabs=(manager?["This Week","Dashboard","Planner","My Desk","Search & Pull","Library","My Queue","Screened","Allocation","All Assignments","Clients","Synchrony","Line Listing","Batches","Watchlists","Team","Admin","Audit","Settings"]:["Dashboard","Planner","My Desk","Search & Pull","Library","My Queue","Screened","Synchrony","Line Listing","Watchlists"].concat(data.clientAdmin?["Clients"]:[])).concat(["Search","Discover"]).concat(canMedical()||(data.viewerRoles||[]).includes("qc")?["Archive"]:[]).concat(data.config.accounts?["Account"]:[]);
   if(!tabs.includes(tab))tab=tabs[0];
   libNumbers=null;
   const items=data.assignments, mine=items.filter(a=>a.reviewer===data.viewer.email);
   const open=mine.filter(a=>a.status!=="Complete").length;
   $("identity").innerHTML="<b>"+esc(data.viewer.name)+"</b><small>"+esc(data.viewer.email)+" · "+esc(data.viewer.role)+"</small>";
-  const NAVG={"This Week":0,Overview:0,Dashboard:0,Planner:0,"My Desk":0,"My Queue":0,Screened:0,Allocation:0,"All Assignments":0,Clients:0,Synchrony:0,"Line Listing":0,"Search & Pull":1,Search:1,Discover:1,Library:1,Batches:1,Watchlists:1,Archive:1,Team:2,Admin:2,Audit:2,Settings:2,Account:2}, NAVL=["Work","Sources","Team"];
+  const NAVG={"This Week":0,Dashboard:0,Planner:0,"My Desk":0,"My Queue":0,Screened:0,Allocation:0,"All Assignments":0,Clients:0,Synchrony:0,"Line Listing":0,"Search & Pull":1,Search:1,Discover:1,Library:1,Batches:1,Watchlists:1,Archive:1,Team:2,Admin:2,Audit:2,Settings:2,Account:2}, NAVL=["Work","Sources","Team"];
   const navTabs=tabs.map((x,i)=>[x,i]).sort((a,b)=>(NAVG[a[0]]||0)-(NAVG[b[0]]||0)||a[1]-b[1]).map(x=>x[0]);
   let lastG=-1;
   $("nav").innerHTML=navTabs.map(x=>{const g=NAVG[x]||0,head=g!==lastG?'<div class="navlabel">'+NAVL[g]+'</div>':"";lastG=g;return head+'<button class="navbtn" title="'+x+'" data-tab="'+x+'" '+(x===tab?'aria-current="page"':'')+'>'+ic(x)+'<span class="nl">'+x+'</span>'+(x==="My Queue"&&open?'<span class="n">'+open+"</span>":"")+'</button>';}).join("");
   $("heading").textContent=tab; $("subhead").textContent=subtitles[tab];
   const watchOptions=data.watches.map(w=>'<option value="'+esc(encodeURIComponent(w.portfolio)+"|"+encodeURIComponent(w.molecule||""))+'">'+esc(w.portfolio+(w.molecule?" · "+w.molecule:""))+'</option>').join("");
   let html="";
-  if(tab==="Overview"){
+  let ovHtml="";
+  if(tab==="This Week"&&manager){
     const mon=data.monitoring||{}, tile=(label,n,target,special,hot)=>'<button type="button" class="card" data-monitor="'+target+'|'+special+'" style="text-align:left;cursor:pointer;padding:12px'+(hot&&n?";border-color:var(--red)":"")+'"><div class="sub">'+label+'</div><div style="font-size:24px;font-weight:600">'+n+'</div></button>';
     var monitorHtml=panel("Central monitoring",'<div style="display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(150px,1fr))">'+tile("Import gaps",mon.importGaps||0,"Batches","",true)+tile("Evidence pending",mon.pendingEvidence||0,"All Assignments","pendingevidence",false)+tile("Unassigned",mon.unassigned||0,"All Assignments","unassigned",true)+tile("Overdue reviews",mon.overdue||0,"All Assignments","overdue",true)+tile("QC returned",mon.qcReturned||0,"All Assignments","qcreturned",true)+tile("Waiting for QC",mon.qcPending||0,"All Assignments","qcpending",false)+'</div>',"Click a count to open the matching list.");
     const done=items.filter(a=>a.status==="Complete").length, pct=items.length?Math.round(done/items.length*100):0;
@@ -12226,7 +12227,7 @@ function render() {
     const portfolios=[...new Set(items.map(a=>a.portfolio))].sort();
     const checkedOa=arts.filter(a=>a.oaCheckedAt), openOa=checkedOa.filter(a=>a.oaIsOpen);
     const oaCounts={};checkedOa.forEach(a=>{oaCounts[a.oaStatus]=(oaCounts[a.oaStatus]||0)+1;});
-    html=monitorHtml+'<div class="cards">'+stat("Unique citations",arts.length,"Batches")+stat("Assigned",items.filter(a=>a.reviewer).length,"Team")+stat("Unassigned",items.filter(a=>!a.reviewer).length,"alert",true)+stat("Complete",done,"My Queue")+stat("Retraction alerts",alerts,"alert",true)+stat("Open access %",checkedOa.length?Math.round(openOa.length/checkedOa.length*100):0,"Watchlists")+'</div>'+
+    ovHtml=monitorHtml+'<div class="cards">'+stat("Unique citations",arts.length,"Batches")+stat("Assigned",items.filter(a=>a.reviewer).length,"Team")+stat("Unassigned",items.filter(a=>!a.reviewer).length,"alert",true)+stat("Complete",done,"My Queue")+stat("Retraction alerts",alerts,"alert",true)+stat("Open access %",checkedOa.length?Math.round(openOa.length/checkedOa.length*100):0,"Watchlists")+'</div>'+
       '<div class="grid2">'+panel("Screening progress",'<div class="row"><span>'+done+" of "+items.length+' complete</span><b>'+pct+'%</b></div><div class="bar"><i data-width="'+pct+'"></i></div>'+
         portfolios.map(p=>{const list=items.filter(a=>a.portfolio===p),d=list.filter(a=>a.status==="Complete").length;return '<div class="row"><span>'+esc(p)+'</span><span class="sub">'+d+" / "+list.length+"</span></div>";}).join(""))+
       panel("By source",(data.config.sources||[]).map(x=>{const n=arts.filter(a=>sourceOf(a)===x.id).length;return '<div class="row"><span>'+esc(x.label)+(x.active?"":' <span class="sub">(not enabled)</span>')+'</span><b>'+n+'</b></div>';}).join(""),"PubMed articles are kept separate from government agency material everywhere: queues, Library folders and exports.")+
@@ -12380,7 +12381,7 @@ function render() {
   if(tab==="My Desk")html=deskHtml();
   if(tab==="Planner")html='<div id="plbox"><div class="skel"></div><div class="skel"></div></div>';
   if(tab==="Dashboard")html='<div id="dbbox"><div class="skel"></div><div class="skel"></div></div>';
-  if(tab==="This Week"&&manager)html='<div id="twbox"><div class="skel"></div><div class="skel"></div></div>';
+  if(tab==="This Week"&&manager)html='<div id="twbox"><div class="skel"></div><div class="skel"></div></div><h3 style="margin:22px 0 8px">Overview and central monitoring</h3>'+ovHtml;
   if(tab==="Allocation"&&manager)html='<div id="alcbox"><div class="skel"></div><div class="skel"></div></div>';
   if(tab==="Screened")html='<div id="scbox"><div class="skel"></div><div class="skel"></div></div>';
   if(tab==="Line Listing")html='<div id="llbox"><div class="skel"></div><div class="skel"></div></div>';

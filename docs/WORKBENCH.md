@@ -759,3 +759,7 @@ This is why, for example, a methimazole week could show 0 articles: by publicati
 - **Managers can still route anything to anyone, and can reassign.** In **Allocation → Reassign work** a manager moves everything one person holds to another person (as DE, as QC, as medical reviewer, or all), optionally for one client. **Preview** first shows how many items move and which cannot (for example: the person is not a QC for that client, the case is signed, or the QC would be the DE). A reason is required. Comments, flags, drafts and history stay with the item, and the history records who moved it, from whom and why.
 - **This Week → Needs a manager** lists work sent back three times or more and work waiting with someone who is away, each with a **Reassign…** button.
 - Every send, send-back and reassign is recorded in the audit trail.
+
+## Manager home: This Week and Overview merged
+
+The manager's "Overview" tab is gone. **This Week** is the single home screen: the week's tiles and panels first, then "Overview and central monitoring" below (monitoring tiles, totals, screening progress, sources, open access, needs attention, recent batches). Nothing was removed.
