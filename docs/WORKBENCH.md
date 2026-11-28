@@ -725,3 +725,12 @@ Every time shown in the app, and in its exports, is India time (IST, UTC+05:30) 
   - The sign-in layer lets through only `GET /portal/<43-character link>` and its Word download, at most 60 requests per address in 15 minutes.
   - The page loads no scripts and is not indexed by search engines.
   - Nothing else in the app is reachable without signing in.
+
+## IRD: one batch day (Sunday)
+
+From production on, every article's IRD is **Sunday**, the day the alert emails reach the mailbox. It is the Sunday that closes the week the article belongs to, whenever the pull actually runs.
+- **Pulls with dates** (the automatic weekly pull, client pulls, retries, missed-article pulls): the IRD is the Sunday that closes the searched week. A pull that runs late, on Monday or Tuesday, keeps that week's Sunday; it no longer gets a Monday IRD.
+- **Alert-email pulls:** they take the Sunday the email was sent.
+- **Single pulls without dates** (PMID lists, one molecule): they get the Sunday that closes the week they were pulled in.
+- **Settings → IRD** can choose Monday instead for everyone. **Re-stamp unscreened articles** sets the batch-day IRD and screening due date on every article not screened yet; screened articles keep their IRD, and each change is noted in the article's history and the audit trail.
+- **Clients tab:** each client has "IRD = Sunday of the batch week" ticked by default. Untick it only for a client whose IRD must be the day pulled.
