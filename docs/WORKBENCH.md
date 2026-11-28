@@ -771,3 +771,8 @@ The missed-article panel (Search & Pull → PubMed alerts) has a **Dismiss all (
 ## Screening: move through the list without closing
 
 In the Screen citation window, **Previous / Next** buttons and the **Left / Right arrow keys** open the neighbouring article from the list the screener clicked in (the queue as filtered). The header shows the position and what is left ("3 of 100 · 97 left"). **Save & next** saves the disposition and opens the next article. Arrow keys do nothing while typing in a note or choosing in a list. Also fixed oversized headings in the disposition and "Patients, drugs and events" cards.
+
+## Excluded articles linked to the Word export; same navigation for every role
+
+- When an article is **Excluded**, the Screen citation window shows a "Rejected article list" card: it states the article is in the client's Word file for that IRD week (DE comment first, QC comment just below), with **Download Word** and **Open in Screened**.
+- Previous / Next, the arrow keys, the position counter and **Save & next** are the same window for every role, so they work for DE, QC, medical reviewer and manager from any list that has Open buttons (My Queue, My Desk, All Assignments). The Screened cards also got an **Open** button, so QC, medical reviewers and managers can step through the rejected or safety-present list article by article.
