@@ -726,14 +726,20 @@ Every time shown in the app, and in its exports, is India time (IST, UTC+05:30) 
   - The page loads no scripts and is not indexed by search engines.
   - Nothing else in the app is reachable without signing in.
 
-## IRD: one batch day (Sunday)
+## IRD (Day 0): pull day or mailbox day, whichever is earlier
 
-From production on, every article's IRD is **Sunday**, the day the alert emails reach the mailbox. It is the Sunday that closes the week the article belongs to, whenever the pull actually runs.
-- **Pulls with dates** (the automatic weekly pull, client pulls, retries, missed-article pulls): the IRD is the Sunday that closes the searched week. A pull that runs late, on Monday or Tuesday, keeps that week's Sunday; it no longer gets a Monday IRD.
-- **Alert-email pulls:** they take the Sunday the email was sent.
-- **Single pulls without dates** (PMID lists, one molecule): they get the Sunday that closes the week they were pulled in.
-- **Settings → IRD** can choose Monday instead for everyone. **Re-stamp unscreened articles** sets the batch-day IRD and screening due date on every article not screened yet; screened articles keep their IRD, and each change is noted in the article's history and the audit trail.
-- **Clients tab:** each client has "IRD = Sunday of the batch week" ticked by default. Untick it only for a client whose IRD must be the day pulled.
+IRD (Day 0) is the day the company first had the article: the day it was **pulled** into the app, or the day the weekly alert email **reached the mailbox** for the week the article belongs to (Sunday by default), whichever is earlier. It is never a future date.
+
+| Situation | IRD |
+|---|---|
+| The weekly pull runs on Sunday | Sunday |
+| Pulled mid-week (before the email) | The pull day |
+| Last week's article pulled late (Monday, Tuesday, a retry or a missed-article pull) | Last week's Sunday, when the email reached the mailbox |
+| Pull from an uploaded alert email | The Sunday the email was sent |
+| PMID list or single-molecule pull | The pull day |
+
+- **Settings → IRD:** "Mailbox day of the weekly alert emails" can be Monday instead of Sunday. **Re-stamp unscreened articles** applies the rule, with each article's own pull day, to articles not screened yet. Screened articles keep their IRD, and changes are noted in the history and the audit trail.
+- **Clients tab:** "IRD = pull day or Sunday mailbox day, whichever is earlier" is ticked by default. Untick it for a client whose IRD must always be the pull day.
 
 ## Count like PubMed alerts: the default for every client
 

@@ -442,7 +442,7 @@ test("a publication-date pull also pulls the articles added to PubMed in the sam
   assert.equal(off.body.results[0].alertExtra, null);
 });
 
-test("IRD = one batch day (Sunday by default) closing the week an article belongs to, whenever the pull runs; Monday by setting; day pulled by client opt-out", async () => {
+test("IRD (Day 0) = the pull day or the mailbox day (Sunday) of the article's week, whichever is earlier; never in the future; Monday by setting; day pulled by client opt-out", async () => {
   const { makeEnv: mk, MANAGER: M, fakeNcbi: fk, withFetch: wf } = await import("./helpers.mjs");
   const today = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10), add = (d, n) => new Date(Date.parse(d + "T00:00:00Z") + n * 864e5).toISOString().slice(0, 10);
   const wd = d => ((new Date(d + "T00:00:00Z").getUTCDay() + 6) % 7) + 1, next = (d, w) => { while (wd(d) !== w) d = add(d, 1); return d; };
@@ -454,8 +454,8 @@ test("IRD = one batch day (Sunday by default) closing the week an article belong
   await wf(ncbi.handler, () => t.call(M, "/api/pull-client", { client: "n", from: mon, to: add(sun, -1) }));
   let st = await t.state(); assert.equal(st.assignments.find(a => a.pmid === "61").ird, sun, "a late pull of that week keeps the week's Sunday, not the pull day");
   await wf(ncbi.handler, () => t.call(M, "/api/pull-client", { client: "n", from: add(today, -3), to: today }));
-  st = await t.state(); assert.equal(st.assignments.find(a => a.pmid === "62").ird, next(today, 7), "a pull this week gets this week's Sunday");
-  assert.ok(st.assignments.every(a => wd(a.ird) === 7), "no Monday IRDs");
+  st = await t.state(); assert.equal(st.assignments.find(a => a.pmid === "62").ird, today, "a pull before this week's mailbox day: Day 0 is the pull day");
+  assert.ok(st.assignments.every(a => a.ird <= today), "never a future IRD");
   // Monday by setting
   await t.call(M, "/api/settings", { irdWeekday: 1 });
   await wf(ncbi.handler, () => t.call(M, "/api/pull-client", { client: "n", from: add(mon, -7), to: add(sun, -8) }));
@@ -463,6 +463,9 @@ test("IRD = one batch day (Sunday by default) closing the week an article belong
   await t.call(M, "/api/settings", { irdWeekday: 7 });
   // a client set to day pulled
   await t.call(M, "/api/client-auto", { client: "n", irdRule: "pulled" }); assert.equal((await t.state()).clients[0].irdRule, "pulled");
+  const n0 = fk([{ pmid: "66", date: add(sun, -4) }]);
+  await wf(n0.handler, () => t.call(M, "/api/pull-client", { client: "n", from: mon, to: sun }));
+  assert.equal((await t.state()).assignments.find(a => a.pmid === "66").ird, today, "a client set to day pulled: the pull day even for last week");
   await t.call(M, "/api/client-auto", { client: "n", irdRule: "receipt" }); assert.equal((await t.state()).clients[0].irdRule, undefined, "back to the batch day");
   // re-stamp: an unscreened article with a Monday IRD gets the batch Sunday
   const s2 = await t.state(); const a61 = s2.assignments.find(a => a.pmid === "61"); a61.ird = add(sun, 1); await t.BUCKET.put("bench.json", JSON.stringify(s2));
