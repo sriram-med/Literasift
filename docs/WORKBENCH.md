@@ -788,3 +788,7 @@ A **Medical review** tile and a **Medical review** column in both the Clients an
 ## Allocation by number (image)
 
 Allocation tab → **Allocation by number (image)**: a PNG per week with, for each client, the article numbers and who has them ("No. 1 to 10: DE, QC", with the article count). Consecutive numbers with the same DE and QC are joined; unallocated numbers show "not allocated". It never shows molecule names, article titles or PMIDs, so it can be shared.
+
+## Copy any table (for email)
+
+Every place that makes an image of counts also has a **Copy table** button that puts the same numbers on the clipboard as a real table (it pastes with its borders and header into Outlook, Gmail, Word or Excel; plain-text fallback is tab-separated). Where: Dashboard (client counts and team counts), This Week (client and team), Allocation (numbers per client, team counts), Screened (counts per client), Search & Pull → pulled articles (counts, next to the existing article table copy). The allocation-by-number table carries no molecule names. Also removed an always-empty "Medical review" column from the team counts image.
