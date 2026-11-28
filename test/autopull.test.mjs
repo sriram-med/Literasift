@@ -384,7 +384,7 @@ test("a client counted like PubMed alerts is pulled by the date articles enter P
   const s = await t.call(M, "/api/scheduler-status", {}); assert.equal(s.body.perClient.find(x => x.id === "n").countBy, "alerts");
   assert.equal(s.body.perWatch.find(x => x.molecule === "carmustine").missing, 0, "monitoring coverage is kept by entry date");
   // switched off again: publication date
-  await t.call(M, "/api/client-auto", { client: "n", alerts: false }); assert.equal((await t.state()).clients[0].dateBasis, undefined);
+  await t.call(M, "/api/client-auto", { client: "n", alerts: false }); assert.equal((await t.state()).clients[0].dateBasis, "pdat");
   // the paste box schedule line can set it too
   await t.call(M, "/api/saved-search-bulk", { client: "n", text: "schedule | every: weekly | day: Sunday | time: 06:00 | count: alerts" });
   assert.equal((await t.state()).clients[0].dateBasis, "crdt");
@@ -468,4 +468,22 @@ test("IRD = one batch day (Sunday by default) closing the week an article belong
   const s2 = await t.state(); const a61 = s2.assignments.find(a => a.pmid === "61"); a61.ird = add(sun, 1); await t.BUCKET.put("bench.json", JSON.stringify(s2));
   assert.ok((await t.call(M, "/api/ird-apply", {})).body.changed >= 1);
   assert.equal((await t.state()).assignments.find(a => a.pmid === "61").ird, sun);
+});
+
+test("count like PubMed alerts is the default for every client; a client can be set to publication date; Settings can change the default", async () => {
+  const { makeEnv: mk, MANAGER: M, fakeNcbi: fk, withFetch: wf } = await import("./helpers.mjs");
+  const ago = n => new Date(Date.now() + 5.5 * 3600000 - n * 864e5).toISOString().slice(0, 10);
+  const t = await mk({ clients: [{ id: "n", name: "Navinta" }, { id: "l", name: "Laurus", dateBasis: "pdat" }], schema: { grouping: "client" },
+    watches: [{ portfolio: "Navinta", molecule: "methimazole", query: "Methimazole", names: [], client: "n" }, { portfolio: "Laurus", molecule: "trientine", query: "((trientine))", names: [], client: "l" }] });
+  const st0 = await t.state(); delete st0.settings.countDefault; await t.BUCKET.put("bench.json", JSON.stringify(st0));
+  const ncbi = fk([{ pmid: "1", date: ago(1) }]);
+  await wf(ncbi.handler, () => t.call(M, "/api/scheduled", { force: true }));
+  const terms = ncbi.calls.filter(c => c.startsWith("esearch")).map(c => c.slice(13));
+  assert.ok(terms.some(x => x.toLowerCase().includes("methimazole") && x.includes("[crdt]")), "a client with no setting counts like the alert emails");
+  assert.ok(terms.some(x => x.includes("trientine") && x.includes("[dp]")), "a client set to publication date keeps it");
+  const s = (await t.call(M, "/api/scheduler-status", {})).body;
+  assert.equal(s.perClient.find(x => x.id === "n").countBy, "alerts"); assert.equal(s.perClient.find(x => x.id === "l").countBy, "publication");
+  assert.equal((await (await t.get(M, "/api/state")).json()).config.countDefault, "alerts");
+  await t.call(M, "/api/settings", { countDefault: "publication" });
+  assert.equal((await t.call(M, "/api/scheduler-status", {})).body.perClient.find(x => x.id === "n").countBy, "publication", "the default can be changed in Settings");
 });

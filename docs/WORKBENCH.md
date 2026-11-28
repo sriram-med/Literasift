@@ -734,3 +734,12 @@ From production on, every article's IRD is **Sunday**, the day the alert emails 
 - **Single pulls without dates** (PMID lists, one molecule): they get the Sunday that closes the week they were pulled in.
 - **Settings → IRD** can choose Monday instead for everyone. **Re-stamp unscreened articles** sets the batch-day IRD and screening due date on every article not screened yet; screened articles keep their IRD, and each change is noted in the article's history and the audit trail.
 - **Clients tab:** each client has "IRD = Sunday of the batch week" ticked by default. Untick it only for a client whose IRD must be the day pulled.
+
+## Count like PubMed alerts: the default for every client
+
+Every client is now pulled and counted by the **date articles are added to PubMed** [crdt], the way the My NCBI "What's new" alert emails count, unless it is explicitly set to publication date.
+- **Settings → IRD → "Count and pull every client by"** sets the default: date added (alerts, the default) or publication date.
+- **Clients tab:** "Count like PubMed alerts" is ticked for every client by default. Untick it only for a client whose contract counts by publication date; that choice is stored for the client and outlasts any change to the default.
+- Pulls, the automatic schedule, the per-drug week counts, the reconciliation and the missed-article check all follow the same setting. The daily late-arrival sweep by publication date runs only for publication-date clients.
+
+This is why, for example, a methimazole week could show 0 articles: by publication date there were none, but by date added there was the one article the alert email listed.
