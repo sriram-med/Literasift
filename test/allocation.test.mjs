@@ -47,7 +47,10 @@ test("allocation shows this week by default; rejections QC agrees with are archi
   st.assignments.forEach((a, i) => { a.ird = i < 3 ? d(0) : "2026-01-05"; a.reviewer = SCREENER; });
   const t = await makeEnv(st);
   const wk = (await t.call(MANAGER, "/api/allocation-list", {})).body;
-  assert.equal(wk.rows.length, 3, "older weeks are not listed"); assert.ok(wk.from <= d(0) && wk.to >= d(0));
+  assert.equal(wk.rows.filter(r => !r.carry).length, 3, "this week's articles");
+  assert.equal(wk.rows.filter(r => r.carry).length, 3, "unscreened articles of earlier weeks are carried over");
+  assert.ok(wk.rows.slice(0, 3).every(r => r.carry), "carried-over articles come first");
+  assert.equal((await t.call(MANAGER, "/api/allocation-list", { carry: false })).body.rows.length, 3, "without carry-over only this week"); assert.ok(wk.from <= d(0) && wk.to >= d(0));
   const mon = new Date(wk.from + "T00:00:00Z"); assert.equal(mon.getUTCDay(), 1, "weeks start on Monday");
   await t.call(SCREENER, "/api/disposition", { id: "a1", value: "excluded", reason: "No adverse event" });
   await t.call(SCREENER, "/api/disposition", { id: "a2", value: "excluded", reason: "No adverse event" });

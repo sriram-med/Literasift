@@ -673,3 +673,8 @@ The missed-article alarm now checks each client the way that client counts: aler
 - **Reopen** removes the signature, so comments can change again.
 
 Both actions ask for confirmation first and are recorded in the audit trail.
+
+### Capacity and carry-over in Allocation
+
+- **Carry-over.** Articles from earlier weeks that are still not screened, or were sent back by QC, are listed with this week's, first in each client and marked "carried over". The client list shows how many each client has. They are given out before the new ones.
+- **Capacity.** "Share the week between teams" uses each DE's capacity (set on the Team tab) minus the articles they still have to screen. A DE away for the whole week gets nothing; a DE away for part of the week gets a smaller share. Team cards show the capacity and the free capacity. With no capacities set, the shares are equal.
