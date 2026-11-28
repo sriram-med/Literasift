@@ -694,3 +694,13 @@ Each pack is recorded in the audit trail.
 
 - When an article is pulled for more than one client, its cards (My Queue, one-by-one view, Screened) show "also for <client> (<decision>)". **This Week → Same article, several clients** lists this week's shared articles, with differing decisions first.
 - **This Week → Retraction watch** lists screened articles that have since been retracted, corrected or flagged (Crossref and PubMed, rechecked every 30 days). **Acknowledge** records what was done and removes the article from the list.
+
+## India time everywhere
+
+Every time shown in the app, and in its exports, is India time (IST, UTC+05:30) and is labelled "IST". This covers:
+- the Word files (sent, generated, signed);
+- the client pack summary, case signatures and the PDF cover;
+- the audit list, This Week, the missed-article card and Archive;
+- version history and the Settings cards.
+
+"Today", "this week" and the date ranges also follow the India date, so between midnight and 05:30 the app no longer uses yesterday's date. Times are still stored in UTC. Case signature text shows the IST time with the stored UTC time beside it, and the audit CSV has both columns: "Time (IST)" and "Time (UTC, as stored)".
