@@ -12930,7 +12930,9 @@ async function portalPage(request, env, path) {
   await audit(env, { by:"portal:" + c.name, action:m[2] ? "portal.download" : "portal.view", target:c.name, detail:{ week:wk.from, kind:url.searchParams.get("k") || "" } });
   const headers = { "Cache-Control":"no-store", "X-Robots-Tag":"noindex, nofollow", "Referrer-Policy":"no-referrer", "X-Content-Type-Options":"nosniff" };
   if (m[2]) { const k = url.searchParams.get("k") === "safety" ? "safety" : "rejected";
-    return new Response(screenedDocx(k === "safety" ? saf : rej, k, { from:wk.from, to:wk.to }), { headers:{ ...headers, "Content-Type":"application/vnd.openxmlformats-officedocument.wordprocessingml.document", "Content-Disposition":'attachment; filename="' + String(c.name).replace(/[^A-Za-z0-9]+/g, "_") + "_" + k + "_" + wk.from + '.docx"' } }); }
+    // The client's copy carries no reviewer names: "DE comment", "QC comment" and "Medical reviewer comment" only.
+    const anon = list => list.map(r => ({ ...r, deName:"", qcName:"", mrName:"", deBy:"", qcBy:"" }));
+    return new Response(screenedDocx(anon(k === "safety" ? saf : rej), k, { from:wk.from, to:wk.to }), { headers:{ ...headers, "Content-Type":"application/vnd.openxmlformats-officedocument.wordprocessingml.document", "Content-Disposition":'attachment; filename="' + String(c.name).replace(/[^A-Za-z0-9]+/g, "_") + "_" + k + "_" + wk.from + '.docx"' } }); }
   const e = x => String(x ?? "").replace(/[&<>"']/g, ch => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[ch]));
   const per = {}; for (const a of state.assignments || []) { if (clientIdFor(state, a) !== c.id) continue; const ird = irdOf(state, a); if (ird < wk.from || ird > wk.to) continue;
     const ms = a.molecules || [], drug = ms.length > 1 && overlapOf(state, c.id) === "once" ? primaryMolecule(ms) : ms[0] || "-", x = (per[drug] ||= { n:0, rej:0, saf:0, open:0 }); x.n++;

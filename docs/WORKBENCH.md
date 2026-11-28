@@ -719,7 +719,7 @@ Every time shown in the app, and in its exports, is India time (IST, UTC+05:30) 
 ## Client portal (Clients tab → client → Client portal, managers)
 
 - **Make a link.** "Make a link" creates a private read-only page for the client, valid for 30, 90, 180 or 365 days. The link is shown once: copy it then. Only a hash of it is stored, so nobody can read it back later.
-- **What the client sees.** The week by IRD (with earlier weeks), the counts per drug, the safety present articles, and the rejections QC agreed with. Each article shows the screening comment in the client's wording. The page also offers the two Word files. No sign-in is needed, and no reviewer names or email addresses appear on the page itself; the Word files carry the same names as the client pack.
+- **What the client sees.** The week by IRD (with earlier weeks), the counts per drug, the safety present articles, and the rejections QC agreed with. Each article shows the screening comment in the client's wording. The page also offers the two Word files. No sign-in is needed, and no reviewer names or email addresses appear on the page or in its Word files, which read "DE comment", "QC comment" and "Medical reviewer comment" without names. The Word files made inside the app keep the names.
 - **Replace or revoke.** Making a new link stops the old one. **Revoke** stops it at once, and expired links stop by themselves. The card shows the expiry date and the number of views. Every view and download is recorded in the audit trail.
 - **Safety measures.**
   - The sign-in layer lets through only `GET /portal/<43-character link>` and its Word download, at most 60 requests per address in 15 minutes.
