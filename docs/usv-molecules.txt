@@ -35,6 +35,7 @@ vildagliptin and pioglitazone, Pioz-V
 vildagliptin and dapagliflozin, Jalra-DP
 acitretin, Trustretin
 sugammadex, Sugammadex
+USV Pen
 dapagliflozin and pioglitazone
 dapagliflozin and vildagliptin and metformin
 telmisartan and chlortalidone, Tazloc CT
