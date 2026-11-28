@@ -112,3 +112,22 @@ test("this week: totals and per client by IRD, managers only", async () => {
   assert.equal(r.clients[0].name, "Square"); assert.equal(r.clients[0].pulled, 3); assert.equal(r.clients[0].withIrd, 4);
   assert.equal((await t.call(MANAGER, "/api/this-week", { week: -1 })).body.totals.pulled, 0);
 });
+
+test("same article for several clients (decisions compared) and retraction watch with acknowledgement", async () => {
+  const d = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+  const st = seed();
+  st.clients.push({ id: "c2", name: "Laurus" }); st.watches.push({ portfolio: "Laurus", molecule: "calcium", query: "calcium", client: "c2" });
+  st.assignments = [{ id: "x1", pmid: "1", portfolio: "Square", molecules: ["calcium"], reviewer: SCREENER, status: "Pending", ird: d }, { id: "x2", pmid: "1", portfolio: "Laurus", molecules: ["calcium"], reviewer: SCREENER2, status: "Pending", ird: d }];
+  st.articles["1"].retractionStatus = "Retracted"; st.articles["1"].retractionNotices = [{ label: "Retracted", doi: "10.1/x", date: "2026-11-20" }];
+  const t = await makeEnv(st);
+  await t.call(SCREENER, "/api/disposition", { id: "x1", value: "excluded", reason: "No adverse event" });
+  await t.call(SCREENER2, "/api/disposition", { id: "x2", value: "potential_icsr", note: "case" });
+  const view = await (await t.get(SCREENER, "/api/state")).json();
+  const a = view.assignments.find(x => x.id === "x1"); assert.deepEqual(a.others, [{ client: "Laurus", decision: "Potential ICSR", reason: "" }]);
+  const r = (await t.call(MANAGER, "/api/this-week", {})).body;
+  assert.equal(r.shared.length, 1); assert.equal(r.shared[0].conflict, true, "rejected for one client, ICSR for the other");
+  assert.equal(r.retractions.length, 1); assert.equal(r.retractions[0].status, "Retracted");
+  assert.equal((await t.call(SCREENER, "/api/retraction-ack", { pmid: "1" })).status, 403);
+  await t.call(MANAGER, "/api/retraction-ack", { pmid: "1", note: "Client informed" });
+  assert.equal((await t.call(MANAGER, "/api/this-week", {})).body.retractions.length, 0);
+});

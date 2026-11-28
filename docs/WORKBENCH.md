@@ -689,3 +689,8 @@ Choose one client and the IRD dates, then press **Client pack (ZIP)**. The ZIP h
 - a short summary: counts, QC state, and who made the pack and when.
 
 Each pack is recorded in the audit trail.
+
+## Same article for several clients, and retraction watch
+
+- When an article is pulled for more than one client, its cards (My Queue, one-by-one view, Screened) show "also for <client> (<decision>)". **This Week → Same article, several clients** lists this week's shared articles, with differing decisions first.
+- **This Week → Retraction watch** lists screened articles that have since been retracted, corrected or flagged (Crossref and PubMed, rechecked every 30 days). **Acknowledge** records what was done and removes the article from the list.
