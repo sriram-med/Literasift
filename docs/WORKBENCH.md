@@ -792,3 +792,7 @@ Allocation tab → **Allocation by number (image)**: a PNG per week with, for ea
 ## Copy any table (for email)
 
 Every place that makes an image of counts also has a **Copy table** button that puts the same numbers on the clipboard as a real table (it pastes with its borders and header into Outlook, Gmail, Word or Excel; plain-text fallback is tab-separated). Where: Dashboard (client counts and team counts), This Week (client and team), Allocation (numbers per client, team counts), Screened (counts per client), Search & Pull → pulled articles (counts, next to the existing article table copy). The allocation-by-number table carries no molecule names. Also removed an always-empty "Medical review" column from the team counts image.
+
+## Allocation: who appears in which dropdown
+
+The **DE** dropdowns (ranges, teams) list only data-entry people: anyone with the screener role, or a reviewer who has no QC or medical reviewer role. QC and medical reviewers (and managers who are not set up as screeners) are left out. The QC and medical reviewer dropdowns are unchanged, and **Reassign work** still lists everybody.

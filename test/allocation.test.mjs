@@ -134,3 +134,12 @@ test("same article for several clients (decisions compared) and retraction watch
   await t.call(MANAGER, "/api/retraction-ack", { pmid: "1", note: "Client informed" });
   assert.equal((await t.call(MANAGER, "/api/this-week", {})).body.retractions.length, 0);
 });
+
+test("the DE choices hold only data-entry people: QC and medical reviewers are left out", async () => {
+  const st = seed(); st.memberships = [{ email: QC, portfolio: "Square", role: "qc" }, { email: QC2, portfolio: "Square", role: "medical_reviewer" }, { email: SCREENER, portfolio: "Square", role: "screener" }];
+  const t = await makeEnv(st);
+  const people = (await t.call(MANAGER, "/api/allocation-list", { from: "", to: "" })).body.people, de = e => people.find(p => p.email === e).de;
+  assert.equal(de(SCREENER), true); assert.equal(de(SCREENER2), true, "a reviewer with no QC or medical role is a DE");
+  assert.equal(de(QC), false); assert.equal(de(QC2), false); assert.equal(de(MANAGER), false);
+  assert.ok(people.length >= 5, "everyone is still listed for the Reassign panel");
+});
