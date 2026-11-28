@@ -780,3 +780,7 @@ In the Screen citation window, **Previous / Next** buttons and the **Left / Righ
 ## Country of the adverse event, highlighted in screening
 
 Every role sees it in the Screen citation window (a highlighted bar under the title: green when the patient's country is stated in the abstract, amber when it is inferred from the first author's affiliation or the journal, red "Not found" with a hint to check the full text), as a badge on every Screened card, and in the Word export as a highlighted "Country of the event" line under each article.
+
+## This Week: medical review
+
+A **Medical review** tile and a **Medical review** column in both the Clients and Teams tables. Every safety present article (potential ICSR or aggregate safety) of the week counts as *waiting* until the medical reviewer writes a comment, then as *done*. The Teams column also names the team's medical reviewer and counts per DE.

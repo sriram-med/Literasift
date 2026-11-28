@@ -110,6 +110,9 @@ test("this week: totals and per client by IRD, managers only", async () => {
   const r = (await t.call(MANAGER, "/api/this-week", {})).body;
   assert.equal(r.totals.pulled, 3, "by the day pulled"); assert.equal(r.totals.withIrd, 4); assert.equal(r.totals.screened, 2); assert.equal(r.totals.open, 2); assert.equal(r.totals.rejected, 1); assert.equal(r.totals.safety, 1); assert.equal(r.totals.icsr, 1);
   assert.equal(r.clients[0].name, "Square"); assert.equal(r.clients[0].pulled, 3); assert.equal(r.clients[0].withIrd, 4);
+  assert.equal(r.totals.mrWaiting, 1, "the safety present article waits for medical review"); assert.equal(r.totals.mrDone, 0); assert.equal(r.mrByDe[SCREENER2].waiting, 1);
+  const st2 = await t.state(); st2.assignments.find(x => x.id === "a2").mrComment = { note: "Reviewed", by: "mr@example.org", at: new Date().toISOString() }; await t.BUCKET.put("bench.json", JSON.stringify(st2));
+  const r2 = (await t.call(MANAGER, "/api/this-week", {})).body; assert.equal(r2.totals.mrWaiting, 0); assert.equal(r2.totals.mrDone, 1); assert.equal(r2.mrByDe[SCREENER2].done, 1);
   assert.equal((await t.call(MANAGER, "/api/this-week", { week: -1 })).body.totals.pulled, 0);
 });
 
