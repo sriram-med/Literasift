@@ -749,3 +749,13 @@ Every client is now pulled and counted by the **date articles are added to PubMe
 - Pulls, the automatic schedule, the per-drug week counts, the reconciliation and the missed-article check all follow the same setting. The daily late-arrival sweep by publication date runs only for publication-date clients.
 
 This is why, for example, a methimazole week could show 0 articles: by publication date there were none, but by date added there was the one article the alert email listed.
+
+## Hand-offs: assigned QC and medical reviewer, send-back and reassign
+
+- **A DE sends work only to the assigned QC.** There is no person to choose. The assigned QC is, most specific first: the QC set for that item at allocation, the QC of the DE's team (Allocation → Teams), the molecule's QC owner, then the least busy QC. Never the DE.
+- **QC sends work only back to the DE who owns it** (for changes or reconsideration, with a reason and optional flagged fields), **or on to the assigned medical reviewer**, which is the medical reviewer of the QC's team. QC cannot close or skip a step.
+- **A medical reviewer sends work back to the DE or to the QC who approved it, or closes it.**
+- **Teams now carry a medical reviewer.** In Allocation → Teams, each team has a DE, a QC and a medical reviewer. An unset medical reviewer or QC falls back to the molecule owner, then the least busy person.
+- **Managers can still route anything to anyone, and can reassign.** In **Allocation → Reassign work** a manager moves everything one person holds to another person (as DE, as QC, as medical reviewer, or all), optionally for one client. **Preview** first shows how many items move and which cannot (for example: the person is not a QC for that client, the case is signed, or the QC would be the DE). A reason is required. Comments, flags, drafts and history stay with the item, and the history records who moved it, from whom and why.
+- **This Week → Needs a manager** lists work sent back three times or more and work waiting with someone who is away, each with a **Reassign…** button.
+- Every send, send-back and reassign is recorded in the audit trail.

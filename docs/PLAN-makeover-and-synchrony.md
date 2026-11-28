@@ -123,7 +123,18 @@ Calmer, faster and consistent: fewer things on screen at once, the same control 
 5. **V2 to V4** (navigation and the work screens).
 6. **S6 Clocks**, then **S7, S8, S9** (outputs, reports, scale).
 
-## 5. Decisions needed from you
+## 5. Decisions taken
+
+1. **Assigned QC:** the DE's team QC from Allocation, with the fallbacks in 1.2. (An explicit QC set for one item at allocation is more specific, so it wins.)
+2. **Send-back target:** the original DE only; the manager can reassign.
+3. **Medical reviewer:** assigned **per QC by the manager**, in Allocation → Teams (a team is DE + QC + medical reviewer). *Not* per client or per molecule.
+4. **Reassign in flight:** when a manager moves a DE's article that is already waiting for QC, the QC stays the same.
+5. **Look:** a **new logo** with the makeover; I design three concepts for you to choose from.
+6. **Output formats and clocks per client:** still open.
+
+**Built so far:** S1 (section 1) is built: assigned QC and medical reviewer, restricted send and send-back, manager reassign with preview, and the needs-attention list.
+
+## 6. Original questions (for reference)
 
 1. **Assigned QC:** is "team QC from Allocation" the right primary rule? (My default: yes, with the fallbacks in 1.2.)
 2. **Send-back target:** should QC send back only to the original DE, or also to any DE of the client? (My default: the original DE only; the manager can reassign.)
