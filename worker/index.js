@@ -6381,12 +6381,15 @@ async function apiCore(request, env, path) {
     if (viewer.role !== "manager") return json({ error:"Manager access required." }, 403);
     const off = Math.max(-26, Math.min(0, Number(body.week) || 0)), wk = weekRange(off), today = day();
     const cname = id => (state.clients || []).find(c => c.id === id)?.name || "No client";
-    const blank = () => ({ pulled:0, screened:0, open:0, rejected:0, safety:0, icsr:0, qcWaiting:0, qcAgreed:0, sentBack:0, overdue:0, archived:0 });
+    const blank = () => ({ pulled:0, withIrd:0, screened:0, open:0, rejected:0, safety:0, icsr:0, qcWaiting:0, qcAgreed:0, sentBack:0, overdue:0, archived:0 });
     const tot = blank(), per = {};
+    // Pulled: by the day the article reached the app (India time), whatever its IRD.
+    const pulledDay = a => { const t = state.articles?.[a.pmid]?.pullAt || a.createdAt || a.allocatedAt || ""; return t ? new Date(Date.parse(t) + 5.5 * 3600000).toISOString().slice(0, 10) : ""; };
+    for (const a of state.assignments || []) { const d = pulledDay(a); if (d && d >= wk.from && d <= wk.to) { tot.pulled++; (per[cname(clientIdFor(state, a))] ||= blank()).pulled++; } }
     for (const a of state.assignments || []) {
       const ird = irdOf(state, a); if (ird < wk.from || ird > wk.to) continue;
       const c = cname(clientIdFor(state, a)), x = (per[c] ||= blank()), v = a.disposition?.value, add = k => { tot[k]++; x[k]++; };
-      add("pulled");
+      add("withIrd");
       if (v && a.status !== "QC returned") add("screened"); else { add("open"); if (a.dueAt && a.dueAt < today) add("overdue"); }
       if (v === "excluded") add("rejected"); if (v === "potential_icsr" || v === "aggregate_safety") add("safety"); if (v === "potential_icsr") add("icsr");
       if (a.qc?.status === "pending") add("qcWaiting"); if (a.qc?.status === "approved") add("qcAgreed"); if (a.qc?.status === "returned") add("sentBack");
@@ -6394,7 +6397,7 @@ async function apiCore(request, env, path) {
     }
     const missed = (state.missedAlerts || []).reduce((n, x) => n + x.pmids.length, 0);
     const docs = (state.screenedDocs || []).filter(d => String(new Date(Date.parse(d.at) + 5.5 * 3600000).toISOString()).slice(0, 10) >= wk.from && String(new Date(Date.parse(d.at) + 5.5 * 3600000).toISOString()).slice(0, 10) <= wk.to);
-    return json({ week:off, from:wk.from, to:wk.to, totals:tot, clients:Object.entries(per).map(([name, v]) => ({ name, ...v })).sort((a, b) => b.open - a.open || a.name.localeCompare(b.name)),
+    return json({ week:off, from:wk.from, to:wk.to, totals:tot, clients:Object.entries(per).map(([name, v]) => ({ name, ...v })).sort((a, b) => b.open - a.open || b.pulled - a.pulled || a.name.localeCompare(b.name)),
       teams:state.allocTeams || [], load:teamLoad(state, wk.from, wk.to), people:state.profiles.filter(p => p.active).map(p => ({ email:p.email, name:p.name || p.email })),
       missed, missedCheck:state.missedCheck || null, docs:{ sent:docs.length, done:docs.filter(d => d.status === "reviewed").length }, lastPull:(state.runs || []).map(r => r.time).filter(Boolean).sort().pop() || "" });
   }
@@ -10654,15 +10657,15 @@ async function loadThisWeek(){
 }
 function twDraw(){
   const box=$("twbox"),r=twState.out;if(!box||!r)return;const T=r.totals,fmt=d=>new Date(d+"T00:00:00Z").toLocaleString("en",{day:"numeric",month:"short",timeZone:"UTC"});
-  const pct=T.pulled?Math.round(T.screened/T.pulled*100):0;
+  const pct=T.withIrd?Math.round(T.screened/T.withIrd*100):0;
   const tile=(label,n,tone,sub)=>'<div class="twtile'+(tone?" "+tone:"")+'"><span class="sub">'+label+'</span><b>'+n+'</b>'+(sub?'<span class="sub">'+sub+'</span>':"")+'</div>';
   const nav='<div class="twnav"><button type="button" class="btn outline sm" data-twwk="-1">&lsaquo;</button><b>'+(r.week===0?"This week":r.week===-1?"Last week":"Week")+'</b><span class="sub">IRD '+fmt(r.from)+' to '+fmt(r.to)+(r.lastPull?' · last pull '+esc(String(r.lastPull).slice(0,16).replace("T"," "))+' UTC':"")+'</span><button type="button" class="btn outline sm" data-twwk="1"'+(r.week>=0?" disabled":"")+'>&rsaquo;</button>'+
     '<span style="margin-left:auto;display:flex;gap:6px"><button type="button" class="btn outline sm" data-twimg="clients">Counts per client (image)</button><button type="button" class="btn outline sm" data-twimg="teams">Team counts (image)</button></span></div>';
-  const tiles='<div class="twtiles">'+tile("Pulled",T.pulled,"","by IRD this week")+tile("Screened",T.screened,"",pct+"% done")+tile("Not screened",T.open,T.open?"amber":"")+tile("Overdue",T.overdue,T.overdue?"red":"","past the screening deadline")+
+  const tiles='<div class="twtiles">'+tile("Pulled",T.pulled,"","pulled this week · "+T.withIrd+" with IRD this week")+tile("Screened",T.screened,"",pct+"% of IRD this week")+tile("Not screened",T.open,T.open?"amber":"")+tile("Overdue",T.overdue,T.overdue?"red":"","past the screening deadline")+
     tile("Rejected",T.rejected,"",T.archived+" archived after QC")+tile("Safety present",T.safety,T.icsr?"red":"",T.icsr+" potential ICSR")+tile("Waiting for QC",T.qcWaiting,T.qcWaiting?"amber":"",T.qcAgreed+" agreed, "+T.sentBack+" sent back")+
     tile("Missed in PubMed",r.missed,r.missed?"red":"",r.missedCheck?"checked "+esc(String(r.missedCheck.at||"").slice(0,10)):"not checked yet")+tile("Word files",r.docs.sent,"",r.docs.done+" reviewed")+'</div>';
   const bar=c=>'<div class="twbar"><span style="flex:'+c.screened+';background:#0e6a5d"></span><span style="flex:'+c.open+';background:#f0b429"></span></div>';
-  const cl=r.clients.length?table(["Client","Pulled","Screened","","Not screened","Overdue","Rejected","Safety","Waiting QC"],r.clients.map(c=>['<b>'+esc(c.name)+'</b>',String(c.pulled),String(c.screened),bar(c),c.open?'<b style="color:var(--amber)">'+c.open+'</b>':"0",c.overdue?'<b style="color:var(--red)">'+c.overdue+'</b>':"0",String(c.rejected),c.safety?String(c.safety)+(c.icsr?' <span class="badge red">'+c.icsr+' ICSR</span>':""):"0",String(c.qcWaiting)]),""):'<div class="empty">Nothing pulled this week yet.</div>';
+  const cl=r.clients.length?table(["Client","Pulled","IRD this week","Screened","","Not screened","Overdue","Rejected","Safety","Waiting QC"],r.clients.map(c=>['<b>'+esc(c.name)+'</b>',String(c.pulled),String(c.withIrd),String(c.screened),bar(c),c.open?'<b style="color:var(--amber)">'+c.open+'</b>':"0",c.overdue?'<b style="color:var(--red)">'+c.overdue+'</b>':"0",String(c.rejected),c.safety?String(c.safety)+(c.icsr?' <span class="badge red">'+c.icsr+' ICSR</span>':""):"0",String(c.qcWaiting)]),""):'<div class="empty">Nothing pulled this week yet.</div>';
   const pn=e=>((r.people.find(p=>p.email===e)||{}).name||e),ld=e=>r.load.find(p=>p.email===e)||{deOpen:0,deDone:0,qcPlanned:0,qcWaiting:0,qcDone:0};
   const tm=(r.teams||[]).length?table(["Team","DE to screen","Screened","QC allocated","QC waiting","QC done"],r.teams.map((t,i)=>{const a=ld(t.de),q=t.qc?ld(t.qc):null;return ['<b>Team '+(i+1)+'</b> <span class="sub">'+esc(pn(t.de))+(t.qc?" + "+esc(pn(t.qc)):"")+'</span>',String(a.deOpen),String(a.deDone),q?String(q.qcPlanned+q.qcWaiting):"-",q?String(q.qcWaiting):"-",q?String(q.qcDone):"-"];}),""):'<div class="sub">No teams yet. Set them up on the Allocation tab.</div>';
   box.innerHTML=nav+tiles+'<div class="twgrid">'+panel("Clients",cl,"Most unscreened first.")+panel("Teams",tm,"")+'</div><div id="twqc"></div>';

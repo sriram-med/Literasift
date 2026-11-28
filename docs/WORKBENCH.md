@@ -650,7 +650,7 @@ Every **Dashboard** (manager, DE, QC, medical reviewer) also has **Team counts (
 ## This Week (managers' home screen)
 
 Managers now land on **This Week**: the week by IRD (‹ › for earlier weeks), on one screen. It has:
-- **Tiles:** pulled, screened (% done), not screened, overdue, rejected (and archived after QC), safety present (and potential ICSRs), waiting for QC (agreed, sent back), missed in PubMed, and Word files sent (and reviewed).
+- **Tiles:** pulled (by the day the articles were pulled this week, with how many have an IRD this week), screened (% of the week's IRD articles), not screened, overdue, rejected (and archived after QC), safety present (and potential ICSRs), waiting for QC (agreed, sent back), missed in PubMed, and Word files sent (and reviewed).
 - **Clients:** a table with progress bars, most unscreened first.
 - **Teams:** each team's DE and QC counts.
 - **Images:** **Counts per client (image)** and **Team counts (image)** save the week as pictures.
