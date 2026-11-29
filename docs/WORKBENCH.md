@@ -845,3 +845,8 @@ Admin → **Open limit for everyone**: one number (100 by default) applied to ev
 ## New look (preview) and density — makeover stage V1
 
 **Account → Look and density:** *Classic* (today, the default) or *New look*, and *Comfortable* or *Compact*. Saved in the browser, so nobody's screen changes until they choose it. The new look is a design layer over the same screens (no behaviour change): flat, consistent buttons (filled primary, outlined secondary, disabled state), calmer cards with one border and radius, table headers in small caps with row hover, inputs with a visible focus ring, pill badges, softer dialogs, and a visible keyboard focus outline everywhere; light and dark are in parity. Compact reduces padding in tables, cards and buttons. Rollout per the plan: preview with a few people, collect comments, then make it the default for everyone and keep the classic look for one week before removing it.
+
+## Navigation: command palette and grouped menu (V2)
+
+- **Ctrl+K** (or the "Ctrl K" button in the top bar) opens a palette: type part of a **tab**, a **client**, an **article title or PMID**, or a **case number**, move with the arrow keys, Enter to go (an article opens in the screening window and Previous / Next walk through the matches). It also offers quick actions: dark mode, classic or new look, density, notifications. It searches what is already loaded, so it is instant.
+- **Menu groups** now follow the work: **Plan** (This Week, Dashboard, Planner, Allocation), **Work** (My Desk, My Queue, Screened, Synchrony, Line Listing, All Assignments), **Sources**, and **Team and settings** (Clients, Team, Admin, Audit, Settings, Account). Each role sees only the tabs it has, so a DE sees a short menu.
