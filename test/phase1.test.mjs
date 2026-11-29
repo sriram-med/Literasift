@@ -200,7 +200,8 @@ test("batch CSV exports full abstracts independently of the lighter page data", 
   assert.match(response.headers.get("content-disposition"), /pubmed-2026-11-10-2026-11-11.csv/);
   const csv = await response.text();
   assert.ok(csv.includes('"' + abstract.replaceAll('"', '""') + '"'));
-  assert.ok(csv.includes('"\'=Untrusted title"'));
+  assert.ok(csv.includes('"\'=Untrusted title."'), "the citation column is escaped against spreadsheet formulas");
+  assert.ok(!/DOI|PubMed URL|OA link/.test(csv.split("\r\n")[0]), "no DOI or link columns"); assert.ok(csv.split("\r\n")[0].includes('"Citation"') || csv.split("\r\n")[0].includes("Citation"));
   assert.ok(csv.includes('"PubMed","101"'));
   assert.equal((await t.raw(SCREENER, "/api/batch-csv", { runId: "batch" })).status, 403);
 });

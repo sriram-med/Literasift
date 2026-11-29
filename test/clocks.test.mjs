@@ -148,3 +148,28 @@ test("authors: every secondary author is recognised as HCP, Other HCP or Not HCP
   assert.deepEqual([r["Dev Rao"].hcp_group, r["Dev Rao"].qualification], ["Other HCP", "Other health professional"]); assert.equal(r["Eli Stone"].hcp_group, "Not HCP"); assert.equal(r["Fay Wu"].hcp_group, "Not HCP");
   assert.equal(c.data.reporter.qualification.value, "Physician", "the first author is classified too");
 });
+
+test("article text: the stored full text is returned section by section to everyone who may see the article; others get 403", async () => {
+  const t = await makeEnv({ profiles: [{ email: MANAGER, name: "Boss", role: "manager", active: true }, { email: SCREENER, name: "Asha", role: "reviewer", portfolio: "Navinta", active: true }, { email: MEDICAL, name: "Meera", role: "reviewer", portfolio: "Other", active: true }],
+    clients: [{ id: "c1", name: "Navinta" }], watches: [{ portfolio: "Navinta", molecule: "aciclovir", query: "x", client: "c1" }],
+    articles: { 1: { id: "1", title: "Aciclovir neurotoxicity", abstract: "Short abstract.", authors: ["A B"], fullTextKey: "fulltext/1.pdf", fullTextTextKey: "fulltext/1.txt", fullTextStatus: "Captured", fullTextOrigin: "Uploaded" }, 2: { id: "2", title: "No full text", abstract: "Only an abstract about aciclovir.", authors: [] } },
+    assignments: [{ id: "a1", pmid: "1", portfolio: "Navinta", molecules: ["aciclovir"], reviewer: SCREENER, status: "Pending" }, { id: "a2", pmid: "2", portfolio: "Navinta", molecules: ["aciclovir"], reviewer: SCREENER, status: "Pending" }] });
+  await t.BUCKET.put("fulltext/1.txt", "Introduction\nAciclovir is an antiviral.\n\nCase presentation\nA 70-year-old woman developed confusion after intravenous aciclovir for herpes zoster. Her creatinine was 3.2 mg/dL.\n\nDiscussion\nNeurotoxicity is described in renal impairment.");
+  const full = (await t.call(SCREENER, "/api/article-text", { pmid: "1" })).body; assert.equal(full.source, "full text"); const joined = JSON.stringify(full.sections);
+  assert.ok(/70-year-old woman developed confusion/.test(joined) && /creatinine was 3.2/.test(joined), "the body of the article, not the abstract"); assert.ok(!/Short abstract/.test(joined) || full.sections.length >= 1);
+  const abs = (await t.call(SCREENER, "/api/article-text", { pmid: "2" })).body; assert.equal(abs.source, "abstract"); assert.ok(/Only an abstract/.test(JSON.stringify(abs.sections)));
+  assert.equal((await t.call(MEDICAL, "/api/article-text", { pmid: "1" })).status, 403, "someone with no access to the article or a case of it");
+  assert.equal((await t.call(MANAGER, "/api/article-text", { pmid: "1" })).status, 200); assert.equal((await t.call(MANAGER, "/api/article-text", { pmid: "999" })).status, 404);
+});
+
+test("the pulled-articles table and Excel carry a citation and the article's country, and no DOI or link", async () => {
+  const d = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+  const t = await makeEnv({ profiles: [{ email: MANAGER, name: "Boss", role: "manager", active: true }], clients: [{ id: "c1", name: "Navinta" }], watches: [{ portfolio: "Navinta", molecule: "aciclovir", query: "x", client: "c1" }],
+    articles: { 1: { id: "1", title: "Aciclovir neurotoxicity", journal: "J Test", date: "2026 Nov", authors: ["Rao A", "Cole B"], doi: "10.1/abc", url: "https://pubmed.ncbi.nlm.nih.gov/1/", affiliationCountry: "India" }, 2: { id: "2", title: "Second", journal: "Lancet", authors: [], patientCountry: { name: "Japan" }, affiliationCountry: "India" }, 3: { id: "3", title: "Third", authors: [] } },
+    assignments: ["1", "2", "3"].map(i => ({ id: "a" + i, pmid: i, portfolio: "Navinta", molecules: ["aciclovir"], reviewer: "", status: "Pending", ird: d })) });
+  const r = (await t.call(MANAGER, "/api/pulled-articles", { from: d, to: d, client: "all" })).body;
+  assert.deepEqual(r.head, ["No.", "Client", "Drug", "Also found by", "PMID", "Citation", "Country", "Published", "IRD", "Pulled by", "Screener", "Status"]);
+  const row = Object.fromEntries(r.rows.map(x => [x.pmid, x]));
+  assert.equal(row["1"].citation, "Rao A, Cole B. Aciclovir neurotoxicity. J Test. 2026 Nov."); assert.equal(row["1"].country, "India"); assert.equal(row["2"].country, "Japan", "the patient's country wins over the affiliation"); assert.equal(row["3"].country, "", "unknown stays empty");
+  assert.ok(!JSON.stringify(r.rows).includes("10.1/abc") && !JSON.stringify(r.rows).includes("pubmed.ncbi.nlm.nih.gov/1/"), "no DOI and no link");
+});

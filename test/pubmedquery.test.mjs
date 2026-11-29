@@ -44,7 +44,7 @@ test("the Excel export has the tutorial's columns, one row per stored article, a
   const files = readZip(new Uint8Array(await res.arrayBuffer())), names = [...files.keys()];
   for (const f of ["[Content_Types].xml", "_rels/.rels", "xl/workbook.xml", "xl/_rels/workbook.xml.rels", "xl/worksheets/sheet1.xml"]) assert.ok(names.includes(f), f);
   const sheet = files.get("xl/worksheets/sheet1.xml").toString("utf8"), cells = [...sheet.matchAll(/<t xml:space="preserve">([^<]*)<\/t>/g)].map(m => m[1]);
-  assert.deepEqual(cells.slice(0, 8), ["PMID", "Title", "Abstract", "Authors", "Journal", "Keywords", "URL", "Affiliations"]);
+  assert.deepEqual(cells.slice(0, 8), ["PMID", "Citation", "Abstract", "Authors", "Journal", "Keywords", "Affiliations", "Country"], "a citation and the country replace the DOI and the links");
   assert.equal((sheet.match(/<row /g) || []).length, 3, "a header and two articles");
-  assert.ok(cells.includes("https://pubmed.ncbi.nlm.nih.gov/501/")); assert.ok(sheet.includes("Dhaka Medical College &amp; Hospital"), "every author's affiliation is listed");
+  assert.ok(!sheet.includes("pubmed.ncbi.nlm.nih.gov/501") && !cells.includes("DOI") && !cells.includes("URL"), "no links or DOI"); assert.ok(cells.some(c => /Calcium acetate and phosphate/.test(c)), "the title is inside the citation"); assert.ok(sheet.includes("Dhaka Medical College &amp; Hospital"), "every author's affiliation is listed");
 });
