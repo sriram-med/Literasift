@@ -5017,6 +5017,26 @@ const termPatterns = new Map();
 // Terms match at the start of a word ("hepatotox" matches "hepatotoxicity", but "harm" does not match "pharmacokinetics").
 const hasTerm = (text, term) => (termPatterns.get(term) || termPatterns.set(term, new RegExp("\\b" + term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))).get(term)).test(text);
 const termHitsIn = (text, terms) => { const hits = terms.filter(t => hasTerm(text, t)); return hits.filter(t => !hits.some(o => o !== t && o.startsWith(t))); };
+// Indexing may be missing on new citations. A case-report label, age, sex, or the word
+// "patient" alone can describe a veterinary case, so none of them establishes human evidence.
+function screeningPopulation(article, text, title) {
+  const mesh = (article.meshTerms || []).map(term => String(term).toLowerCase().trim());
+  const species = /\b(rats?|mice|mouse|murine|rodents?|zebrafish|rabbits?|canine|feline|porcine|bovine|ovine|sheep|cattle|cows?|pigs?|dogs?|cats?|horses?|equine|macaques?|monkeys?)\b/;
+  const lab = /\b(in vitro|cell lines?|cultured cells)\b/.test(text);
+  const veterinary = /\b(veterinary (case|patient|medicine|clinical)|animal (patient|model))\b/.test(text);
+  const human = mesh.includes("humans") ||
+    /\b(humans?|women|woman|men|man|girls?|boys?|children|child|infants?|neonates?|adolescents?|pregnant (patient|person)|healthy volunteers?)\b/.test(text) ||
+    /\b\d{1,3}[- ]year[- ]old (?:adult|person)\b/.test(text);
+  const mentionsAnimal = veterinary || species.test(text) || mesh.includes("animals");
+  const animalTitle = /\b(in|among|using|from|of) (?:an? |the )?(?:\d{1,2}[- ]year[- ]old )?(?:pet )?(rats?|mice|mouse|rodents?|zebrafish|rabbits?|sheep|cattle|cows?|pigs?|dogs?|cats?|horses?|macaques?|monkeys?)\b/i.test(title) ||
+    /\b(canine|feline|equine|murine|porcine|bovine|ovine) (patient|case|model|study|cohort)\b/i.test(title);
+  if (human && (mentionsAnimal || lab)) return "mixed";
+  // Generic patient words do not overrule a veterinary title. An incidental species
+  // mention in an unindexed citation with patient language is left for manual review.
+  if (!human && (animalTitle || veterinary || mesh.includes("animals") ||
+    ((mentionsAnimal || lab) && !/\b(patients?|participants?|volunteers?)\b/.test(text)))) return "nonhuman";
+  return human ? "human" : "unknown";
+}
 // A suggested screening decision from the title, abstract and publication type. It is only a suggestion: the DE decides, and a decision taken
 // from a suggestion records that it was suggested.
 function suggestDecision(article, molecules) {
@@ -5024,15 +5044,16 @@ function suggestDecision(article, molecules) {
   if (!title) return null;
   const names = (molecules || []).map(m => String(m).toLowerCase()).filter(Boolean);
   const detected = (a.events || []).map(e => e.term || e.name || e.pt || e.verbatim || "").filter(Boolean).map(String);
-  const safety = [...detected, ...termHitsIn(text.replace(/\b(no|not|without|denied|absence of|negative for|free of|never)\b[^.;,]{0,40}/g, " "), safetyTerms)];
+  const safety = [...detected, ...termHitsIn(text.replace(/\b(no|not|without|denied|absence of|negative for|free of|never)\b[^.;,]{0,40}/g, " "), [...safetyTerms, "lactic acidosis"])];
   const singlePatient = /case report/.test(types) || /\b(a|an)\s+\d{1,3}[- ](year|month|week|day)[- ]old\b/.test(text) || /\bwe (report|describe|present) (a|an|the) (case|patient)\b/.test(text) || /\bcase (report|of a|of an)\b/.test(text);
-  const animal = /\b(rats?|mice|mouse|murine|rodents?|zebrafish|rabbits?|in vitro|cell lines?|cultured cells|canine|porcine|bovine|ovine|sheep|cattle|cows?|pigs?|dogs?|cats?)\b/.test(text) && !/\b(patients?|humans?|women|men|children|infants?|volunteers|subjects)\b/.test(text);
+  const population = screeningPopulation(a, text, title);
+  if (population === "nonhuman") return { value:"excluded", reason:"No individual patient (aggregate or study data only)", why:"Animal or laboratory study", sure:"high" };
+  if (population === "mixed" || (population === "unknown" && singlePatient)) return null;
   if (names.length && abs && !names.some(n => text.includes(n))) return { value:"excluded", reason:"No suspect product", why:"The drug is not named in the title or abstract", sure:"medium" };
   if (/editorial|comment|news|erratum|retraction of publication/.test(types) && !singlePatient) return { value:"excluded", reason:"Not a drug safety report (review, background, or editorial)", why:"Publication type: " + (a.pubTypes || []).join(", "), sure:"high" };
-  if (animal) return { value:"excluded", reason:"No individual patient (aggregate or study data only)", why:"Animal or laboratory study", sure:"high" };
-  if (singlePatient && safety.length) return { value:"potential_icsr", reason:"", why:"A single patient with " + safety.slice(0, 3).map(x => detected.includes(x) ? x : termLabel(x)).join(", "), sure:/case report/.test(types) ? "high" : "medium" };
-  // A single-patient report is never suggested for rejection: the event may simply be missing from the word list.
-  if (singlePatient) return { value:"potential_icsr", reason:"", why:"A single-patient report: check it for an adverse event", sure:"low" };
+  if (singlePatient && safety.length) return { value:"potential_icsr", reason:"", why:"A human case with " + safety.slice(0, 3).map(x => detected.includes(x) ? x : termLabel(x)).join(", "), sure:/case report/.test(types) ? "high" : "medium" };
+  // An unrecognized event should be assessed by the reviewer.
+  if (singlePatient || (safety.length && population !== "human")) return null;
   if (/systematic review|meta-analysis|review/.test(types) && !singlePatient) return safety.length ? { value:"aggregate_safety", reason:"", why:"A review that reports " + safety.slice(0, 2).map(termLabel).join(", "), sure:"medium" } : { value:"excluded", reason:"Not a drug safety report (review, background, or editorial)", why:"A review without safety findings", sure:"high" };
   if (safety.length) return { value:"aggregate_safety", reason:"", why:"Safety findings in a study: " + safety.slice(0, 3).map(x => detected.includes(x) ? x : termLabel(x)).join(", "), sure:"medium" };
   if (abs) return { value:"excluded", reason:"No adverse event", why:"No adverse event terms in the title or abstract", sure:"medium" };
