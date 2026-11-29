@@ -1,7 +1,7 @@
 // Phase 1: reliable unattended article dumps. Fixtures are synthetic.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { MANAGER, SCREENER, fakeNcbi, withFetch, makeEnv } from "./helpers.mjs";
+import { MANAGER, SCREENER, QC, MEDICAL, fakeNcbi, withFetch, makeEnv } from "./helpers.mjs";
 import worker from "../worker/index.js";
 
 const WATCH = { portfolio: "Antivirals", molecule: "aciclovir", query: '"aciclovir"[tiab]' };
@@ -186,4 +186,66 @@ test("product dictionaries build the query, versions are previewed and applied p
   assert.deepEqual(past.body.queryVersions, [1]); assert.equal(past.body.windows[0].query, '"aciclovir"[tiab]'); assert.match(past.body.executedQueries[0], /aciclovir"\[tiab\]\) AND \(2026\/10\/01\[dp\]/);
   const windows = worker.execute ? null : null; void windows;
   s = await t.state(); const sorted = s.watches[0].versions.map(v => v.version); assert.deepEqual(sorted, [1, 2]);
+});
+
+
+test("batch CSV exports full abstracts independently of the lighter page data", async () => {
+  const abstract = 'An abstract with a comma, and "quoted text". '.repeat(8).trim();
+  const t = await makeEnv({
+    articles: { "100": { id: "100", title: "=Untrusted title", abstract } },
+    runs: [{ id: "batch", portfolio: "Client", from: "2026-11-10", to: "2026-11-11", ids: ["100", "101"], status: "Imported" }],
+  });
+  const response = await t.raw(MANAGER, "/api/batch-csv", { runId: "batch" });
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("content-disposition"), /pubmed-2026-11-10-2026-11-11.csv/);
+  const csv = await response.text();
+  assert.ok(csv.includes('"' + abstract.replaceAll('"', '""') + '"'));
+  assert.ok(csv.includes('"\'=Untrusted title"'));
+  assert.ok(csv.includes('"PubMed","101"'));
+  assert.equal((await t.raw(SCREENER, "/api/batch-csv", { runId: "batch" })).status, 403);
+});
+
+test("one weekly client batch reconciles from pull through review and export", async () => {
+  const portfolio = WATCH.portfolio;
+  const reviewer = email => ({ email, name: email.split("@")[0], role: "reviewer", portfolio, active: true, capacity: 20 });
+  const t = await makeEnv({
+    clients: [{ id: "pilot", name: portfolio }],
+    watches: [{ ...WATCH, client: "pilot" }],
+    profiles: [{ email: MANAGER, role: "manager", active: true }, ...[SCREENER, QC, MEDICAL].map(reviewer)],
+    memberships: [[SCREENER, "screener"], [QC, "qc"], [MEDICAL, "medical_reviewer"]].map(([email, role]) => ({ email, role, portfolio })),
+    allocTeams: [{ id: "pilot-team", de: SCREENER, qc: QC, mr: MEDICAL }],
+  });
+  const call = async (who, route, body) => {
+    const result = await t.call(who, "/api/" + route, body);
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    return result.body;
+  };
+  const ncbi = fakeNcbi(recs(["2026-10-14", "2026-10-15"]));
+  const pulled = await withFetch(ncbi.handler, () => call(MANAGER, "import", { watch: portfolio + "|aciclovir", from: "2026-10-12", to: "2026-10-18" }));
+  assert.equal(pulled.expected, 2);
+  assert.equal(pulled.retrieved, 2);
+  const assignments = (await t.state()).assignments;
+  const [rejected, safety] = assignments.map(a => a.id);
+  const assigned = await call(MANAGER, "allocation-apply", { groups: [{ ids: [rejected, safety], de: SCREENER, qc: QC }] });
+  assert.deepEqual(assigned.skipped, []);
+  await call(SCREENER, "disposition", { id: rejected, value: "excluded", reason: "No adverse event" });
+  await call(SCREENER, "disposition", { id: safety, value: "aggregate_safety", note: "Review cohort finding" });
+  assert.equal((await t.state()).assignments.find(a => a.id === rejected).qc.reviewer, QC);
+  await call(QC, "qc-decision", { id: rejected, decision: "approve" });
+  const medical = await call(MEDICAL, "screened-comment", { ids: [safety], as: "mr", note: "Include in the weekly summary" });
+  assert.equal(medical.done, 1);
+  const rows = (await call(MANAGER, "pulled-articles", { client: "pilot" })).rows;
+  const dates = rows.map(r => r.ird).sort();
+  const pack = await t.raw(MANAGER, "/api/client-pack", { client: "pilot", from: dates[0], to: dates.at(-1) });
+  assert.equal(pack.status, 200);
+  const files = readZip(await pack.arrayBuffer());
+  const file = suffix => [...files].find(([name]) => name.endsWith(suffix))[1];
+  const summary = file("_summary.txt").toString("utf8");
+  assert.match(summary, /Article list rows: 2/);
+  assert.match(summary, /Rejected articles: 1 \(QC agreed: 1/);
+  assert.match(summary, /Safety present articles: 1/);
+  const workbook = readZip(file("_articles.xlsx")).get("xl/worksheets/sheet1.xml").toString("utf8");
+  for (const row of rows) assert.ok(workbook.includes(row.pmid));
+  const safetyWord = readZip(file("_safety_present.docx")).get("word/document.xml").toString("utf8");
+  assert.match(safetyWord, /Include in the weekly summary/);
 });

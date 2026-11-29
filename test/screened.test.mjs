@@ -253,6 +253,8 @@ test("client pack: one ZIP with both Word files, the article list, the counts pi
   const z = readZip(await r.arrayBuffer()), names = [...z.keys()];
   for (const end of ["_rejected.docx", "_safety_present.docx", "_articles.xlsx", "_counts.png", "_summary.txt"]) assert.ok(names.some(n => n.endsWith(end)), end);
   const summary = z.get(names.find(n => n.endsWith("_summary.txt"))).toString("utf8");
+  assert.match(summary, /Article list rows: 2/);
+  assert.match(summary, /1 rejected, 1 safety present, 0 need full text, 0 without a screening decision/);
   assert.match(summary, /Rejected articles: 1 \(QC agreed: 0, waiting for QC: 1/); assert.match(summary, /Safety present articles: 1/);
   const rej = readZip(z.get(names.find(n => n.endsWith("_rejected.docx")))).get("word/document.xml").toString("utf8");
   assert.match(rej, /No adverse event - PK only/); assert.doesNotMatch(rej, /Levetiracetam/, "only this client");
