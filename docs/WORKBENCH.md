@@ -834,3 +834,10 @@ When QC opens a case that is waiting for QC (the right-hand panel of the case wi
 ## Open limit: 100 for everyone
 
 Admin → **Open limit for everyone**: one number (100 by default) applied to every active person, or only to people who have no limit yet; one audit entry. **100 is now the default** for new people and for anyone with no limit set, so allocation and the team plans never skip someone just because no number was typed. A single person's limit can still be changed in the People table.
+
+## Notifications
+
+- **Bell** in the top bar with an unread count; it opens the list (work handed to me, reporting clock warnings) with *Open My Desk / This Week*, *Mark read* and *Mark all read*.
+- **How it works:** every scheduled tick compares what each person holds (articles to screen, returned by QC, waiting for QC, waiting for medical review; cases at each stage) with what they were last told about, and creates **one notice per person** for what is new, so a morning allocation of 80 articles is one line, not 80. The first tick for a person only records what they already hold, so go-live does not send a flood. Because it works from the data, every path is covered: allocation, routing, QC decisions, reassignment.
+- **Clock warnings** (80% used, breached) go to the case holder and to every manager.
+- **Email:** when the server has SMTP settings (`SMTP_HOST`, `SMTP_USER`, `SMTP_PASS`, `MAIL_FROM`, and `PUBLIC_URL` for the link), each person gets one email with their new notices. Emails never contain patient details or article titles. A person can turn email off in Account → Email notices; `NOTIFY_EMAIL=off` turns it off for everyone and `NOTIFY=off` switches the whole job off. Without SMTP settings the bell still works.

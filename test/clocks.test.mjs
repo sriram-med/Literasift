@@ -86,3 +86,22 @@ test("intake: potential ICSRs are listed, batch-created with the IRD and screeni
   assert.equal((await t.call(MANAGER, "/api/intake-list", {})).body.items.length, 0, "nothing left to take in");
   assert.equal((await t.call(SCREENER, "/api/intake-create", { ids: ["a1"] })).status, 400, "already has a case");
 });
+
+test("notifications: new work and clock warnings reach the right people once; the first tick only records; email carries no patient details", async () => {
+  const t = await setup(); const sent = []; t.env.SEND_MAIL = async m => { sent.push(m); };
+  const s0 = await t.state(); s0.profiles.push({ email: SCREENER, name: "Asha", role: "reviewer", portfolio: "Antivirals", active: true }); s0.memberships.push({ email: SCREENER, portfolio: "Antivirals", role: "screener" }); await t.BUCKET.put("bench.json", JSON.stringify(s0));
+  let r = (await t.call(MANAGER, "/api/scheduled", {})).body; assert.equal(r.notified, 0, "the first tick only records what people already hold");
+  const s1 = await t.state(); s1.articles["7"] = { id: "7", title: "Secret patient title", abstract: "x", authors: [] }; s1.assignments.push({ id: "a7", pmid: "7", portfolio: "Antivirals", molecules: ["aciclovir"], reviewer: SCREENER, status: "Pending" }, { id: "a8", pmid: "7", portfolio: "Antivirals", molecules: ["aciclovir"], reviewer: SCREENER, status: "Pending" }); await t.BUCKET.put("bench.json", JSON.stringify(s1));
+  r = (await t.call(MANAGER, "/api/scheduled", {})).body; assert.equal(r.notified, 1); assert.equal(r.emailed, 1);
+  const mine = (await t.call(SCREENER, "/api/notifications", {})).body; assert.equal(mine.unread, 1); assert.match(mine.items[0].title, /new item/); assert.match(mine.items[0].text, /article/);
+  assert.ok(sent.length === 1 && sent[0].to === SCREENER && !/Secret patient title/.test(sent[0].subject + sent[0].text), "no article titles in the email");
+  r = (await t.call(MANAGER, "/api/scheduled", {})).body; assert.equal(r.notified, 0); assert.equal(r.emailed, 0, "told once");
+  // clocks: the holder and the managers are told when a case reaches 80% / breach
+  await t.call(MANAGER, "/api/client-clock", { client: "c1", nonSeriousDays: 10 });
+  r = (await t.call(MANAGER, "/api/scheduled", {})).body; assert.equal(r.clocks, 2);
+  const boss = (await t.call(MANAGER, "/api/notifications", {})).body.items.filter(n => n.kind === "clock"); assert.equal(boss.length, 2); assert.ok(boss.some(n => /breached/i.test(n.title)));
+  const med = (await t.call(MEDICAL, "/api/notifications", {})).body.items.filter(n => n.kind === "clock"); assert.equal(med.length, 2, "the case holder is told too");
+  assert.equal((await t.call(SCREENER, "/api/notifications-read", { all: true })).status, 200); assert.equal((await t.call(SCREENER, "/api/notifications", {})).body.unread, 0);
+  assert.equal((await t.call(MEDICAL, "/api/notify-pref", { email: false })).status, 200);
+  const st = (await t.get(MANAGER, "/api/state").then(x => x.json())); assert.ok(st.notify.unread >= 2);
+});
