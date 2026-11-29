@@ -12138,7 +12138,9 @@ function fullArticleActions(item,id){
   const links=[];
   const seen=new Set();
   const add=(url,label)=>{
-    if(!/^https?:\/\//i.test(url||"")||seen.has(url))return;
+    if(typeof url!=="string"||seen.has(url))return;
+    const lower=url.toLowerCase();
+    if(!lower.startsWith("https://")&&!lower.startsWith("http://"))return;
     seen.add(url);
     links.push('<a class="btn outline sm" target="_blank" rel="noopener noreferrer" href="'+esc(url)+'">'+esc(label)+'</a>');
   };
