@@ -172,3 +172,7 @@ V0 (split the interface file), V1 (design system), mock-ups in Framer, then S2 w
 - Stage C is a large change touching every screen; doing it before go-live would put the launch at risk, and doing it after lets real use decide what to restyle first.
 
 **Open decision still needed from you:** the regulatory clock and output format per client (for B1 and S7).
+
+### Progress (this stage)
+- Built: A2 lighter page data, S3 intake, S4 QC tools for cases, S6 clocks, notifications, open limit of 100, go-live check and runbook, and **V1 as a preview**: the new look and density switch (Account).
+- Still to do: V0 (split the interface file), V2 navigation and command palette, V3 to V5 screen redesigns, S2 workspace speed, S5 medical review template, S7 outputs, S8 reports, S9 scale; V6 switch-over after approval.
