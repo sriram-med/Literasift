@@ -4691,6 +4691,29 @@ const EXCLUSION_REASONS_ALL = ["No individual patient (aggregate or study data o
 // The DE comment as people read it: the reason and the note, or only the note when the reason is "Other".
 const deCommentText = (d, client) => { if (!d) return ""; const note = String(d.note || "").trim(), lab = { potential_icsr:"Potential ICSR", aggregate_safety:"Aggregate safety", full_text_needed:"Full text needed" }[d.value];
   if (lab) return lab + (note ? ": " + note : ""); const reason = String(client?.reasonWords?.[d.reason] || d.reason || ""); return /^other/i.test(reason) ? (note ? "Other: " + note : "Other") : reason + (note ? " - " + note : ""); };
+const PULLED_COLUMNS = ["No.", "Client", "Drug", "Also found by", "PMID", "Title", "Journal", "Published", "IRD", "Pulled by", "Screener", "Status"];
+function pulledRows(state, viewer, { from, to, client, who = "all", person = "" }) {
+  const email = viewer.email;
+  const cname = id => (state.clients || []).find(c => c.id === id)?.name || "No client", pname = e => state.profiles.find(p => p.email === e)?.name || e || "";
+  const rows = [];
+  for (const a of state.assignments || []) {
+    // QC and medical reviewers count every article of the clients they work on, not only the ones routed to them.
+    if (!mayAccess(state, viewer, a)) { const ro = rolesIn(state, email, a.portfolio); if (!ro.has("qc") && !ro.has("medical_reviewer")) continue; }
+    const ird = irdOf(state, a), cid = clientIdFor(state, a);
+    if ((from && ird < from) || (to && ird > to) || (client !== "all" && cid !== client)) continue;
+    if (who === "me" && a.pulledBy !== email) continue;
+    if (who === "queue" && a.reviewer !== email) continue;
+    if (person && a.pulledBy !== person && a.reviewer !== person) continue;
+    const art = state.articles?.[a.pmid] || {}, ms = a.molecules || [], main = ms.length > 1 && overlapOf(state, cid) === "once" ? primaryMolecule(ms) : ms[0] || "";
+    rows.push({ client:cname(cid), drug:main, also:ms.filter(m => m !== main).join(", "), pmid:a.pmid, title:art.title || "", journal:art.journal || "", published:String(art.date || art.pubDate || "").slice(0, 10), ird,
+      pulledBy:pname(a.pulledBy || ""), reviewer:pname(a.reviewer || ""), dispo:a.disposition?.value || "", qc:a.qc?.status || "", status:a.disposition ? (a.disposition.value === "excluded" ? "Rejected" : a.disposition.value === "potential_icsr" ? "Potential ICSR" : a.disposition.value === "aggregate_safety" ? "Aggregate safety" : "Full text needed") : a.status || "" });
+  }
+  rows.sort((p, q) => p.client.localeCompare(q.client) || p.drug.localeCompare(q.drug) || q.ird.localeCompare(p.ird) || p.pmid.localeCompare(q.pmid));
+  return rows;
+}
+function pulledWorkbook(rows) {
+  return xlsxFile("Pulled articles", PULLED_COLUMNS, rows.map((r, i) => [i + 1, r.client, r.drug, r.also, Number(r.pmid) || r.pmid, r.title, r.journal, r.published, r.ird, r.pulledBy, r.reviewer, r.status]));
+}
 function screenedRows(state, viewer, opts = {}) {
   const kind = SCREEN_KIND[opts.kind] ? opts.kind : "rejected", values = SCREEN_KIND[kind], me = viewer?.email, mgr = viewer?.role === "manager";
   const clientOf = a => { const w = (state.watches || []).find(w => samePf(w, a.portfolio) && w.client); return (w && (state.clients || []).find(c => c.id === w.client)?.name) || a.portfolio || "No client"; };
@@ -4698,11 +4721,12 @@ function screenedRows(state, viewer, opts = {}) {
   const rows = [];
   for (const a of state.assignments || []) {
     if (!a.disposition || !values.includes(a.disposition.value) || (opts.ids && !opts.ids.has(a.id))) continue;
+    if (opts.clientId && clientIdFor(state, a) !== opts.clientId) continue;
     const roles = rolesIn(state, me, a.portfolio), isQc = roles.has("qc"), isMr = kind === "safety" && (roles.has("medical_reviewer") || a.medicalReviewer === me);
     // QC sees every rejected and safety present article of their clients, not only the ones routed to them; the medical reviewer sees every safety present one.
     if (!mayAccess(state, viewer, a) && !isQc && !isMr) continue;
     const ird = irdOf(state, a), client = clientOf(a);
-    if ((opts.from && ird < opts.from) || (opts.to && ird > opts.to) || (opts.client && opts.client !== "all" && client !== opts.client)) continue;
+    if ((opts.from && ird < opts.from) || (opts.to && ird > opts.to) || (!opts.clientId && opts.client && opts.client !== "all" && client !== opts.client)) continue;
     const qs = a.qc?.status || "", pm = mgr || roles.has("manager");
     if (opts.qc && opts.qc !== "all" && (opts.qc === "none" ? qs : qs !== opts.qc)) continue;
     const canQc = qs === "pending" && a.reviewer !== me && (roles.has("qc") || a.qc.reviewer === me || pm) && (!a.qc.reviewer || a.qc.reviewer === me || pm);
@@ -6071,15 +6095,16 @@ async function apiCore(request, env, path) {
     const routing = { qc:nameOf(teamOfDe(state, email)?.qc), medical:nameOf(teamOfQc(state, email)?.mr) };
     const archivedArticles = archivedList(state, viewer), myPf = myPortfolios(state, viewer);
     const missedAlerts = (state.missedAlerts || []).filter(x => manager || state.watches.some(w => w.client === x.client && myPf.includes(w.portfolio))).map(x => ({ ...x, clientName:(state.clients || []).find(c => c.id === x.client)?.name || "" }));
+    const visibleCases = (state.cases || []).filter(c => caseVisible(state, viewer, c));
     const byPmid = new Map(); for (const x of state.assignments) { if (!byPmid.has(x.pmid)) byPmid.set(x.pmid, []); byPmid.get(x.pmid).push(x); }
     const assignments = state.assignments.filter(a => !a.archived && mayAccess(state, viewer, a)).map(a => ({ ...((byPmid.get(a.pmid) || []).length > 1 ? { others:sameArticleElsewhere(state, a, byPmid) } : {}), ...a, ird:irdOf(state, a), wdLeft:a.dueAt ? workingDaysBetween(day(), a.dueAt, timelines(state)) : null, ...(a.synchrony ? { synchrony:{ status:a.synchrony.status, mode:a.synchrony.mode, at:a.synchrony.at, issues:a.synchrony.issues, patients:a.synchrony.patients, created:a.synchrony.created, ai:a.synchrony.ai, shadowCount:a.synchrony.shadowCount, error:a.synchrony.error } } : {}), ...scoreArticle(state.articles[a.pmid], a.molecules), ...(!a.disposition ? { suggest:suggestDecision(state.articles[a.pmid], a.molecules) } : {}), client:clientIdFor(state, a), ...((a.molecules || []).length > 1 ? { countedUnder:primaryMolecule(a.molecules), overlap:overlapOf(state, clientIdFor(state, a)) } : {}) }));
     return json({ viewer, clients:(state.clients || []).map(c => ({ ...c, portal:c.portal ? { createdAt:c.portal.createdAt, expires:c.portal.expires, views:c.portal.views || 0, lastView:c.portal.lastView || "" } : undefined, molecules:state.watches.filter(w => w.client === c.id).map(w => ({ portfolio:w.portfolio, molecule:w.molecule || "", ...(w.overlap ? { overlap:w.overlap } : {}) })) })), library:manager ? libraryLayout(state) : (() => { const ok = new Set(state.assignments.filter(a => mayAccess(state, viewer, a)).map(a => a.pmid)); return libraryLayout(state).filter(e => ok.has(e.pmid)); })(),
-      cases:await Promise.all((state.cases || []).filter(c => caseVisible(state, viewer, c)).map(async c => { const a = localAssessment(c.data); return { ...c, evidenceReviewPending:caseEvidenceDelta(state, c).changes.length>0, canEdit:canEditCase(state, viewer, c), signature_intact:await signatureIntact("case", c, state.articles[c.pmid]), assessment:{ valid:a.validity.valid_icsr, missing:a.validity.missing, score:a.qc.score, ready:a.qc.ready_for_medical_review } }; })),
-      routing, archivedArticles, missedAlerts, missedCheck:state.missedCheck || null, dictionaries:manager ? (state.dictionaries || {}) : {}, memberships:manager ? (state.memberships || []) : [], meddraInfo:state.meddra || null, stages:STAGE_LABEL, caseMeta:Object.fromEntries((state.cases || []).filter(c => caseVisible(state, viewer, c)).map(c => [c.id, { timeline:caseTimeline(state, c), clinical:clinicalSummary(c), triage:triageFor(state, c), ird:caseIrd(state, c), stageDue:caseStageDue(state, c), wdLeft:(() => { const d = caseStageDue(state, c); return d ? workingDaysBetween(day(), d, timelines(state)) : null; })(), client:watchFor(state, c.portfolio, c.molecule || "")?.client || "" }])), assignmentStages:Object.fromEntries(state.assignments.filter(a => mayAccess(state, viewer, a)).map(a => [a.id, stageOf(a)])), caseFolders:state.caseFolders || [], standardTags:STANDARD_TAGS, archiveReasons:ARCHIVE_REASONS, deletedCases:manager ? (state.deletedCases || []).slice(-200) : [], viewerRoles:[...new Set([...(state.memberships || []).filter(m => m.email === viewer?.email).map(m => m.role), ...(state.profiles.find(p => p.email === viewer?.email && p.role === "reviewer" && !p.roles && legacyScreens(state, p)) ? ["screener"] : [])])],
+      cases:await Promise.all(visibleCases.map(async c => { const a = localAssessment(c.data); return { ...c, evidenceReviewPending:caseEvidenceDelta(state, c).changes.length>0, canEdit:canEditCase(state, viewer, c), signature_intact:await signatureIntact("case", c, state.articles[c.pmid]), assessment:{ valid:a.validity.valid_icsr, missing:a.validity.missing, score:a.qc.score, ready:a.qc.ready_for_medical_review } }; })),
+      routing, archivedArticles, missedAlerts, missedCheck:state.missedCheck || null, dictionaries:manager ? (state.dictionaries || {}) : {}, memberships:manager ? (state.memberships || []) : [], meddraInfo:state.meddra || null, stages:STAGE_LABEL, caseMeta:Object.fromEntries(visibleCases.map(c => [c.id, { timeline:caseTimeline(state, c), clinical:clinicalSummary(c), triage:triageFor(state, c), ird:caseIrd(state, c), stageDue:caseStageDue(state, c), wdLeft:(() => { const d = caseStageDue(state, c); return d ? workingDaysBetween(day(), d, timelines(state)) : null; })(), client:watchFor(state, c.portfolio, c.molecule || "")?.client || "" }])), assignmentStages:Object.fromEntries(state.assignments.filter(a => mayAccess(state, viewer, a)).map(a => [a.id, stageOf(a)])), caseFolders:state.caseFolders || [], standardTags:STANDARD_TAGS, archiveReasons:ARCHIVE_REASONS, deletedCases:manager ? (state.deletedCases || []).slice(-200) : [], viewerRoles:[...new Set([...(state.memberships || []).filter(m => m.email === viewer?.email).map(m => m.role), ...(state.profiles.find(p => p.email === viewer?.email && p.role === "reviewer" && !p.roles && legacyScreens(state, p)) ? ["screener"] : [])])],
       notify:(() => { const mine = (state.notifications || []).filter(n => n.to === email); return { unread:mine.filter(n => !n.read).length, items:mine.slice(-20).reverse() }; })(), monitoring:monitoringCounts(state, viewer), caseQc:{ codes:CASE_QC_CODES, checklist:DEFAULT_QC_CHECKLIST },
-      series:seriesSummary((state.cases || []).filter(c => caseVisible(state, viewer, c) && !c.archived)), config:{ syncAiAuthorizedText:manager && state.settings?.syncAiAuthorizedText === true, timelines:timelines(state), myPortfolios:myPortfolios(state, viewer), syncAutoScreen:state.settings?.syncAutoScreen !== false, syncActivePortfolios:state.settings?.syncActivePortfolios || [], syncMode:syncMode(state), syncAiPortfolios:manager ? (state.settings?.syncAiPortfolios || []) : [], automation:{ submit:state.settings?.automation?.submit !== false, auto:state.settings?.automation?.auto !== false, smpc:state.settings?.automation?.smpc !== false, ai:state.settings?.automation?.ai === true }, ai:(() => { const c = aiConfig(env, state); return { available:c.enabled && c.hasKey && c.monthlyTokens > 0, paused:c.paused, ...(manager ? { enabled:state.settings?.ai?.enabled === true, model:c.model, monthlyTokens:c.monthlyTokens, perCaseTokens:c.perCaseTokens, hasKey:c.hasKey, keySource:c.keySource, used:aiUsed(state), month:aiMonth() } : {}) }; })(), retrievalKeys:{ core:Boolean(env.CORE_API_KEY || state.settings?.coreApiKey), springer:Boolean(env.SPRINGER_API_KEY || state.settings?.springerApiKey), wiley:Boolean(env.WILEY_TDM_TOKEN || state.settings?.wileyTdmToken), elsevier:Boolean(env.ELSEVIER_API_KEY || state.settings?.elsevierApiKey), elsevierInst:Boolean(env.ELSEVIER_INSTTOKEN || state.settings?.elsevierInsttoken) }, sender:{ org:state.settings?.senderOrg || "", name:state.settings?.senderName || "", email:state.settings?.senderEmail || "", phone:state.settings?.senderPhone || "", country:state.settings?.senderCountry || "", type:state.settings?.senderType || "" }, whoUmc:WHO_UMC, ageGroups:AGE_GROUPS, proxyPrefix:state.settings?.proxyPrefix || "", autoIcsr:state.settings?.autoIcsr !== false, qcAllExcluded:state.settings?.qcAllExcluded !== false, irdWeekday:irdWeekday(state), countDefault:state.settings?.countDefault === "publication" ? "publication" : "alerts", qcCodes:QC_CODES, overlapDefault:state.settings?.overlapDefault === "once" ? "once" : "each", autoArchiveRejected:state.settings?.autoArchiveRejected !== false, autoAssignCases:state.settings?.autoAssignCases !== false, e2b:{ sender:state.settings?.senderId || "", receiver:state.settings?.receiverId || "" }, esign:{ approvers:state.settings?.esignApprovers || "manager", fourEyes:state.settings?.esignFourEyes === true, reauth:Boolean(env.HOST_ACCOUNTS) }, ime:await loadIme(env).then(v => v?.info?.count ? { loaded:true, ...v.info } : { loaded:false }), imePromotions:manager ? state.settings?.imePromotions || [] : [], ma:state.settings?.marketAuth || [], countries:COUNTRIES.map(c => c[0]), caseStatuses, pvNexus:{ url:manager ? state.settings?.pvNexusUrl || "" : "", urlFromEnv:Boolean(env.PV_NEXUS_URL), tokenSet:Boolean(env.PV_NEXUS_TOKEN || state.settings?.pvNexusToken), configured:Boolean(env.PV_NEXUS_URL || state.settings?.pvNexusUrl) }, ncbi:{ email:state.settings?.ncbiEmail || "", emailFromEnv:Boolean(env.NCBI_EMAIL), keySet:Boolean(env.NCBI_API_KEY || state.settings?.ncbiApiKey), keyFromEnv:Boolean(env.NCBI_API_KEY) }, sources:sourceRegistry, libraryPath:env.LIBRARY_PATH || "", storeRestricted:state.settings?.storeRestricted !== false, grobid:Boolean(env.GROBID_URL), terms:safetyTerms, accounts:Boolean(env.HOST_ACCOUNTS), screenshots:Boolean(env.SCREENSHOT_FN || (env.SCREENSHOT_ENDPOINT && env.SCREENSHOT_TOKEN)), unpaywall:Boolean(env.UNPAYWALL_EMAIL || state.settings?.unpaywallEmail), unpaywallFromEnv:Boolean(env.UNPAYWALL_EMAIL),
+      series:seriesSummary(visibleCases.filter(c => !c.archived)), config:{ syncAiAuthorizedText:manager && state.settings?.syncAiAuthorizedText === true, timelines:timelines(state), myPortfolios:myPf, syncAutoScreen:state.settings?.syncAutoScreen !== false, syncActivePortfolios:state.settings?.syncActivePortfolios || [], syncMode:syncMode(state), syncAiPortfolios:manager ? (state.settings?.syncAiPortfolios || []) : [], automation:{ submit:state.settings?.automation?.submit !== false, auto:state.settings?.automation?.auto !== false, smpc:state.settings?.automation?.smpc !== false, ai:state.settings?.automation?.ai === true }, ai:(() => { const c = aiConfig(env, state); return { available:c.enabled && c.hasKey && c.monthlyTokens > 0, paused:c.paused, ...(manager ? { enabled:state.settings?.ai?.enabled === true, model:c.model, monthlyTokens:c.monthlyTokens, perCaseTokens:c.perCaseTokens, hasKey:c.hasKey, keySource:c.keySource, used:aiUsed(state), month:aiMonth() } : {}) }; })(), retrievalKeys:{ core:Boolean(env.CORE_API_KEY || state.settings?.coreApiKey), springer:Boolean(env.SPRINGER_API_KEY || state.settings?.springerApiKey), wiley:Boolean(env.WILEY_TDM_TOKEN || state.settings?.wileyTdmToken), elsevier:Boolean(env.ELSEVIER_API_KEY || state.settings?.elsevierApiKey), elsevierInst:Boolean(env.ELSEVIER_INSTTOKEN || state.settings?.elsevierInsttoken) }, sender:{ org:state.settings?.senderOrg || "", name:state.settings?.senderName || "", email:state.settings?.senderEmail || "", phone:state.settings?.senderPhone || "", country:state.settings?.senderCountry || "", type:state.settings?.senderType || "" }, whoUmc:WHO_UMC, ageGroups:AGE_GROUPS, proxyPrefix:state.settings?.proxyPrefix || "", autoIcsr:state.settings?.autoIcsr !== false, qcAllExcluded:state.settings?.qcAllExcluded !== false, irdWeekday:irdWeekday(state), countDefault:state.settings?.countDefault === "publication" ? "publication" : "alerts", qcCodes:QC_CODES, overlapDefault:state.settings?.overlapDefault === "once" ? "once" : "each", autoArchiveRejected:state.settings?.autoArchiveRejected !== false, autoAssignCases:state.settings?.autoAssignCases !== false, e2b:{ sender:state.settings?.senderId || "", receiver:state.settings?.receiverId || "" }, esign:{ approvers:state.settings?.esignApprovers || "manager", fourEyes:state.settings?.esignFourEyes === true, reauth:Boolean(env.HOST_ACCOUNTS) }, ime:await loadIme(env).then(v => v?.info?.count ? { loaded:true, ...v.info } : { loaded:false }), imePromotions:manager ? state.settings?.imePromotions || [] : [], ma:state.settings?.marketAuth || [], countries:COUNTRIES.map(c => c[0]), caseStatuses, pvNexus:{ url:manager ? state.settings?.pvNexusUrl || "" : "", urlFromEnv:Boolean(env.PV_NEXUS_URL), tokenSet:Boolean(env.PV_NEXUS_TOKEN || state.settings?.pvNexusToken), configured:Boolean(env.PV_NEXUS_URL || state.settings?.pvNexusUrl) }, ncbi:{ email:state.settings?.ncbiEmail || "", emailFromEnv:Boolean(env.NCBI_EMAIL), keySet:Boolean(env.NCBI_API_KEY || state.settings?.ncbiApiKey), keyFromEnv:Boolean(env.NCBI_API_KEY) }, sources:sourceRegistry, libraryPath:env.LIBRARY_PATH || "", storeRestricted:state.settings?.storeRestricted !== false, grobid:Boolean(env.GROBID_URL), terms:safetyTerms, accounts:Boolean(env.HOST_ACCOUNTS), screenshots:Boolean(env.SCREENSHOT_FN || (env.SCREENSHOT_ENDPOINT && env.SCREENSHOT_TOKEN)), unpaywall:Boolean(env.UNPAYWALL_EMAIL || state.settings?.unpaywallEmail), unpaywallFromEnv:Boolean(env.UNPAYWALL_EMAIL),
       unpaywallEmail:manager ? state.settings?.unpaywallEmail || "" : "" },
-      profiles:manager ? state.profiles : [viewer], people:state.profiles.filter(p => p.active).map(p => ({ email:p.email, name:p.name, role:p.role, active:true })), clientAdmin:manager || viewer.canManageClients === true, watches:manager ? state.watches : (viewer.canManageClients === true ? state.watches : state.watches.filter(w => myPortfolios(state, viewer).includes(w.portfolio))).map(w => ({ portfolio:w.portfolio, molecule:w.molecule || "", client:w.client || "" })),
+      profiles:manager ? state.profiles : [viewer], people:state.profiles.filter(p => p.active).map(p => ({ email:p.email, name:p.name, role:p.role, active:true })), clientAdmin:manager || viewer.canManageClients === true, watches:manager ? state.watches : (viewer.canManageClients === true ? state.watches : state.watches.filter(w => myPf.includes(w.portfolio))).map(w => ({ portfolio:w.portfolio, molecule:w.molecule || "", client:w.client || "" })),
       runs:manager ? state.runs : [], assignments,
       articles:Object.fromEntries((manager ? Object.entries(state.articles || {}) : assignments.map(a => [a.pmid, state.articles[a.pmid]])).filter(([, x]) => x).map(([k, x]) => [k, slimArticle(x)])) });
   }
@@ -6260,30 +6285,15 @@ async function apiCore(request, env, path) {
     // Every article pulled into the app that this person may see, for an IRD range: a table to copy, save as a picture, or download for Excel.
     const mgr = viewer.role === "manager", from = isDate(body.from) ? body.from : "", to = isDate(body.to) ? body.to : "", client = String(body.client || "all");
     const who = ["me", "queue", "all"].includes(body.who) ? body.who : "all", person = mgr ? String(body.person || "") : "";
-    const cname = id => (state.clients || []).find(c => c.id === id)?.name || "No client", pname = e => state.profiles.find(p => p.email === e)?.name || e || "";
-    const rows = [];
-    for (const a of state.assignments || []) {
-      // QC and medical reviewers count every article of the clients they work on, not only the ones routed to them.
-      if (!mayAccess(state, viewer, a)) { const ro = rolesIn(state, email, a.portfolio); if (!ro.has("qc") && !ro.has("medical_reviewer")) continue; }
-      const ird = irdOf(state, a), cid = clientIdFor(state, a);
-      if ((from && ird < from) || (to && ird > to) || (client !== "all" && cid !== client)) continue;
-      if (who === "me" && a.pulledBy !== email) continue;
-      if (who === "queue" && a.reviewer !== email) continue;
-      if (person && a.pulledBy !== person && a.reviewer !== person) continue;
-      const art = state.articles?.[a.pmid] || {}, ms = a.molecules || [], main = ms.length > 1 && overlapOf(state, cid) === "once" ? primaryMolecule(ms) : ms[0] || "";
-      rows.push({ client:cname(cid), drug:main, also:ms.filter(m => m !== main).join(", "), pmid:a.pmid, title:art.title || "", journal:art.journal || "", published:String(art.date || art.pubDate || "").slice(0, 10), ird,
-        pulledBy:pname(a.pulledBy || ""), reviewer:pname(a.reviewer || ""), dispo:a.disposition?.value || "", qc:a.qc?.status || "", status:a.disposition ? (a.disposition.value === "excluded" ? "Rejected" : a.disposition.value === "potential_icsr" ? "Potential ICSR" : a.disposition.value === "aggregate_safety" ? "Aggregate safety" : "Full text needed") : a.status || "" });
-    }
-    rows.sort((p, q) => p.client.localeCompare(q.client) || p.drug.localeCompare(q.drug) || q.ird.localeCompare(p.ird) || p.pmid.localeCompare(q.pmid));
-    const head = ["No.", "Client", "Drug", "Also found by", "PMID", "Title", "Journal", "Published", "IRD", "Pulled by", "Screener", "Status"];
+    const rows = pulledRows(state, viewer, { from, to, client, who, person }), head = PULLED_COLUMNS;
     if (body.format === "xlsx") {
-      const file = xlsxFile("Pulled articles", head, rows.map((r, i) => [i + 1, r.client, r.drug, r.also, Number(r.pmid) || r.pmid, r.title, r.journal, r.published, r.ird, r.pulledBy, r.reviewer, r.status]));
+      const file = pulledWorkbook(rows);
       return new Response(file, { headers:{ "Content-Type":"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "Content-Disposition":'attachment; filename="literasift-pulled' + (from ? "-" + from : "") + (to ? "-to-" + to : "") + '.xlsx"' } });
     }
     const byDrug = {}; for (const r of rows) { const k = r.client + "|" + r.drug; byDrug[k] = (byDrug[k] || 0) + 1; }
     return json({ from, to, client, who, head, rows, total:rows.length, summary:Object.entries(byDrug).map(([k, n]) => ({ client:k.split("|")[0], drug:k.split("|")[1], count:n })),
       clients:(state.clients || []).filter(c => state.assignments.some(a => clientIdFor(state, a) === c.id && (mayAccess(state, viewer, a) || rolesIn(state, email, a.portfolio).has("qc") || rolesIn(state, email, a.portfolio).has("medical_reviewer")))).map(c => ({ id:c.id, name:c.name })),
-      people:mgr ? uniq(state.assignments.flatMap(a => [a.pulledBy, a.reviewer]).filter(Boolean)).map(e => ({ email:e, name:pname(e) })) : [] });
+      people:mgr ? uniq(state.assignments.flatMap(a => [a.pulledBy, a.reviewer]).filter(Boolean)).map(e => ({ email:e, name:state.profiles.find(p => p.email === e)?.name || e })) : [] });
   }
   if (path === "/api/disposition-bulk" && viewer) {
     // Mass rejection: one reason and comment for many articles. Each goes through the same rules as a single rejection (assigned screener or manager, QC routing).
@@ -6621,17 +6631,22 @@ async function apiCore(request, env, path) {
     if (!isDate(body.from) || !isDate(body.to) || body.from > body.to) return json({ error:"Choose the week." }, 400);
     const enc = new TextEncoder(), files = [], safe = String(c.name).replace(/[^A-Za-z0-9]+/g, "_"), tag = safe + "_" + body.from + "_to_" + body.to;
     const inner = async (route, b) => { const res = await apiCore(new Request("http://local" + route, { method:"POST", headers:{ "oai-authenticated-user-email":email, "content-type":"application/json" }, body:JSON.stringify(b) }), env, route); if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || route + " failed"); return new Uint8Array(await res.arrayBuffer()); };
-    const opts = k => ({ kind:k, client:c.name, from:body.from, to:body.to, qc:"all" });
+    const opts = k => ({ kind:k, client:c.name, clientId:c.id, from:body.from, to:body.to, qc:"all" });
+    const pulled = pulledRows(state, viewer, { from:body.from, to:body.to, client:c.id });
     const rej = screenedRows(state, viewer, opts("rejected")), saf = screenedRows(state, viewer, opts("safety"));
     files.push({ name:tag + "_rejected.docx", data:screenedDocx(rej, "rejected", opts("rejected")) });
     files.push({ name:tag + "_safety_present.docx", data:screenedDocx(saf, "safety", opts("safety")) });
-    files.push({ name:tag + "_articles.xlsx", data:await inner("/api/pulled-articles", { from:body.from, to:body.to, client:c.id, format:"xlsx" }) });
+    files.push({ name:tag + "_articles.xlsx", data:pulledWorkbook(pulled) });
     const img = String(body.image || ""), m = /^data:image\/png;base64,([A-Za-z0-9+/=]+)$/.exec(img);
     if (m && m[1].length < 7e6) { const bin = atob(m[1]), bytes = Uint8Array.from(bin, ch => ch.charCodeAt(0)); if (bytes[0] === 0x89 && bytes[1] === 0x50) files.push({ name:tag + "_counts.png", data:bytes }); }
     let recon = "not included";
     if (body.reconcile === true) { try { files.push({ name:tag + "_reconciliation.xlsx", data:await inner("/api/reconcile-week", { client:c.id, from:body.from, to:body.to, format:"xlsx" }) }); recon = "included"; } catch (error) { recon = "failed: " + String(error.message || error).slice(0, 120); } }
     const qcDone = rej.filter(r => r.qc === "approved").length;
     files.push({ name:tag + "_summary.txt", data:enc.encode(["LiteraSift client pack", "Client: " + c.name, "IRD: " + body.from + " to " + body.to, "Made by: " + (viewer.name || email) + " on " + istStamp(new Date().toISOString()), "",
+      "Article list rows: " + pulled.length,
+      "Article list rows by screening outcome: " + pulled.filter(r => r.dispo === "excluded").length + " rejected, " +
+        pulled.filter(r => r.dispo === "potential_icsr" || r.dispo === "aggregate_safety").length + " safety present, " +
+        pulled.filter(r => r.dispo === "full_text_needed").length + " need full text, " + pulled.filter(r => !r.dispo).length + " without a screening decision",
       "Rejected articles: " + rej.length + " (QC agreed: " + qcDone + ", waiting for QC: " + rej.filter(r => r.qc === "pending").length + ", sent back: " + rej.filter(r => r.qc === "returned").length + ")",
       "Safety present articles: " + saf.length + " (potential ICSR: " + saf.filter(r => r.value === "potential_icsr").length + ", aggregate: " + saf.filter(r => r.value === "aggregate_safety").length + ")",
       "Counts picture: " + (files.some(f => f.name.endsWith(".png")) ? "included" : "not included"), "Reconciliation: " + recon, ""].join("\r\n")) });
@@ -8360,6 +8375,22 @@ async function apiCore(request, env, path) {
     for (const m of stillMissing) await execute(env, watch, m.from < body.from ? body.from : m.from, m.to > body.to ? body.to : m.to, { mode:"monitor", dateField:fieldFor(state, watch) });
     await audit(env, { by:email, action:"import.missed_retry", target:watch.portfolio + (watch.molecule ? " · " + watch.molecule : ""), detail:{ from:body.from, to:body.to } });
     return json({ ok:true, missed:missedWindows((await load(env)).state, watch, through, fieldFor(state, watch)) });
+  }
+  if (path === "/api/batch-csv" && viewer) {
+    if (!manager) return json({ error:"Manager access required." }, 403);
+    const run = state.runs.find(r => r.id === body.runId);
+    if (!run) return json({ error:"Batch not found." }, 404);
+    const byPmid = new Map(state.assignments.filter(a => a.portfolio === run.portfolio).map(a => [a.pmid, a]));
+    const columns = ["Source","PMID","Title","Journal","Date","DOI","PubMed URL","Client","Molecules","Reviewer","Status","Full text","Screenshot","Retraction check","OA status","OA licence","OA link","Cited by","Abstract","Key passages"];
+    const rows = (run.ids || []).map(pmid => {
+      const a = state.articles[pmid] || {}, item = byPmid.get(pmid);
+      return [a.source || "PubMed", pmid, a.title, a.journal, a.date, a.doi, a.url, run.portfolio, (item?.molecules || []).join("; "), item?.reviewer, item?.status,
+        a.fullTextStatus || "Pending", a.screenshotStatus || "Pending", a.retractionStatus || "Pending", a.oaStatus || "Pending",
+        a.oaLicense, a.oaUrl, a.citedBy, a.abstract, (a.keyPassages || []).join(" | ")];
+    });
+    const csv = [columns, ...rows].map(row => row.map(csvCell).join(",")).join("\r\n");
+    const dates = [run.from, run.to].filter(isDate).join("-");
+    return new Response(csv, { headers:{ "Content-Type":"text/csv; charset=utf-8", "Content-Disposition":'attachment; filename="pubmed' + (dates ? "-" + dates : "") + '.csv"' } });
   }
   if ((path === "/api/batch-readiness" || path === "/api/evidence-retry" || path === "/api/batch-zip") && viewer) {
     if (!manager) return json({ error:"Manager access required." }, 403);
@@ -10924,8 +10955,9 @@ async function loadScreened(){
   box.onclick=async ev=>{const t=ev.target.closest("[data-sckind],[data-scqc],[data-scok],[data-scback],[data-scdoc],[data-scpack],[data-sccounts],[data-sccopy],[data-scweek],[data-scdocsall],[data-scbulk],[data-scsend],[data-scmrsave],[data-scdocopen],[data-scdocword],[data-scdocdone],[data-scdocundo],[data-scdocclose],[data-scqcsave]");if(!t)return;
     if(t.dataset.scpack){if(scState.client==="all"){alert("Choose one client first.");return;}const cl=(data.clients||[]).find(c=>c.name===scState.client);if(!cl){alert("Client not found.");return;}
       if(!scState.from||!scState.to){alert("Choose the IRD dates first.");return;}const rec=confirm("Include the PubMed reconciliation? It asks PubMed for every drug of the client and takes longer. OK = include, Cancel = without.");
-      t.disabled=true;t.textContent="Making the pack…";try{const pr=await api("pulled-articles",{from:scState.from,to:scState.to,client:cl.id});const image=pr.rows.length?paCountsImage(pr,"Articles per client: "+cl.name,true):"";
-        await downloadPost("/api/client-pack",{client:cl.id,from:scState.from,to:scState.to,image,reconcile:rec},"literasift-pack.zip");}catch(e){alert(e.message);}t.disabled=false;t.textContent="Client pack (ZIP)";return;}
+      const range={from:scState.from,to:scState.to,client:cl.id};
+      t.disabled=true;t.textContent="Making the pack…";try{const pr=await api("pulled-articles",range);const image=pr.rows.length?paCountsImage(pr,"Articles per client: "+cl.name,true):"";
+        await downloadPost("/api/client-pack",{...range,image,reconcile:rec},"literasift-pack.zip");}catch(e){alert(e.message);}t.disabled=false;t.textContent="Client pack (ZIP)";return;}
     if(t.dataset.sccopy){t.disabled=true;try{const pr=await api("pulled-articles",{from:scState.from,to:scState.to,client:"all"});const cl=scState.client;if(cl!=="all")pr.rows=pr.rows.filter(x=>x.client===cl);await paCountsCopy(pr);}catch(e){alert(e.message);}t.disabled=false;return;}
     if(t.dataset.sccounts){t.disabled=true;try{const pr=await api("pulled-articles",{from:scState.from,to:scState.to,client:"all"});const cl=scState.client;if(cl!=="all")pr.rows=pr.rows.filter(x=>x.client===cl);paCountsImage(pr);}catch(e){alert(e.message);}t.disabled=false;return;}
     if(t.dataset.scweek){scThisWeek();scSel.clear();return loadScreened();}
@@ -12896,18 +12928,6 @@ function showLink(title,note,link){
   $("linktitle").textContent=title;$("linknote").textContent=note;$("linkvalue").value=link;
   $("linkshare").style.display=navigator.share?"":"none";$("linkdlg").showModal();$("linkvalue").select();
 }
-function download(id) {
-  const run=data.runs.find(r=>r.id===id);
-  const cell=value=>'"'+String(value??"").replace(/^[=+@\\-]/,"'$&").replaceAll('"','""')+'"';
-  const rows=[["Source","PMID","Title","Journal","Date","DOI","PubMed URL","Client","Molecules","Reviewer","Status","Full text","Screenshot","Retraction check","OA status","OA licence","OA link","Cited by","Abstract","Key passages"]];
-  run.ids.forEach(pmid=>{
-    const a=data.articles[pmid], item=data.assignments.find(x=>x.pmid===pmid&&x.portfolio===run.portfolio);
-    rows.push([sourceOf(a),pmid,a.title,a.journal,a.date,a.doi,a.url,run.portfolio,(item?.molecules||[]).join("; "),item?.reviewer,item?.status,a.fullTextStatus||"Pending",a.screenshotStatus||"Pending",a.retractionStatus||"Pending",a.oaStatus||"Pending",a.oaLicense||"",a.oaUrl||"",a.citedBy??"",a.abstract||"",(a.keyPassages||[]).join(" | ")]);
-  });
-  const url=URL.createObjectURL(new Blob([rows.map(row=>row.map(cell).join(",")).join("\\r\\n")],{type:"text/csv"}));
-  const link=document.createElement("a");link.href=url;link.download="pubmed-"+run.from+"-"+run.to+".csv";link.click();
-  setTimeout(()=>URL.revokeObjectURL(url),1000);
-}
 function setTheme(mode){
   document.documentElement.dataset.theme=mode;
   try{localStorage.setItem("literasift-theme",mode);}catch{}
@@ -13462,7 +13482,11 @@ document.addEventListener("click",event=>{
     return;
   }
   if(target.dataset.tab){tab=target.dataset.tab;render();}
-  if(target.dataset.export)download(target.dataset.export);
+  if(target.dataset.export){
+    target.disabled=true;
+    downloadPost("/api/batch-csv",{runId:target.dataset.export},"pubmed.csv").catch(e=>message(e.message,true)).finally(()=>{target.disabled=false;});
+    return;
+  }
   if(target.dataset.exclword){const w=rvWeek(active.ird),cn=rvClientName(active);target.disabled=true;downloadPost("/api/screened-docx",{kind:"rejected",client:cn,from:w.from,to:w.to},"literasift-rejected.docx").catch(e=>message(e.message,true)).finally(()=>{target.disabled=false;});return;}
   if(target.dataset.excllist){const w=rvWeek(active.ird);Object.assign(scState,{kind:"rejected",client:rvClientName(active),from:w.from,to:w.to,qc:"all",doc:""});scState.init=1;$("dialog").close();tab="Screened";render();return;}
   if(target.dataset.qclsave){const cid=target.dataset.qclsave,box=document.querySelector('[data-qcl="'+CSS.escape(cid)+'"]'),std=(data.caseQc||{}).checklist||[],txt=box?box.value:"",same=txt.split(String.fromCharCode(10)).map(x=>x.trim()).filter(Boolean).join("|")===std.join("|");target.disabled=true;api("client-qc-checklist",{client:cid,items:same?"":txt}).then(()=>refresh()).then(()=>message("QC checklist saved.")).catch(e=>message(e.message,true)).finally(()=>{target.disabled=false;});return;}
