@@ -68,3 +68,21 @@ test("the go-live check reports what is missing and what is fine, for managers o
   await t.call(MANAGER, "/api/client-clock", { client: "c1", seriousDays: 15, nonSeriousDays: 60 });
   assert.equal((await t.call(MANAGER, "/api/golive-check", {})).body.checks.find(c => c.label === "Reporting clock per client").status, "ok");
 });
+
+test("intake: potential ICSRs are listed, batch-created with the IRD and screening comments, and possible duplicates are flagged", async () => {
+  const d = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+  const t = await makeEnv({ profiles: [{ email: MANAGER, name: "Boss", role: "manager", active: true }, { email: SCREENER, name: "Asha", role: "reviewer", portfolio: "Antivirals", active: true }, { email: MEDICAL, name: "Meera", role: "reviewer", portfolio: "Antivirals", active: true }],
+    memberships: [{ email: MEDICAL, portfolio: "Antivirals", role: "medical_reviewer" }], clients: [{ id: "c1", name: "Navinta" }, { id: "c2", name: "Other client" }], watches: [{ portfolio: "Antivirals", molecule: "aciclovir", query: "x", client: "c1" }, { portfolio: "Other", molecule: "aciclovir", query: "x", client: "c2" }],
+    articles: { 1: { id: "1", title: "Aciclovir neurotoxicity in a 70-year-old woman", abstract: "A 70-year-old woman developed confusion after aciclovir.", authors: ["A B"], events: [{ term: "confusion" }] }, 2: { id: "2", title: "Other", abstract: "x", authors: [] } },
+    assignments: [{ id: "a1", pmid: "1", portfolio: "Antivirals", molecules: ["aciclovir"], reviewer: SCREENER, status: "Complete", ird: d, disposition: { value: "potential_icsr", note: "Single patient, suspect product, event", by: SCREENER, at: new Date().toISOString() } },
+      { id: "a2", pmid: "1", portfolio: "Other", molecules: ["aciclovir"], reviewer: SCREENER, status: "Complete", ird: d, disposition: { value: "potential_icsr", note: "Same article, other portfolio", by: SCREENER, at: new Date().toISOString() } },
+      { id: "a3", pmid: "2", portfolio: "Antivirals", molecules: ["aciclovir"], reviewer: SCREENER, status: "Complete", ird: d, disposition: { value: "excluded", reason: "No adverse event", by: SCREENER, at: new Date().toISOString() } }] });
+  const list = (await t.call(MANAGER, "/api/intake-list", {})).body; assert.deepEqual(list.items.map(x => x.id).sort(), ["a1", "a2"], "excluded articles are not intake candidates"); assert.equal(list.items[0].client, "Navinta");
+  assert.equal((await t.call(MANAGER, "/api/intake-create", { ids: [] })).status, 400);
+  const r = (await t.call(MANAGER, "/api/intake-create", { ids: ["a1", "a2"] })).body; assert.equal(r.created.length, 2);
+  const s = await t.state(), c1 = s.cases.find(c => c.portfolio === "Navinta");
+  assert.equal(c1.data.receipt_date, d, "the IRD is the receipt date"); assert.match(c1.notes, /Single patient, suspect product, event/); assert.equal(c1.intakeInfo.client, "Navinta");
+  assert.ok(s.cases.find(c => c.portfolio === "Other client").intakeFlags.some(x => x.number === c1.number), "the second case is flagged against the first");
+  assert.equal((await t.call(MANAGER, "/api/intake-list", {})).body.items.length, 0, "nothing left to take in");
+  assert.equal((await t.call(SCREENER, "/api/intake-create", { ids: ["a1"] })).status, 400, "already has a case");
+});

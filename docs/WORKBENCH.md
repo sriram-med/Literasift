@@ -824,3 +824,9 @@ When QC opens a case that is waiting for QC (the right-hand panel of the case wi
 ## Go-live check and runbook (A3, A4)
 
 **Settings → Go-live check** (managers) lists what must be true before real users start, with Fix / Look / OK lines: managers (at least two), DEs, QC and medical reviewers, DE capacity, teams complete, clients with molecules, molecules without a client, reporting clocks, scheduler heartbeat, automatic pull on, NCBI key, daily backup, restore test, and audit-trail integrity. Failures come first, each with what to do. `docs/RUNBOOK.md` is the one-page guide for the on-call person: health, update, rollback, backup and restore, people and sign-in, common problems, and the go-live tick list.
+
+## Intake of potential ICSRs (S3)
+
+- **Synchrony tab → "Potential ICSRs waiting for a draft case":** every potential ICSR whose decision passed QC (or needed none) and has no case yet, with client, IRD, the DE comment and QC state. Tick several (or all) and press **Create n draft cases** (up to 50 at a time); the list is audited as one batch.
+- **What the case starts with:** the article's evidence as before, the **IRD as the receipt date** (so the reporting clock starts from it unless the awareness date is confirmed), and the **DE and QC comments** copied into the case notes. Case window → right panel → **Intake** shows the IRD, client and both comments.
+- **Duplicates and follow-ups:** at intake the new case is compared with the open cases; up to three possible matches are listed in the Intake card (probable or possible, with the reasons) and noted in the history, so the person decides before typing anything.
