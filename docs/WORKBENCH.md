@@ -850,3 +850,9 @@ Admin → **Open limit for everyone**: one number (100 by default) applied to ev
 
 - **Ctrl+K** (or the "Ctrl K" button in the top bar) opens a palette: type part of a **tab**, a **client**, an **article title or PMID**, or a **case number**, move with the arrow keys, Enter to go (an article opens in the screening window and Previous / Next walk through the matches). It also offers quick actions: dark mode, classic or new look, density, notifications. It searches what is already loaded, so it is instant.
 - **Menu groups** now follow the work: **Plan** (This Week, Dashboard, Planner, Allocation), **Work** (My Desk, My Queue, Screened, Synchrony, Line Listing, All Assignments), **Sources**, and **Team and settings** (Clients, Team, Admin, Audit, Settings, Account). Each role sees only the tabs it has, so a DE sees a short menu.
+
+## Medical review template (S5)
+
+- **Medical review sheet** (right panel of a case in medical review): one table with each event's seriousness, listedness and the reviewer's causality (red "Missing" where it is not set yet), then the client's **checklist** and an assessment note. **Record medical review** needs every item ticked and a causality on every event; the server checks both.
+- **Per client** (Clients → Medical review template): one item per line. Saving the client's own list also makes the recorded review **required before the case can be approved**; a client with no list of its own uses the standard six items and approval is not blocked.
+- The review is stored on the case (who, when, checklist, note), written to its history and audit trail, and included in the structured case export. Signing in the Release tab still approves and locks the case.

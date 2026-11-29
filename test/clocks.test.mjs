@@ -105,3 +105,19 @@ test("notifications: new work and clock warnings reach the right people once; th
   assert.equal((await t.call(MEDICAL, "/api/notify-pref", { email: false })).status, 200);
   const st = (await t.get(MANAGER, "/api/state").then(x => x.json())); assert.ok(st.notify.unread >= 2);
 });
+
+test("medical review: a client template makes the recorded review required, needs every item ticked and causality on every event", async () => {
+  const t = await setup(); const s0 = await t.state(); const ck = s0.cases[0].id;
+  assert.equal((await t.call(MEDICAL, "/api/client-mr-checklist", { client: "c1", items: "x" })).status, 403, "managers only");
+  const st0 = await t.get(MANAGER, "/api/state").then(r => r.json()); assert.ok(st0.caseQc.mrChecklist.length >= 5);
+  assert.doesNotMatch(JSON.stringify((await t.call(MEDICAL, "/api/case-approve", { caseId: ck, profile: "ICH", note: "ok" })).body), /requires the medical review/, "no template of its own: not required");
+  assert.deepEqual((await t.call(MANAGER, "/api/client-mr-checklist", { client: "c1", items: "Seriousness confirmed\nCausality assessed" })).body.items, ["Seriousness confirmed", "Causality assessed"]);
+  const gate = await t.call(MEDICAL, "/api/case-approve", { caseId: ck, profile: "ICH", note: "ok" }); assert.equal(gate.status, 409); assert.match(gate.body.error, /requires the medical review/);
+  const sheet = ok => [{ item: "Seriousness confirmed", ok }, { item: "Causality assessed", ok: true }];
+  assert.equal((await t.call(MEDICAL, "/api/case-review", { caseId: ck, checklist: sheet(false), note: "x" })).status, 400, "every item must be ticked");
+  const noCaus = await t.call(MEDICAL, "/api/case-review", { caseId: ck, checklist: sheet(true), note: "x" }); assert.equal(noCaus.status, 409); assert.match(noCaus.body.error, /causality for: rash/i);
+  const s1 = await t.state(); s1.cases[0].data.events[0].causality_reviewer = { value: "Possible", status: "confirmed" }; await t.BUCKET.put("bench.json", JSON.stringify(s1));
+  const done = await t.call(MEDICAL, "/api/case-review", { caseId: ck, checklist: sheet(true), note: "Reviewed; possible relationship" }); assert.equal(done.status, 200, JSON.stringify(done.body));
+  const s2 = await t.state(), c = s2.cases[0]; assert.equal(c.medicalReview.by, MEDICAL); assert.equal(c.medicalReview.checklist.length, 2); assert.equal(c.medicalReview.events, 1);
+  const after = await t.call(MEDICAL, "/api/case-approve", { caseId: ck, profile: "ICH", note: "ok" }); assert.doesNotMatch(JSON.stringify(after.body), /requires the medical review/, "the gate is passed once the review is recorded");
+});
