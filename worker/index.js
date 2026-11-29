@@ -2581,7 +2581,7 @@ async function checkRetraction(env, article) {
   return { ...checked, retractionStatus:worst || "None found", retractionNotices:notices.slice(0,10) };
 }
 // ---- PDF export (dependency-free): a cover page, then one section per article with its PubMed screenshot ----
-const pdfPage = [595.28, 841.89], pdfMargin = 36, pdfMaxSlices = 4, pdfMaxArticles = 40;
+const pdfPage = [595.28, 841.89], pdfMargin = 36, pdfMaxSlices = 4, pdfMaxArticles = 40, pdfMaxSingle = 600;
 const latin = value => String(value ?? "").replace(/[‘’]/g, "'").replace(/[“”]/g, '"').replace(/[–—]/g, "-")
   .replace(/…/g, "...").replace(/[^\x20-\x7e\xa0-\xff]/g, c => c.normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^\x20-\x7e]/g, "?"));
 const pdfEscape = value => latin(value).replace(/[\\()]/g, "\\$&");
@@ -2706,8 +2706,8 @@ async function buildPdf(title, subtitle, sections, opts = {}) {
   return out;
 }
 async function exportPdf(env, state, viewer, manager, body) {
-  const wanted = [...new Set(Array.isArray(body.pmids) ? body.pmids.map(String) : [])].slice(0, pdfMaxArticles);
-  const sections = [], numbering = new Map();
+  const wanted = [...new Set(Array.isArray(body.pmids) ? body.pmids.map(String) : [])].slice(0, pdfMaxSingle);
+  const sections = [], numbering = new Map(); let recaptured = 0;
   if (body.layout === true || body.layout === "country" || body.layout === "client") for (const e of libraryLayout(state, body.layout === "country" ? "country" : body.layout === "client" ? "client" : "range")) if (!numbering.has(e.pmid)) numbering.set(e.pmid, e);
   for (const id of wanted) {
     const article = state.articles[id];
@@ -2715,7 +2715,7 @@ async function exportPdf(env, state, viewer, manager, body) {
     if (!article || !item) continue;
     // A PDF always carries an up-to-date snapshot: one made before the current record-card layout is taken again first (needs the screenshot service on the server).
     let fresh = article;
-    if (env.SCREENSHOT_FN && article.source !== "Social media" && (!article.screenshotKey || article.screenshotKind !== "record2")) {
+    if (env.SCREENSHOT_FN && article.source !== "Social media" && recaptured < 30 && (!article.screenshotKey || article.screenshotKind !== "record2")) { recaptured++;
       try { const shot = await captureScreenshot(env, article), status = shot.status; await write(env, data => { Object.assign(data.articles[id], status); data.articles[id].evidence = { ...(data.articles[id].evidence || {}), screenshot:shot.evidence }; }); fresh = { ...article, ...status }; } catch { /* the earlier snapshot, if any, is used */ }
     }
     let png = null;
@@ -9738,17 +9738,17 @@ const subtitles = {"This Week":"The week on one screen: what was pulled, screene
 async function exportPdf(pmids,title,subtitle){
   pmids=[...new Set(pmids)];
   if(!pmids.length)throw new Error("Nothing to export.");
-  const parts=Math.ceil(pmids.length/40);
+  const per=600,parts=Math.ceil(pmids.length/per);
   for(let i=0;i<parts;i++){
     message("Building PDF "+(i+1)+" of "+parts+"…");
-    const res=await fetch("/api/export",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({pmids:pmids.slice(i*40,i*40+40),title:title+(parts>1?" (part "+(i+1)+" of "+parts+")":""),subtitle})});
+    const res=await fetch("/api/export",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({pmids:pmids.slice(i*per,i*per+per),title:title+(parts>1?" (part "+(i+1)+" of "+parts+")":""),subtitle})});
     if(!res.ok){const e=await res.json().catch(()=>({}));throw new Error(e.error||"Export failed.");}
     const link=document.createElement("a");link.href=URL.createObjectURL(await res.blob());
     const slug=title.toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-|-$/g,"").slice(0,40);
     link.download=(slug.startsWith("literasift")?"":"literasift-")+slug+(parts>1?"-part"+(i+1):"")+".pdf";
     link.click();setTimeout(()=>URL.revokeObjectURL(link.href),4000);
   }
-  message(pmids.length+" articles exported in "+parts+" PDF"+(parts>1?"s":"")+".");
+  message(pmids.length+" articles exported in "+(parts>1?parts+" PDFs (more than 600 articles)":"one PDF")+".");
 }
 async function exportFile(route,ext,pmids,title,subtitle,label,extra){
   pmids=[...new Set(pmids)];

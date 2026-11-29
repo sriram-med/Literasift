@@ -928,3 +928,7 @@ Found by simulating 55 molecules in one client:
 ## One picture per client
 
 **Image per client (ZIP)** next to the combined image on the Dashboard, This Week and Search & Pull → Pulled articles: one PNG for each client (its molecules and counts), delivered as one ZIP ("counts-USV.png", "counts-Navinta.png" …). The existing buttons still make the combined picture; picking a single client on the Dashboard still makes one picture for that client.
+
+## Screenshot PDF: one file
+
+The PDF export (screenshots and record cards) now makes **one PDF** for everything selected, up to 600 articles; it used to be cut into parts of 40. Only above 600 articles is it split (and the message says so). Measured with 600 synthetic articles: under a second and about 250 MB of server memory; real screenshots are larger, so expect a large file for hundreds of articles. To keep one request from running for minutes, at most 30 out-of-date screenshots are re-taken per PDF; the rest use the stored screenshot.

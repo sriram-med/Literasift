@@ -173,3 +173,12 @@ test("the pulled-articles table and Excel carry a citation and the article's cou
   assert.equal(row["1"].citation, "Rao A, Cole B. Aciclovir neurotoxicity. J Test. 2026 Nov."); assert.equal(row["1"].country, "India"); assert.equal(row["2"].country, "Japan", "the patient's country wins over the affiliation"); assert.equal(row["3"].country, "", "unknown stays empty");
   assert.ok(!JSON.stringify(r.rows).includes("10.1/abc") && !JSON.stringify(r.rows).includes("pubmed.ncbi.nlm.nih.gov/1/"), "no DOI and no link");
 });
+
+test("the screenshot PDF holds every selected article in one file (not cut at 40)", async () => {
+  const N = 55, arts = {}, asg = [];
+  for (let i = 1; i <= N; i++) { arts[i] = { id: String(i), title: "Article " + i, abstract: "x", authors: [], journal: "J" }; asg.push({ id: "a" + i, pmid: String(i), portfolio: "Navinta", molecules: ["x"], reviewer: "", status: "Pending" }); }
+  const t = await makeEnv({ profiles: [{ email: MANAGER, name: "Boss", role: "manager", active: true }], clients: [{ id: "c1", name: "Navinta" }], watches: [{ portfolio: "Navinta", molecule: "x", query: "x", client: "c1" }], articles: arts, assignments: asg });
+  const r = await t.raw(MANAGER, "/api/export", { pmids: Object.keys(arts), title: "all" }); assert.equal(r.status, 200);
+  const pdf = Buffer.from(await r.arrayBuffer()).toString("latin1"); assert.ok(pdf.startsWith("%PDF-"));
+  for (const i of [1, 40, 41, 55]) assert.ok(pdf.includes("Article " + i), "article " + i + " is in the single PDF");
+});
