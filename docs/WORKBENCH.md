@@ -932,3 +932,7 @@ Found by simulating 55 molecules in one client:
 ## Screenshot PDF: one file
 
 The PDF export (screenshots and record cards) now makes **one PDF** for everything selected, up to 600 articles; it used to be cut into parts of 40. Only above 600 articles is it split (and the message says so). Measured with 600 synthetic articles: under a second and about 250 MB of server memory; real screenshots are larger, so expect a large file for hundreds of articles. To keep one request from running for minutes, at most 30 out-of-date screenshots are re-taken per PDF; the rest use the stored screenshot.
+
+## Counts include every client and molecule, also with 0 articles
+
+Every article-count table, copy and picture (Dashboard, This Week, Search & Pull → Pulled articles, Screened, the Watchlists client buttons, the per-client ZIP) now lists **all** clients and all of their molecules, with 0 where nothing was pulled in the dates, instead of leaving them out. A client with no molecule yet is listed with its own 0 row. The server sends the list of watched molecules and clients with the counts; the totals are unchanged. This Week's client table also lists clients with nothing pulled.

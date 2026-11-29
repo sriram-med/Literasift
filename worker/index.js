@@ -6337,7 +6337,10 @@ async function apiCore(request, env, path) {
       return new Response(file, { headers:{ "Content-Type":"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "Content-Disposition":'attachment; filename="literasift-pulled' + (from ? "-" + from : "") + (to ? "-to-" + to : "") + '.xlsx"' } });
     }
     const byDrug = {}; for (const r of rows) { const k = r.client + "|" + r.drug; byDrug[k] = (byDrug[k] || 0) + 1; }
-    return json({ from, to, client, who, head, rows, total:rows.length, summary:Object.entries(byDrug).map(([k, n]) => ({ client:k.split("|")[0], drug:k.split("|")[1], count:n })),
+    // Every client and molecule this person can see, so a count of 0 is listed too.
+    const mine = mgr ? null : new Set(myPortfolios(state, viewer)), watch = (state.watches || []).filter(w => w.molecule && (mgr || mine.has(w.portfolio)) && (client === "all" || (client === "none" ? !w.client : w.client === client))).map(w => ({ client:(state.clients || []).find(c => c.id === w.client)?.name || "No client", drug:w.molecule }));
+    const emptyClients = mgr ? (state.clients || []).filter(c => client === "all" || c.id === client).map(c => c.name) : [];
+    return json({ from, to, client, who, head, rows, watch, emptyClients, total:rows.length, summary:Object.entries(byDrug).map(([k, n]) => ({ client:k.split("|")[0], drug:k.split("|")[1], count:n })),
       clients:(state.clients || []).filter(c => state.assignments.some(a => clientIdFor(state, a) === c.id && (mayAccess(state, viewer, a) || rolesIn(state, email, a.portfolio).has("qc") || rolesIn(state, email, a.portfolio).has("medical_reviewer")))).map(c => ({ id:c.id, name:c.name })),
       people:mgr ? uniq(state.assignments.flatMap(a => [a.pulledBy, a.reviewer]).filter(Boolean)).map(e => ({ email:e, name:state.profiles.find(p => p.email === e)?.name || e })) : [] });
   }
@@ -6620,7 +6623,7 @@ async function apiCore(request, env, path) {
     const off = Math.max(-26, Math.min(0, Number(body.week) || 0)), wk = weekRange(off), today = day();
     const cname = id => (state.clients || []).find(c => c.id === id)?.name || "No client";
     const blank = () => ({ pulled:0, withIrd:0, screened:0, open:0, rejected:0, safety:0, icsr:0, qcWaiting:0, qcAgreed:0, sentBack:0, overdue:0, archived:0, mrWaiting:0, mrDone:0 });
-    const tot = blank(), per = {}, mrByDe = {};
+    const tot = blank(), per = {}, mrByDe = {}; for (const c of state.clients || []) per[c.name] = blank();
     // Pulled: by the day the article reached the app (India time), whatever its IRD.
     const pulledDay = a => { const t = state.articles?.[a.pmid]?.pullAt || a.createdAt || a.allocatedAt || ""; return t ? new Date(Date.parse(t) + 5.5 * 3600000).toISOString().slice(0, 10) : ""; };
     for (const a of state.assignments || []) { const d = pulledDay(a); if (d && d >= wk.from && d <= wk.to) { tot.pulled++; (per[cname(clientIdFor(state, a))] ||= blank()).pulled++; } }
@@ -11107,8 +11110,8 @@ async function loadScreened(){
       const range={from:scState.from,to:scState.to,client:cl.id};
       t.disabled=true;t.textContent="Making the pack…";try{const pr=await api("pulled-articles",range);const image=pr.rows.length?paCountsImage(pr,"Articles per client: "+cl.name,true):"";
         await downloadPost("/api/client-pack",{...range,image,reconcile:rec},"literasift-pack.zip");}catch(e){alert(e.message);}t.disabled=false;t.textContent="Client pack (ZIP)";return;}
-    if(t.dataset.sccopy){t.disabled=true;try{const pr=await api("pulled-articles",{from:scState.from,to:scState.to,client:"all"});const cl=scState.client;if(cl!=="all")pr.rows=pr.rows.filter(x=>x.client===cl);await paCountsCopy(pr);}catch(e){alert(e.message);}t.disabled=false;return;}
-    if(t.dataset.sccounts){t.disabled=true;try{const pr=await api("pulled-articles",{from:scState.from,to:scState.to,client:"all"});const cl=scState.client;if(cl!=="all")pr.rows=pr.rows.filter(x=>x.client===cl);paCountsImage(pr);}catch(e){alert(e.message);}t.disabled=false;return;}
+    if(t.dataset.sccopy){t.disabled=true;try{const pr=await api("pulled-articles",{from:scState.from,to:scState.to,client:"all"});const cl=scState.client;if(cl!=="all"){pr.rows=pr.rows.filter(x=>x.client===cl);pr.watch=(pr.watch||[]).filter(x=>x.client===cl);pr.emptyClients=(pr.emptyClients||[]).filter(x=>x===cl);}await paCountsCopy(pr);}catch(e){alert(e.message);}t.disabled=false;return;}
+    if(t.dataset.sccounts){t.disabled=true;try{const pr=await api("pulled-articles",{from:scState.from,to:scState.to,client:"all"});const cl=scState.client;if(cl!=="all"){pr.rows=pr.rows.filter(x=>x.client===cl);pr.watch=(pr.watch||[]).filter(x=>x.client===cl);pr.emptyClients=(pr.emptyClients||[]).filter(x=>x===cl);}paCountsImage(pr);}catch(e){alert(e.message);}t.disabled=false;return;}
     if(t.dataset.scweek){scThisWeek();scSel.clear();return loadScreened();}
     if(t.dataset.scdocsall){scState.docsAll=t.dataset.scdocsall==="1";return loadScreened();}
     if(t.dataset.scdocopen){scState.doc=t.dataset.scdocopen;scState.qc="all";scSel.clear();return loadScreened();}
@@ -11220,9 +11223,10 @@ async function paPreview(x,item){
   }catch(e){out.textContent="Could not load the abstract. Open in PubMed or select the article again.";}
 }
 // Article counts per client (each drug under its client) as a picture: articles, not screened, rejected, safety present, and the QC state.
-function paCounts(rows){
+function paCounts(rows,watch,emptyClients){
   const cols=[["Articles",()=>true],["Not screened",x=>!x.dispo],["Rejected",x=>x.dispo==="excluded"],["Safety present",x=>x.dispo==="potential_icsr"||x.dispo==="aggregate_safety"],["Waiting for QC",x=>x.qc==="pending"],["QC agreed",x=>x.qc==="approved"],["Sent back",x=>x.qc==="returned"]];
   const by={};rows.forEach(x=>{const c=(by[x.client]||={rows:[],drugs:{}});c.rows.push(x);(c.drugs[x.drug||"-"]||=[]).push(x);});
+  (emptyClients||[]).forEach(n=>{by[n]||={rows:[],drugs:{}};});(watch||[]).forEach(w=>{const c=(by[w.client]||={rows:[],drugs:{}});c.drugs[w.drug]||=[];});
   const n=list=>cols.map(c=>list.filter(c[1]).length);
   return {cols:cols.map(c=>c[0]),clients:Object.keys(by).sort().map(k=>({client:k,counts:n(by[k].rows),drugs:Object.keys(by[k].drugs).sort().map(d=>({drug:d,counts:n(by[k].drugs[d])}))})),total:n(rows)};
 }
@@ -11235,7 +11239,7 @@ async function tblCopy(head,rows,opts){opts=opts||{};const tab=String.fromCharCo
     rows.map(r=>{const b=r._bold?"font-weight:bold;":"",bg=r._bold?' bgcolor="#e7f1ef"':"";return '<tr>'+r.map((v,i)=>'<td '+td+num(i)+';'+b+(i===0&&r._indent?"padding-left:22px;":"")+'"'+bg+'>'+esc(clean(v))+'</td>').join("")+'</tr>';}).join("")+'</table>';
   try{if(window.ClipboardItem&&navigator.clipboard&&navigator.clipboard.write)await navigator.clipboard.write([new ClipboardItem({"text/html":new Blob([htmlT],{type:"text/html"}),"text/plain":new Blob([tsv],{type:"text/plain"})})]);else await navigator.clipboard.writeText(tsv);message("Table copied. Paste it into your email, Word or Excel.");}
   catch(e){const ta=document.createElement("textarea");ta.value=tsv;document.body.appendChild(ta);ta.select();try{document.execCommand("copy");message("Table copied (as text).");}catch(_){message("Copy is blocked by the browser. Use the image instead.",true);}ta.remove();}}
-function paCountsRows(r){const k=paCounts(r.rows),out=[];k.clients.forEach(cl=>{const a=[cl.client].concat(cl.counts);a._bold=true;out.push(a);cl.drugs.forEach(d=>{const b=[d.drug].concat(d.counts);b._indent=true;out.push(b);});});const t=["Total"].concat(k.total);t._bold=true;out.push(t);return {head:["Client / drug"].concat(k.cols),rows:out};}
+function paCountsRows(r){const k=paCounts(r.rows,r.watch,r.emptyClients),out=[];k.clients.forEach(cl=>{const a=[cl.client].concat(cl.counts);a._bold=true;out.push(a);cl.drugs.forEach(d=>{const b=[d.drug].concat(d.counts);b._indent=true;out.push(b);});});const t=["Total"].concat(k.total);t._bold=true;out.push(t);return {head:["Client / drug"].concat(k.cols),rows:out};}
 function paCountsCopy(r,title){const t=paCountsRows(r);return tblCopy(t.head,t.rows,{title:title||"Articles per client · IRD "+(r.from||"start")+" to "+(r.to||"today")});}
 // One counts picture per client (not all combined), delivered as a single ZIP of PNG files.
 const crcTable=(()=>{const t=new Uint32Array(256);for(let n=0;n<256;n++){let c=n;for(let k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1;t[n]=c>>>0;}return t;})();
@@ -11244,11 +11248,11 @@ function zipStore(files){const enc=new TextEncoder(),chunks=[],central=[];let of
   files.forEach(f=>{const name=enc.encode(f.name),crc=crc32(f.data),head=new Uint8Array([0x50,0x4b,3,4,...u16(20),...u16(0x0800),...u16(0),...u16(0),...u16(0x21),...u32(crc),...u32(f.data.length),...u32(f.data.length),...u16(name.length),...u16(0)]);
     chunks.push(head,name,f.data);central.push(new Uint8Array([0x50,0x4b,1,2,...u16(20),...u16(20),...u16(0x0800),...u16(0),...u16(0),...u16(0x21),...u32(crc),...u32(f.data.length),...u32(f.data.length),...u16(name.length),...u16(0),...u16(0),...u16(0),...u16(0),...u32(0),...u32(off)]),name);off+=head.length+name.length+f.data.length;});
   const cdLen=central.reduce((n,x)=>n+x.length,0),end=new Uint8Array([0x50,0x4b,5,6,...u16(0),...u16(0),...u16(files.length),...u16(files.length),...u32(cdLen),...u32(off),...u16(0)]);return new Blob([...chunks,...central,end],{type:"application/zip"});}
-function paCountsEach(r,label){const names=[...new Set((r.rows||[]).map(x=>x.client))].sort();if(!names.length){message("No articles in these dates.",true);return;}
-  const files=names.map(n=>{const sub={...r,rows:r.rows.filter(x=>x.client===n)},url=paCountsImage(sub,"Articles per molecule: "+n,true),bin=atob(url.split(",")[1]),a=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)a[i]=bin.charCodeAt(i);return {name:"counts-"+n.replace(/[^A-Za-z0-9]+/g,"_")+".png",data:a};});
+function paCountsEach(r,label){const names=[...new Set((r.rows||[]).map(x=>x.client).concat(r.emptyClients||[],(r.watch||[]).map(w=>w.client)))].sort();if(!names.length){message("No articles in these dates.",true);return;}
+  const files=names.map(n=>{const sub={...r,rows:r.rows.filter(x=>x.client===n),watch:(r.watch||[]).filter(w=>w.client===n),emptyClients:[n]},url=paCountsImage(sub,"Articles per molecule: "+n,true),bin=atob(url.split(",")[1]),a=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)a[i]=bin.charCodeAt(i);return {name:"counts-"+n.replace(/[^A-Za-z0-9]+/g,"_")+".png",data:a};});
   const link=document.createElement("a");link.href=URL.createObjectURL(zipStore(files));link.download="literasift-counts-per-client-"+(r.from||"all")+"-to-"+(r.to||"today")+".zip";link.click();setTimeout(()=>URL.revokeObjectURL(link.href),4000);message(names.length+" picture"+(names.length===1?"":"s")+" in the ZIP, one per client.");}
 function paCountsImage(r,title,asDataUrl){
-  const k=paCounts(r.rows),sc=2,pad=24,rowH=28,first=260,cw=104,W=pad*2+first+cw*k.cols.length,lines=k.clients.reduce((m,c)=>m+1+c.drugs.length,0)+2;
+  const k=paCounts(r.rows,r.watch,r.emptyClients),sc=2,pad=24,rowH=28,first=260,cw=104,W=pad*2+first+cw*k.cols.length,lines=k.clients.reduce((m,c)=>m+1+c.drugs.length,0)+2;
   const H=pad*2+64+rowH*lines;
   const c=document.createElement("canvas");c.width=W*sc;c.height=H*sc;const g=c.getContext("2d");g.scale(sc,sc);
   g.fillStyle="#fff";g.fillRect(0,0,W,H);g.fillStyle="#0e6a5d";g.font="600 18px system-ui, sans-serif";g.fillText(title||"Articles per client",pad,pad+16);
@@ -11266,7 +11270,7 @@ function paCountsImage(r,title,asDataUrl){
   if(asDataUrl)return c.toDataURL("image/png");
   c.toBlob(b=>{const a=document.createElement("a");a.href=URL.createObjectURL(b);a.download="literasift-counts-"+(r.from||"all")+"-to-"+(r.to||"today")+".png";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),4000);},"image/png");
 }
-function paCountsTable(r){const k=paCounts(r.rows);if(!k.clients.length)return "";
+function paCountsTable(r){const k=paCounts(r.rows,r.watch,r.emptyClients);if(!k.clients.length)return "";
   return '<details class="pacounts" open><summary><b>Articles per client</b></summary><div class="tablewrap"><table><thead><tr><th>Client / drug</th>'+k.cols.map(h=>'<th style="text-align:right">'+esc(h)+'</th>').join("")+'</tr></thead><tbody>'+
     k.clients.map(cl=>'<tr style="background:var(--accent)"><td><b>'+esc(cl.client)+'</b></td>'+cl.counts.map(v=>'<td style="text-align:right"><b>'+v+'</b></td>').join("")+'</tr>'+cl.drugs.map(d=>'<tr><td style="padding-left:24px">'+esc(d.drug)+'</td>'+d.counts.map(v=>'<td style="text-align:right">'+v+'</td>').join("")+'</tr>').join("")).join("")+
     '<tr><td><b>Total</b></td>'+k.total.map(v=>'<td style="text-align:right"><b>'+v+'</b></td>').join("")+'</tr></tbody></table></div></details>';}
@@ -13774,7 +13778,7 @@ document.addEventListener("click",event=>{
   if(target.dataset.qclsave){const cid=target.dataset.qclsave,box=document.querySelector('[data-qcl="'+CSS.escape(cid)+'"]'),std=(data.caseQc||{}).checklist||[],txt=box?box.value:"",same=txt.split(String.fromCharCode(10)).map(x=>x.trim()).filter(Boolean).join("|")===std.join("|");target.disabled=true;api("client-qc-checklist",{client:cid,items:same?"":txt}).then(()=>refresh()).then(()=>message("QC checklist saved.")).catch(e=>message(e.message,true)).finally(()=>{target.disabled=false;});return;}
   if(target.dataset.glrun){loadGoLive();return;}
   if(target.dataset.repdl){const cid=target.dataset.repdl,mi=document.querySelector('[data-repm="'+CSS.escape(cid)+'"]');target.disabled=true;downloadPost("/api/client-report-pdf",{client:cid,month:(mi&&mi.value)||""},"literasift-report.pdf").catch(e=>message(e.message,true)).finally(()=>{target.disabled=false;});return;}
-  if(target.dataset.wlcimg||target.dataset.wlccopy){const cid=target.dataset.wlcimg||target.dataset.wlccopy,w=alcWeek(0),c=(data.clients||[]).find(x=>x.id===cid);target.disabled=true;api("pulled-articles",{from:w.from,to:w.to,client:cid}).then(r=>{if(!(r.rows||[]).length){message("No articles for this client in IRD "+w.from+" to "+w.to+".",true);return;}return target.dataset.wlcimg?paCountsImage(r,"Articles per molecule: "+(c?c.name:"client")):paCountsCopy(r,"Articles per molecule: "+(c?c.name:"client")+" · IRD "+w.from+" to "+w.to);}).catch(e=>message(e.message,true)).finally(()=>{target.disabled=false;});return;}
+  if(target.dataset.wlcimg||target.dataset.wlccopy){const cid=target.dataset.wlcimg||target.dataset.wlccopy,w=alcWeek(0),c=(data.clients||[]).find(x=>x.id===cid);target.disabled=true;api("pulled-articles",{from:w.from,to:w.to,client:cid}).then(r=>{return target.dataset.wlcimg?paCountsImage(r,"Articles per molecule: "+(c?c.name:"client")):paCountsCopy(r,"Articles per molecule: "+(c?c.name:"client")+" · IRD "+w.from+" to "+w.to);}).catch(e=>message(e.message,true)).finally(()=>{target.disabled=false;});return;}
   if(target.dataset.wlhr){const n=Number(target.dataset.wlhr);$("wlhfrom").value=istDay(Date.now()-n*864e5);$("wlhto").value=istToday();return;}
   if(target.dataset.wlhcheck){const cid=target.dataset.wlhcheck,from=$("wlhfrom").value,to=$("wlhto").value,out=$("wlhout");if(!from||!to||from>to){message("Choose the dates.",true);return;}target.disabled=true;out.innerHTML='<div class="sub">Asking PubMed, one molecule at a time…</div>';
     api("drug-week-stats",{client:cid,from,to,by:"any"}).then(r=>{const rows=r.rows||[],miss=rows.reduce((n,x)=>n+(x.notPulled||0),0),tot=rows.reduce((n,x)=>n+(x.pubmed||0),0),have=rows.reduce((n,x)=>n+(x.pulled||0),0);

@@ -182,3 +182,15 @@ test("the screenshot PDF holds every selected article in one file (not cut at 40
   const pdf = Buffer.from(await r.arrayBuffer()).toString("latin1"); assert.ok(pdf.startsWith("%PDF-"));
   for (const i of [1, 40, 41, 55]) assert.ok(pdf.includes("Article " + i), "article " + i + " is in the single PDF");
 });
+
+test("count tables and images list every client and molecule, including those with 0 articles", async () => {
+  const d = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+  const t = await makeEnv({ profiles: [{ email: MANAGER, name: "Boss", role: "manager", active: true }], clients: [{ id: "c1", name: "USV" }, { id: "c2", name: "Empty Client" }],
+    watches: [{ portfolio: "USV", molecule: "metformin", query: "x", client: "c1" }, { portfolio: "USV", molecule: "aspirin", query: "x", client: "c1" }, { portfolio: "Empty Client", molecule: "busulfan", query: "x", client: "c2" }],
+    articles: { 1: { id: "1", title: "A", authors: [] } }, assignments: [{ id: "a1", pmid: "1", portfolio: "USV", molecules: ["metformin"], reviewer: "", status: "Pending", ird: d }] });
+  const r = (await t.call(MANAGER, "/api/pulled-articles", { from: d, to: d, client: "all" })).body;
+  assert.equal(r.rows.length, 1); assert.deepEqual(r.watch.map(w => w.client + ":" + w.drug).sort(), ["Empty Client:busulfan", "USV:aspirin", "USV:metformin"], "aspirin and busulfan have no articles and are still listed");
+  assert.deepEqual(r.emptyClients.sort(), ["Empty Client", "USV"]);
+  const one = (await t.call(MANAGER, "/api/pulled-articles", { from: d, to: d, client: "c2" })).body; assert.equal(one.rows.length, 0); assert.deepEqual(one.watch.map(w => w.drug), ["busulfan"]); assert.deepEqual(one.emptyClients, ["Empty Client"]);
+  const w = (await t.call(MANAGER, "/api/this-week", {})).body; assert.deepEqual(w.clients.map(c => c.name).sort(), ["Empty Client", "USV"], "This Week lists a client with nothing pulled");
+});
