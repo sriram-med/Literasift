@@ -121,3 +121,17 @@ test("medical review: a client template makes the recorded review required, need
   const s2 = await t.state(), c = s2.cases[0]; assert.equal(c.medicalReview.by, MEDICAL); assert.equal(c.medicalReview.checklist.length, 2); assert.equal(c.medicalReview.events, 1);
   const after = await t.call(MEDICAL, "/api/case-approve", { caseId: ck, profile: "ICH", note: "ok" }); assert.doesNotMatch(JSON.stringify(after.body), /requires the medical review/, "the gate is passed once the review is recorded");
 });
+
+test("outputs overview lists cases with validation, approval, clock and delivery; the monthly client report counts by IRD and is a PDF", async () => {
+  const t = await setup();
+  const out = (await t.call(MEDICAL, "/api/outputs-list", { profile: "ICH" })).body;
+  assert.equal(out.rows.length, 4); const r0 = out.rows[0];
+  assert.ok(["number", "client", "approval", "errors", "warnings", "left", "delivery", "canFinal"].every(k => k in r0), "every column is present"); assert.equal(r0.delivery, "Not sent"); assert.equal(r0.client, "Navinta");
+  assert.ok(out.rows.some(r => r.errors > 0), "a case with missing data shows its validation errors before anything is exported"); assert.ok(out.counts.notSent === 4);
+  assert.equal((await t.call(SCREENER, "/api/client-report", { client: "c1" })).status, 403, "managers only");
+  assert.equal((await t.call(MANAGER, "/api/client-report", { client: "nope" })).status, 400);
+  const month = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 7);
+  const rep = (await t.call(MANAGER, "/api/client-report", { client: "c1", month })).body;
+  assert.equal(rep.client, "Navinta"); assert.equal(rep.month, month); assert.equal(rep.cases, 0, "the fixture cases were created in January"); assert.ok(rep.overdueNow >= 0 && Array.isArray(rep.molecules));
+  const pdf = await t.raw(MANAGER, "/api/client-report-pdf", { client: "c1", month }); assert.equal(pdf.status, 200); assert.match(pdf.headers.get("content-type"), /pdf/); assert.equal(new TextDecoder().decode((await pdf.arrayBuffer()).slice(0, 5)), "%PDF-");
+});

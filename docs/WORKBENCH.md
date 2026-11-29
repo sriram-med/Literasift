@@ -869,3 +869,12 @@ Watchlists (managers) is now a workspace instead of two long lists:
 - **Bulk:** tick molecules (or all shown) and turn automatic pull on or off for all of them at once.
 - **Details window** for a molecule: other names searched (edit and save; the search is rebuilt and the earlier version kept), the PubMed search text with **Copy search** and **Open in PubMed**, and **Pulling dates**.
 - **Add molecules** to the chosen client right under the table (paste a list; brands after commas; combinations with "and"); **Client settings and custom pull** holds the schedule, counting basis, overlap rule and date-range pull that used to crowd the card. The advanced forms (dictionaries, query versions) stay under *Manage watchlists*.
+
+## Search & Pull in four groups (V4)
+
+The eight sub-tabs are now four groups, each with a short switch inside: **Saved searches**; **One-off search** (One molecule, PubMed query, PMID list); **Alerts and reconciliation** (PubMed alerts, Pulled articles, with the missed count on the tile); **Other sources** (Europe PMC, OpenAlex, trials, regulators; Patient posts for managers). Nothing was removed: every old screen is one click inside its group.
+
+## Outputs and the monthly client report (S7, S8)
+
+- **Synchrony → Outputs and delivery:** every case past screening in one table with its **validation result** for the chosen profile (ICH, EU or FDA: error count, warnings and the first problem), **approval** state (not approved, approved, changed since approval, signed and locked), **reporting clock**, and **delivery** (not sent, sent and waiting, acknowledged, rejected, with the recipient). Cases with errors sort first and the panel opens by itself when there are any. Buttons: Open, CIOMS I draft, E2B draft, and **E2B final** (only when approved, unchanged and error-free). Final output still needs the signed approval, as before.
+- **Clients → Monthly report** (managers): pick a month and download a PDF for that client: articles pulled, screened, rejected, safety present, potential ICSRs, median screening and QC turnaround, QC checked, agreed and sent back with the agreement %, the reasons QC sent decisions back, cases created and approved, the share approved on time, cases overdue now, and a per-molecule table. Counted by IRD (India time); no patient details.
