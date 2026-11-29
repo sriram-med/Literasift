@@ -26,3 +26,11 @@ test("the screener can ask for one article's evidence; strangers cannot", async 
   assert.equal((await t.call(QC, "/api/article-evidence", { pmid: "3" })).status, 403);
   assert.equal((await t.call(SCREENER, "/api/article-evidence", { pmid: "999" })).status, 404);
 });
+
+test("fetch-all queues every article without full text, managers only", async () => {
+  const t = await setup(5);
+  assert.equal((await t.call(SCREENER, "/api/fulltext-all", {})).status, 403);
+  const dry = (await t.call(MANAGER, "/api/fulltext-all", { dry: true })).body; assert.equal(dry.total, 5); assert.equal(dry.missing, 5);
+  const r = (await t.call(MANAGER, "/api/fulltext-all", {})).body; assert.equal(r.queued, 5);
+  const s = await t.state(); assert.ok(Object.values(s.articles).every(a => !a.fullTextStatus && !a.evidenceAttempt));
+});

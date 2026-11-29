@@ -5244,6 +5244,7 @@ const auditRules = {
   "/api/client-assign":b => ({ action:"client.assign", target:decodeWatch(b.watch), detail:b.client ? "to client " + b.client : "unlinked" }),
   "/api/assign-molecule":(b, r) => ({ action:"molecule.assign", target:decodeWatch(b.watch), detail:"to " + (b.owner || "auto") + ", " + (r.moved ?? 0) + " articles" + (b.reassign ? " (including reassigned)" : "") }),
   "/api/recheck-access":() => ({ action:"access.recheck", target:"all articles", detail:"" }),
+  "/api/fulltext-all":() => ({ action:"fulltext.fetch_all", target:"all articles", detail:"" }),
   "/api/profile":b => ({ action:"profile.save", target:b.email, detail:"limit " + b.capacity + ", " + (b.active === false ? "unavailable" : "active") }),
   "/api/watch":b => ({ action:"watch.save", target:(b.molecule ? b.portfolio + " / " + b.molecule : b.portfolio), detail:String(b.query || "").slice(0, 200) }),
   "/api/watches":(b, r) => ({ action:"watch.bulk-save", target:b.portfolio, detail:(r.created ?? 0) + " molecules" + (b.owner ? ", owner " + b.owner : "") }),
@@ -9254,6 +9255,13 @@ async function apiCore(request, env, path) {
     });
     return json({ ok:true, moved });
   }
+  if (path === "/api/fulltext-all") {
+    // Every article without a stored full text is queued again, and the background queue works through them (open work first). dry:true only counts.
+    const missing = Object.values(state.articles).filter(a => !a.fullTextKey && a.source !== "Social media"), total = Object.keys(state.articles).length;
+    if (body.dry !== true) await write(env, data => { for (const a of Object.values(data.articles)) { if (a.fullTextKey || a.source === "Social media") continue; delete a.evidenceAttempt; delete a.oaCheckedAt; delete a.fullTextStatus; delete a.fullTextTier; } });
+    const pendingNow = body.dry === true ? missing.filter(a => !a.fullTextStatus || a.fullTextStatus === "Retry needed").length : missing.length;
+    return json({ total, stored:total - missing.length, missing:missing.length, queued:pendingNow, closed:missing.filter(a => a.oaIsOpen === false).length });
+  }
   if (path === "/api/recheck-access") {
     await write(env, data => { for (const a of Object.values(data.articles)) { delete a.oaCheckedAt; delete a.evidenceAttempt; if (/^(No PMC record|No eligible PMC file|No open-access copy|Not in Unpaywall|No downloadable open-access copy)$/.test(a.fullTextStatus || "")) delete a.fullTextStatus; } });
     return json({ ok:true });
@@ -13244,7 +13252,7 @@ function render() {
     panel("Saved watchlists ("+data.watches.length+")",table(["Client","Molecule","Owner","Query",""],data.watches.map(w=>[esc(w.portfolio),esc(w.molecule||"—"),w.owner?esc((data.profiles.find(p=>p.email===w.owner)||{name:w.owner}).name):'<span class="sub">Auto</span>','<span class="sub">'+esc(w.query)+"</span>",'<button class="btn outline sm" data-delwatch="'+esc(encodeURIComponent(w.portfolio)+"|"+encodeURIComponent(w.molecule||""))+'">Delete</button>']),"Add a molecule or client watchlist to start."),"",true)+'</details>';
   if(tab==="Settings") html=userPermsHtml()+panel("Unpaywall (open access)",'<form class="grid" data-route="settings"><label class="wide">Contact email for Unpaywall<input type="email" name="unpaywallEmail" value="'+esc(data.config.unpaywallEmail)+'" placeholder="you@example.com"'+(data.config.unpaywallFromEnv?' disabled':'')+'></label><div><button class="btn"'+(data.config.unpaywallFromEnv?' disabled':'')+'>Save</button></div></form>'+
       '<div class="row"><span>Status</span>'+(data.config.unpaywall?badge("Active","green"):badge("Not configured","amber"))+'</div>'+
-      '<form data-route="recheck-access" style="margin-top:10px"><button class="btn outline">Re-check open access for all articles</button></form>',
+      '<div id="ftall" class="sub" style="margin-top:10px">Counting full texts…</div><button type="button" class="btn" id="ftallgo" style="margin-top:6px">Fetch full text for all articles now</button><span class="sub"> Tries PubMed Central, Europe PMC, Unpaywall and the other open sources for every article without a stored full text. Closed-access articles stay as they are.</span>','<form data-route="recheck-access" style="margin-top:10px"><button class="btn outline">Re-check open access for all articles</button></form>',
       "Unpaywall requires a contact email on each request; it is sent to Unpaywall only. Every article with a DOI gets an open-access status (gold, hybrid, green, bronze or closed). Permissively licensed PDFs are stored, other open copies are linked. Closed articles are re-checked every 30 days."+(data.config.unpaywallFromEnv?" The email is set by the server environment (UNPAYWALL_EMAIL).":""))+
     meddraSettingsHtml()+panel("Important medical events (IME list)",'<div class="row"><span>Status</span>'+(data.config.ime&&data.config.ime.loaded?badge("Loaded: MedDRA "+data.config.ime.version,"green"):badge("Not loaded","amber"))+'</div>'+
       (data.config.ime&&data.config.ime.loaded?'<div class="sub" style="margin:6px 0">'+esc(data.config.ime.reference||"")+(data.config.ime.released?" · released "+esc(data.config.ime.released):"")+' · '+data.config.ime.count+' terms ('+data.config.ime.added+' added in this version, '+data.config.ime.demoted+' demoted terms)</div>':"")+
@@ -13389,6 +13397,9 @@ $("gsearch").addEventListener("keydown",e=>{if(e.key==="Enter")globalSearch();})
   c.querySelectorAll("th").forEach(h=>{if(!h.textContent.trim()&&!h.querySelector("input,button,svg,img"))h.innerHTML='<span class="sr">Actions</span>';});
   document.querySelectorAll("input:not([type=hidden]):not([type=checkbox]):not([type=radio]),textarea,select").forEach(e=>{if(e.getAttribute("aria-label")||e.getAttribute("aria-labelledby")||e.closest("label")||(e.id&&document.querySelector('label[for="'+e.id+'"]')))return;const n=e.getAttribute("title")||e.getAttribute("placeholder")||(e.previousElementSibling&&e.previousElementSibling.textContent.trim().slice(0,60))||"";if(n)e.setAttribute("aria-label",n);});};
   let t=0;new MutationObserver(()=>{if(t)return;t=setTimeout(()=>{t=0;fix();},250);}).observe(document.body,{childList:true,subtree:true});})();
+(()=>{const paint=async()=>{const el=$("ftall");if(!el)return;try{const r=await api("fulltext-all",{dry:true});el.innerHTML='<b>'+r.stored+'</b> of '+r.total+' articles have a stored full text · <b>'+r.missing+'</b> without ('+r.queued+' waiting in the queue'+(r.closed?', '+r.closed+' known to be closed access':'')+')';}catch(e){el.textContent="";}};
+  document.addEventListener("click",async ev=>{const b=ev.target.closest&&ev.target.closest("#ftallgo");if(!b)return;b.disabled=true;try{const r=await api("fulltext-all",{});message("Queued "+r.missing+" articles. The server fetches them in the background; this count updates by itself.");}catch(e){message(e.message,true);}b.disabled=false;paint();});
+  setInterval(()=>{if($("ftall"))paint();},20000);new MutationObserver(()=>{const el=$("ftall");if(el&&!el.dataset.on){el.dataset.on="1";paint();}}).observe(document.body,{childList:true,subtree:true});})();
 (()=>{const tip=$("navtip"),shell=document.querySelector(".shell");
   const show=el=>{if(!shell.classList.contains("collapsed")){tip.classList.remove("on");return;}const r=el.getBoundingClientRect();tip.textContent=el.dataset.tab||el.getAttribute("title")||"";tip.style.left=(r.right+10)+"px";tip.style.top=(r.top+r.height/2-14)+"px";tip.classList.add("on");};
   document.addEventListener("mouseover",e=>{const b=e.target.closest&&e.target.closest(".navbtn,.brand");if(b&&shell.contains(b)){if(b.classList.contains("brand"))b.dataset.tab="LiteraSift";show(b);}else tip.classList.remove("on");});
