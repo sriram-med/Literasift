@@ -143,3 +143,14 @@ test("the DE choices hold only data-entry people: QC and medical reviewers are l
   assert.equal(de(QC), false); assert.equal(de(QC2), false); assert.equal(de(MANAGER), false);
   assert.ok(people.length >= 5, "everyone is still listed for the Reassign panel");
 });
+
+test("the page data leaves abstracts out; /api/abstracts returns them only to people who may open the article", async () => {
+  const st = seed(); st.articles["1"].abstract = "A long abstract. ".repeat(30); st.articles["2"].abstract = "Another long abstract. ".repeat(30);
+  st.assignments.forEach(a => { a.reviewer = a.pmid === "1" ? SCREENER : SCREENER2; });
+  const t = await makeEnv(st);
+  const state = (await t.get(MANAGER, "/api/state").then(r => r.json()));
+  assert.equal(state.articles["1"].abstract, undefined); assert.equal(state.articles["1"].hasAbstract, true); assert.equal(state.articles["1"].title, "Article 1");
+  const mine = (await t.call(SCREENER, "/api/abstracts", { pmids: ["1", "2"] })).body.abstracts;
+  assert.ok(mine["1"].startsWith("A long abstract")); assert.equal(mine["2"], undefined, "not their article");
+  assert.ok((await t.call(MANAGER, "/api/abstracts", { pmids: ["1", "2"] })).body.abstracts["2"]);
+});

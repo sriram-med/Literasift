@@ -800,3 +800,7 @@ The **DE** dropdowns (ranges, teams) list only data-entry people: anyone with th
 ## Date basis: a clearer control
 
 In Search & Pull the three radio lines became one **Count by** control: *Date added* (like PubMed alerts), *Published*, *Either*. Labels cannot be text-selected by clicking (this was the odd blue highlight), the chosen one is filled, and the whole control is dimmed with the sentence "No dates chosen: every article PubMed has" until a date range is picked, because the basis only matters with dates. The watchlist "Counted by" list uses the same names and order.
+
+## Lighter page data (A2)
+
+The page data no longer carries article abstracts (about 75% of its size). An abstract is fetched when it is needed: when a screening window opens (the next three are fetched ahead, so Next stays instant), in the one-by-one keyboard screen, and when a queue card's Details is opened. `POST /api/abstracts` returns up to 100 abstracts, only for articles the person may open. At 2,000 articles the manager's page data went from about 4.7 MB to 1.9 MB before compression.

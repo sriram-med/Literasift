@@ -3434,6 +3434,8 @@ const ARCHIVE_REASONS = ["Case complete", "Follow-up closed", "Duplicate", "Not 
 // ---- Routing: screening, then QC, then medical review. A manager or a medical reviewer can route any item to any active person at any stage. ----
 const STAGES = ["screening", "qc", "medical_review", "closed"];
 const STAGE_LABEL = { screening:"Screening", qc:"QC", medical_review:"Medical review", closed:"Closed" };
+// The page data carries every article, so the long abstract is left out and fetched when an article is opened (POST /api/abstracts).
+function slimArticle(a) { if (!a || typeof a.abstract !== "string" || a.abstract.length < 200) return a; const { abstract, ...rest } = a; return { ...rest, hasAbstract:true }; }
 function stageOf(a) {
   if (a.stage) return a.stage;
   if (!a.disposition) return "screening";
@@ -6016,7 +6018,7 @@ async function apiCore(request, env, path) {
       unpaywallEmail:manager ? state.settings?.unpaywallEmail || "" : "" },
       profiles:manager ? state.profiles : [viewer], people:state.profiles.filter(p => p.active).map(p => ({ email:p.email, name:p.name, role:p.role, active:true })), clientAdmin:manager || viewer.canManageClients === true, watches:manager ? state.watches : (viewer.canManageClients === true ? state.watches : state.watches.filter(w => myPortfolios(state, viewer).includes(w.portfolio))).map(w => ({ portfolio:w.portfolio, molecule:w.molecule || "", client:w.client || "" })),
       runs:manager ? state.runs : [], assignments,
-      articles:manager ? state.articles : Object.fromEntries(assignments.map(a => [a.pmid, state.articles[a.pmid]])) });
+      articles:Object.fromEntries((manager ? Object.entries(state.articles || {}) : assignments.map(a => [a.pmid, state.articles[a.pmid]])).filter(([, x]) => x).map(([k, x]) => [k, slimArticle(x)])) });
   }
   if (request.method === "GET" && (path.startsWith("/api/full-text/") || path.startsWith("/api/screenshot/") || path.startsWith("/api/citation-xml/"))) {
     const id = path.split("/").pop();
@@ -6448,6 +6450,12 @@ async function apiCore(request, env, path) {
     await write(env, data => { const x = data.clients.find(y => y.id === c.id); if (Object.keys(words).length) x.reasonWords = words; else delete x.reasonWords; if (extra.length) x.extraReasons = extra; else delete x.extraReasons; });
     await audit(env, { by:email, action:"client.reasons", target:c.name, detail:{ reworded:Object.keys(words).length, extra } });
     return json({ ok:true, words, extra });
+  }
+  if (path === "/api/abstracts" && viewer) {
+    // Abstracts for the articles the person may open, at most 100 at a time.
+    const ids = [...new Set((Array.isArray(body.pmids) ? body.pmids : []).map(String))].slice(0, 100), out = {};
+    for (const id of ids) { const art = state.articles?.[id]; if (!art?.abstract) continue; if (viewer.role !== "manager" && !state.assignments.some(a => a.pmid === id && mayAccess(state, viewer, a))) continue; out[id] = art.abstract; }
+    return json({ abstracts:out });
   }
   if (path === "/api/this-week" && viewer) {
     // The manager's week on one screen: what was pulled (by IRD), screened, rejected, safety present, waiting for QC, overdue; per client and per team.
@@ -9418,7 +9426,7 @@ async function exportFile(route,ext,pmids,title,subtitle,label,extra){
 }
 const runStats=run=>{
   const arts=run.ids.map(id=>data.articles[id]).filter(Boolean), n=run.ids.length, c=f=>arts.filter(f).length;
-  return {n,abstracts:c(a=>a.abstract),oaChecked:c(a=>a.oaCheckedAt),oaOpen:c(a=>a.oaIsOpen),pmc:c(a=>a.fullTextOrigin==="PMC"&&a.fullTextKey),epmc:c(a=>a.fullTextOrigin==="Europe PMC"&&a.fullTextKey),
+  return {n,abstracts:c(a=>a.abstract||a.hasAbstract),oaChecked:c(a=>a.oaCheckedAt),oaOpen:c(a=>a.oaIsOpen),pmc:c(a=>a.fullTextOrigin==="PMC"&&a.fullTextKey),epmc:c(a=>a.fullTextOrigin==="Europe PMC"&&a.fullTextKey),
     unpaywall:c(a=>a.fullTextOrigin==="Unpaywall"&&a.fullTextKey),linkOnly:c(a=>a.fullTextStatus==="Open access link only"),closed:c(a=>a.oaStatus==="closed"),texts:c(a=>a.fullTextTextKey),passages:c(a=>(a.keyPassages||[]).length),retr:c(a=>a.retractionCheckedAt)};
 };
 let curCase=null, curAssess=null, draftTimer=null, draftWrites=Promise.resolve(), pendingDraft=null;
@@ -9601,6 +9609,11 @@ const SG_LABEL={excluded:"Reject",potential_icsr:"Potential ICSR",aggregate_safe
 const sgBadge=sg=>sg?'<span class="badge '+(sg.value==="excluded"?"":sg.value==="potential_icsr"?"red":"amber")+' sgb" title="'+esc(sg.why)+' (suggestion: you decide)">Suggests: '+esc(SG_LABEL[sg.value]||sg.value)+(sg.reason?" · "+esc(sg.reason.split(" (")[0]):"")+'</span>':"";
 // One-by-one screening with the keyboard. R reject, I potential ICSR, S safety (aggregate), F full text needed, A accept the suggestion,
 // arrows or J/K to move, O to open PubMed, Esc to close. Keys are ignored while typing in the comment box.
+// Abstracts are not in the page data (they are long). absOf returns the cached text; absLoad fetches the missing ones for the given PMIDs.
+const absCache={};
+function absOf(art,pmid){return absCache[pmid]!==undefined?absCache[pmid]:((art&&art.abstract)||"");}
+function absMissing(pmids){return pmids.filter(p=>{const a=(data.articles||{})[p];return a&&a.hasAbstract&&absCache[p]===undefined;});}
+function absLoad(pmids){const need=[...new Set(absMissing(pmids))].slice(0,100);if(!need.length)return Promise.resolve();return api("abstracts",{pmids:need}).then(r=>{need.forEach(p=>{absCache[p]=((r||{}).abstracts||{})[p]||"";});}).catch(()=>{need.forEach(p=>{absCache[p]="";});});}
 const fcState={list:[],i:0,reason:"",open:false,busy:false};
 function fcItems(){const me=data.viewer.email,mgr=data.viewer.role==="manager",all=(data.assignments||[]).filter(a=>!a.disposition&&a.status!=="Complete"&&a.status!=="Full text needed");
   const mine=all.filter(a=>a.reviewer===me);return (mine.length||!mgr?mine:all).slice().sort((x,y)=>String(x.dueAt||x.ird||"").localeCompare(String(y.dueAt||y.ird||""))||String(x.pmid).localeCompare(String(y.pmid)));}
@@ -9608,7 +9621,8 @@ function fcOpen(){fcState.list=fcItems();fcState.i=0;if(!fcState.list.length){me
   let d=$("fcdlg");if(!d){d=document.createElement("dialog");d.id="fcdlg";d.className="fcdlg";document.body.appendChild(d);d.addEventListener("close",()=>{fcState.open=false;refresh();});d.addEventListener("click",fcClick);document.addEventListener("keydown",ev=>{if(fcState.open)fcKey(ev);});}
   fcDraw();d.showModal();}
 function fcDraw(){const d=$("fcdlg");if(!d)return;const L=fcState.list,a=L[fcState.i];if(!a){d.innerHTML='<div class="fcdone"><b>Done: nothing left in this list.</b><button type="button" class="btn" data-fcclose="1">Close</button></div>';return;}
-  const art=data.articles[a.pmid]||{},sg=a.suggest,cl=((data.clients||[]).find(c=>c.id===a.client)||{}).name||a.portfolio,names=(a.molecules||[]).map(m=>String(m).toLowerCase());
+  const art=data.articles[a.pmid]||{},sg=a.suggest;if(absMissing([a.pmid]).length){const at=a.pmid;absLoad([at].concat(L.slice(fcState.i+1,fcState.i+4).map(x=>x.pmid))).then(()=>{if(fcState.open&&(fcState.list[fcState.i]||{}).pmid===at)fcDraw();});}else absLoad(L.slice(fcState.i+1,fcState.i+4).map(x=>x.pmid));
+  const cl=((data.clients||[]).find(c=>c.id===a.client)||{}).name||a.portfolio,names=(a.molecules||[]).map(m=>String(m).toLowerCase());
   const mark=t=>{const src=String(t||""),low=src.toLowerCase(),hits=[];names.forEach(n=>{if(n.length<3)return;let k=low.indexOf(n);while(k>=0){hits.push([k,k+n.length]);k=low.indexOf(n,k+n.length);}});
     hits.sort((x,y)=>x[0]-y[0]);let out="",pos=0;hits.forEach(h=>{if(h[0]<pos)return;out+=esc(src.slice(pos,h[0]))+"<mark>"+esc(src.slice(h[0],h[1]))+"</mark>";pos=h[1];});return out+esc(src.slice(pos));};
   const reason=fcState.reason||(sg&&sg.value==="excluded"?sg.reason:"")||EXCLUSION_REASONS[1];
@@ -9617,7 +9631,7 @@ function fcDraw(){const d=$("fcdlg");if(!d)return;const L=fcState.list,a=L[fcSta
     '<div class="sub">'+esc(art.journal||"")+(art.date?" · "+esc(art.date):"")+' · PMID '+esc(a.pmid)+((art.pubTypes||[]).length?" · "+esc(art.pubTypes.join(", ")):"")+'</div>'+
     (sg?'<div class="fcsg">'+sgBadge(sg)+' <span class="sub">'+esc(sg.why)+'</span> <button type="button" class="btn sm" data-fcact="accept">Accept suggestion <kbd>A</kbd></button></div>':"")+
     (a.others&&a.others.length?'<div class="fcsg" style="background:color-mix(in srgb,var(--blue) 10%,var(--card))"><b>Same article for other clients:</b> '+a.others.map(x=>esc(x.client)+": <b>"+esc(x.decision)+"</b>"+(x.reason?" ("+esc(x.reason.split(" (")[0])+")":"")).join(" · ")+'</div>':"")+
-    '<div class="fcabs">'+(art.abstract?mark(art.abstract):'<span class="sub">No abstract. Open the article (O) or mark Full text needed (F).</span>')+'</div>'+
+    '<div class="fcabs">'+(absMissing([a.pmid]).length?'<span class="sub">Loading the abstract…</span>':(absOf(art,a.pmid)?mark(absOf(art,a.pmid)):'<span class="sub">No abstract. Open the article (O) or mark Full text needed (F).</span>'))+'</div>'+
     '<div class="fcbar"><select id="fcreason" aria-label="Rejection reason">'+reasonsFor(a.client).map(r=>'<option value="'+esc(r)+'"'+(r===reason?" selected":"")+'>'+esc(reasonLabel(a.client,r))+'</option>').join("")+'</select><input type="text" id="fcnote" placeholder="Comment (optional; needed for Other)">'+
     '<button type="button" class="btn sm" data-fcact="excluded">Reject <kbd>R</kbd></button><button type="button" class="btn outline sm" data-fcact="potential_icsr">Potential ICSR <kbd>I</kbd></button><button type="button" class="btn outline sm" data-fcact="aggregate_safety">Safety <kbd>S</kbd></button><button type="button" class="btn outline sm" data-fcact="full_text_needed">Full text <kbd>F</kbd></button></div>'+
     '<div class="fcnav sub"><button type="button" class="linkbtn" data-fcmove="-1">&larr; Previous <kbd>K</kbd></button><span>O open PubMed · Esc close</span><button type="button" class="linkbtn" data-fcmove="1">Next <kbd>J</kbd> &rarr;</button></div>';
@@ -11508,7 +11522,7 @@ function queueRows(items){
       '<div class="ac-meta">'+(libNumbers&&libNumbers[a.pmid]?'<b>No. '+esc(libNumbers[a.pmid])+'</b> · ':"")+[esc(item.journal||""),esc(item.date||""),esc(first),"PMID "+esc(a.pmid)].filter(Boolean).join(" · ")+'</div>'+irdLine(a.ird,a.dueAt,a.wdLeft,"Screen by")+
       '<div class="ac-chips">'+key+(a.molecules||[]).map(m=>'<span class="badge mol">'+esc(m)+'</span>').join("")+'</div>'+
       '<details class="ac-more"><summary>Details</summary><div class="chips" style="margin:8px 0">'+evidenceChips({...item,id:a.pmid})+'</div>'+(ev?'<div class="chips" style="margin-bottom:8px"><span class="sub">Events:</span>'+ev+'</div>':"")+
-        (item.abstract?'<div class="abstract">'+mark(item.abstract.slice(0,2500),a.molecules,(item.entities||{}).diseases)+'</div>':"")+
+        ((item.abstract||item.hasAbstract)?'<div class="abstract" data-absid="'+esc(a.id)+'">'+(absMissing([a.pmid]).length?"":mark(absOf(item,a.pmid).slice(0,2500),a.molecules,(item.entities||{}).diseases))+'</div>':"")+
         (((item.entities||{}).diseases||[]).length?'<div class="sub" style="margin-top:6px">Conditions mentioned: '+esc(item.entities.diseases.slice(0,5).join(", "))+'</div>':"")+'</details></div>'+
       '<div class="ac-side">'+badge(a.status,statusColor[a.status]||(a.status==="QC returned"?"red":a.status==="Awaiting QC"?"blue":""))+
       '<div class="ac-who">'+(rev?'<span class="av" aria-hidden="true">'+esc(rev.slice(0,1).toUpperCase())+'</span><span>'+esc(rev)+'</span>':badge("Unassigned","amber"))+'</div>'+
@@ -13096,10 +13110,12 @@ function rvNav(){const i=rvIds.indexOf(active.id),n=rvIds.length,b=$("rvnav");if
 function rvStep(d){if(!$("dialog").open)return;const i=rvIds.indexOf(active.id),k=i+d;if(i<0||k<0||k>=rvIds.length)return;openReview(rvIds[k]);}
 function openReview(id){
     active=data.assignments.find(a=>a.id===id);if(!active)return;
+    if(absMissing([active.pmid]).length){const at=id;absLoad([active.pmid]).then(()=>openReview(at));return;}
+    {const i=rvIds.indexOf(id);absLoad(rvIds.slice(i+1,i+4).map(x=>{const q=data.assignments.find(y=>y.id===x);return q&&q.pmid;}).filter(Boolean));}
     const art=data.articles[active.pmid];
     $("citation").textContent=art.title;rvCountry(art);
     $("screensign").dataset.id=active.id;$("screensign").textContent=(active.signatures||[]).some(x=>!x.superseded)?"Signed · view signature":"Sign decision…";
-    $("detail").innerHTML=crossLinks(art)+(art.abstract?'<div class="sub" style="margin-bottom:4px">Abstract'+(art.abstractSource?" ("+esc(art.abstractSource)+")":"")+'</div><div style="font-size:13px;line-height:1.55">'+mark(art.abstract,active.molecules,(art.entities||{}).diseases)+'</div>':'<div class="sub">No abstract available yet.</div>')+
+    $("detail").innerHTML=crossLinks(art)+(absOf(art,active.pmid)?'<div class="sub" style="margin-bottom:4px">Abstract'+(art.abstractSource?" ("+esc(art.abstractSource)+")":"")+'</div><div style="font-size:13px;line-height:1.55">'+mark(absOf(art,active.pmid),active.molecules,(art.entities||{}).diseases)+'</div>':'<div class="sub">No abstract available yet.</div>')+
       (((art.entities||{}).diseases||[]).length?'<div class="sub" style="margin:10px 0 4px">Conditions mentioned (PubTator)</div><div class="chips">'+art.entities.diseases.map(t=>badge(t,"amber")).join("")+'</div>':"")+
       (((art.entities||{}).chemicals||[]).length?'<div class="sub" style="margin:10px 0 4px">Chemicals mentioned</div><div class="chips">'+art.entities.chemicals.map(t=>badge(t)).join("")+'</div>':"")+
       ((art.keyPassages||[]).length?'<div class="sub" style="margin:10px 0 4px">Key passages from the full text</div>'+art.keyPassages.map(t=>'<div style="font-size:13px;margin-bottom:6px">“'+mark(t,active.molecules)+'”</div>').join(""):"")+
@@ -13120,6 +13136,8 @@ function openReview(id){
 }
 document.addEventListener("keydown",e=>{if(!$("dialog").open||e.altKey||e.ctrlKey||e.metaKey)return;const t=e.target,tag=t&&t.tagName;if(tag==="INPUT"&&t.type!=="radio"&&t.type!=="checkbox"||tag==="TEXTAREA"||tag==="SELECT"||(t&&t.isContentEditable))return;
   if(e.key==="ArrowLeft"){e.preventDefault();rvStep(-1);}else if(e.key==="ArrowRight"){e.preventDefault();rvStep(1);}});
+document.addEventListener("toggle",ev=>{const d=ev.target;if(!d||!d.matches||!d.matches("details.ac-more")||!d.open)return;const box=d.querySelector("[data-absid]");if(!box||box.textContent.trim())return;const a=(data.assignments||[]).find(x=>x.id===box.dataset.absid);if(!a)return;box.innerHTML='<span class="sub">Loading the abstract…</span>';
+  absLoad([a.pmid]).then(()=>{const it=data.articles[a.pmid]||{};box.innerHTML=mark(absOf(it,a.pmid).slice(0,2500),a.molecules,(it.entities||{}).diseases);});},true);
 $("close").onclick=()=>$("dialog").close();
 $("linkclose").onclick=()=>$("linkdlg").close();
 $("linkcopy").onclick=async()=>{try{await navigator.clipboard.writeText($("linkvalue").value);message("Link copied.");}catch{$("linkvalue").select();message("Press and hold the link to copy it.");}};
