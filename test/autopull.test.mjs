@@ -490,3 +490,12 @@ test("count like PubMed alerts is the default for every client; a client can be 
   await t.call(M, "/api/settings", { countDefault: "publication" });
   assert.equal((await t.call(M, "/api/scheduler-status", {})).body.perClient.find(x => x.id === "n").countBy, "publication", "the default can be changed in Settings");
 });
+
+test("the standard pull searches by either date (added to PubMed or published), and a client set to publication date keeps its choice", async () => {
+  const t = await makeEnv({ clients: [{ id: "c1", name: "USV" }, { id: "c2", name: "Pub", dateBasis: "pdat" }], watches: [{ ...W1, client: "c1" }, { ...W2, client: "c2" }], settings: { countDefault: "either" } });
+  const ncbi = fakeNcbi([{ pmid: "1", date: dAgo(1) }]);
+  await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/scheduled", { force: true }));
+  const runs = (await t.state()).runs, q = m => (runs.find(r => r.molecule === m)?.executedQueries || []).join(" || ");
+  assert.ok(/\[crdt\]/.test(q("aciclovir")) && /\[dp\]/.test(q("aciclovir")), "the default searches added OR published dates: " + q("aciclovir"));
+  assert.ok(/\[dp\]/.test(q("aripiprazole")) && !/\[crdt\]/.test(q("aripiprazole")), "an explicit publication-date client is respected");
+});
