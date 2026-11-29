@@ -34,3 +34,21 @@ test("fetch-all queues every article without full text, managers only", async ()
   const r = (await t.call(MANAGER, "/api/fulltext-all", {})).body; assert.equal(r.queued, 5);
   const s = await t.state(); assert.ok(Object.values(s.articles).every(a => !a.fullTextStatus && !a.evidenceAttempt));
 });
+
+test("screening rows carry serious / non-serious tags and the built-in IME list works with nothing loaded", async () => {
+  const articles = {
+    1: { id: "1", title: "Aciclovir-induced hepatic failure in a patient", abstract: "A 60-year-old man developed hepatic failure after aciclovir and died.", authors: [], journal: "J", date: "2026", pubTypes: ["Case Reports"] },
+    2: { id: "2", title: "Aciclovir and mild rash: a case", abstract: "A 30-year-old woman developed a mild rash after aciclovir that resolved.", authors: [], journal: "J", date: "2026", pubTypes: ["Case Reports"] } };
+  articles[2].aeMesh = ["Exanthema"];
+  const t = await makeEnv({ profiles: [{ email: MANAGER, name: "Boss", role: "manager", active: true }, { email: SCREENER, name: "Asha", role: "reviewer", portfolio: "Navinta", active: true }],
+    memberships: [{ email: SCREENER, portfolio: "Navinta", role: "screener" }], clients: [{ id: "c1", name: "Navinta" }], articles,
+    assignments: ["1", "2"].map(i => ({ id: "a" + i, pmid: i, portfolio: "Navinta", molecules: ["aciclovir"], reviewer: SCREENER, status: "Pending" })) }, { IME_BUILTIN: "1" });
+  const label = { results: [{ set_id: "x", openfda: { generic_name: ["aciclovir"], brand_name: ["Zovirax"] }, adverse_reactions: ["Hepatitis and rash have been reported."] }] };
+  await withFetch(async url => String(url).includes("api.fda.gov") ? new Response(JSON.stringify(label), { status: 200 }) : new Response("", { status: 404 }), async () => { await t.call(MANAGER, "/api/evidence", {}); });
+  const st = (await t.get(SCREENER, "/api/state").then(r => r.json()));
+  const tag = id => st.assignments.find(a => a.pmid === id).tag;
+  assert.equal(tag("1").ser, "serious", JSON.stringify(tag("1")));
+  assert.ok(tag("1").ime.length >= 1, "hepatic failure is on the built-in IME list");
+  assert.equal(tag("2").ser, "non_serious", JSON.stringify(tag("2")));
+  assert.ok(tag("1").smpc && ["listed", "partly", "not_listed"].includes(tag("1").smpc.overall), "automatic label check ran for the suspected valid case: " + JSON.stringify(tag("1").smpc));
+});

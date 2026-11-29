@@ -11,7 +11,7 @@ import { FileBucket } from "../server/storage.mjs";
 const MANAGER = "boss@example.org", REVIEWER = "asha@example.org";
 async function setup(extraEnv = {}) {
   const dir = await mkdtemp(join(tmpdir(), "ls-test-")), BUCKET = new FileBucket(dir + "/objects");
-  const env = { BUCKET, RUN_TOKEN: "x".repeat(40), HOST_ACCOUNTS: true, AUDIT_ANCHOR_KEY: "k".repeat(32), ...extraEnv };
+  const env = { BUCKET, RUN_TOKEN: "x".repeat(40), HOST_ACCOUNTS: true, IME_BUILTIN: "0", AUDIT_ANCHOR_KEY: "k".repeat(32), ...extraEnv };
   const state = { profiles: [{ email: MANAGER, name: "Boss", role: "manager", active: true }, { email: REVIEWER, name: "Asha", role: "reviewer", active: true, capacity: 9 }],
     watches: [{ portfolio: "Antivirals", molecule: "aciclovir", query: "q" }], settings: {}, runs: [],
     articles: { 1: { id: "1", title: "Aciclovir neurotoxicity", abstract: "A 54-year-old man developed confusion after aciclovir.", authors: ["A B"], doi: "10.1/1", events: [] } },

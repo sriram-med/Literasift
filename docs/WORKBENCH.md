@@ -951,3 +951,11 @@ Every article-count table, copy and picture (Dashboard, This Week, Search & Pull
 - If PubMed Central, Europe PMC and Unpaywall have no open copy, the strip says so; full text for closed-access articles must still be attached by hand (Full text needed).
 
 - **Fetch full text for all articles** (Settings → Open access): shows how many articles have a stored full text and how many are still waiting, and one button queues every article without one; the host's 2-minute evidence loop then works through them, open screening work first. Closed-access articles cannot be fetched and stay marked for manual attachment.
+
+## Screening tags, automatic SmPC check, built-in IME list
+
+- **IME list is built in** (EMA list, MedDRA 29.1, 7,846 terms). Nothing has to be uploaded in Settings; an uploaded list still replaces it, and "Back to the built-in list" removes the upload. Set `IME_BUILTIN=0` only in tests.
+- **Tags on every screening row and in the focus card:** Serious / Non-serious / No event found (from the detected events and their sentences: death, life-threatening, hospitalisation, disability, congenital anomaly, other medically important, IME), an IME badge, and the label (SmPC) result. They are suggestions; the DE decides.
+- **Automatic SmPC check:** for every article the system thinks is a valid case (suggested potential ICSR with a detected event) the background queue looks the product up (FDA label through openFDA, cached 30 days; the EU SmPC section 4.8 must still be confirmed) and records, per event, listed / similar wording / not found, with the section and the quoted sentence. `SMPC_AUTO=0` turns it off.
+- **Library counts** (articles, full texts) now come from the library entries themselves, so they no longer depend on which articles an account happens to have loaded.
+- **Slow full text:** the background pass now handles 12 articles at a time (see the earlier note); the actual ceiling is open access: most paywalled articles cannot be fetched and need the full text attached by hand.
