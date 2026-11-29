@@ -924,3 +924,7 @@ Found by simulating 55 molecules in one client:
 
 - **Dashboard → Article counts per client** now has a **Client** list: pick one client and the table, **Save as image** and **Copy table** show only that client's molecules (articles, not screened, rejected, safety present, waiting for QC, QC agreed, sent back) with its total; the image is titled "Articles per molecule: <client>".
 - **Watchlists → a client** has **Counts image** and **Copy counts** in its header for this week's IRD range.
+
+## One picture per client
+
+**Image per client (ZIP)** next to the combined image on the Dashboard, This Week and Search & Pull → Pulled articles: one PNG for each client (its molecules and counts), delivered as one ZIP ("counts-USV.png", "counts-Navinta.png" …). The existing buttons still make the combined picture; picking a single client on the Dashboard still makes one picture for that client.
