@@ -919,3 +919,8 @@ Found by simulating 55 molecules in one client:
 - **Per-run limit:** each scheduler call took only 10 molecules; it now takes 30, so 55 molecules need two calls instead of six (the server keeps calling until the queue is empty).
 - **No history for a new molecule:** a molecule that has never been pulled starts at yesterday unless a start date is set, so everything earlier stays in PubMed only. Watchlists → a client → **Pull earlier articles and check coverage**: pick 30 days, 90 days, 6 or 12 months or any dates, **Check against PubMed** (a table per molecule: in PubMed, in the app, not pulled) and **Pull this range now** / **Pull the missing articles**.
 - **When the pull does not run:** the Watchlists strip now shows "Last problem" (with the number of failed runs in a row) and, when the scheduler is silent, says so with the command to check (`systemctl status literasift`).
+
+## Articles for one client: table, image, copy
+
+- **Dashboard → Article counts per client** now has a **Client** list: pick one client and the table, **Save as image** and **Copy table** show only that client's molecules (articles, not screened, rejected, safety present, waiting for QC, QC agreed, sent back) with its total; the image is titled "Articles per molecule: <client>".
+- **Watchlists → a client** has **Counts image** and **Copy counts** in its header for this week's IRD range.
