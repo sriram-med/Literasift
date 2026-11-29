@@ -142,3 +142,33 @@ Calmer, faster and consistent: fewer things on screen at once, the same control 
 4. **Reassign in flight:** when a manager moves a DE's article that is already waiting for QC, should the QC stay the same? (My default: yes.)
 5. **Look:** keep the current green brand colour, or change it? Any examples of apps whose look you like?
 6. **Output formats and clocks per client** (S6 to S7): who can send me the client agreements or the format list?
+
+## 7. Next plan (default chosen: what is best for the organisation)
+
+**Principle:** go-live is next week, so reliability and safety of what already works come before anything new, and the large interface rewrite (V0 to V5) waits until after go-live. Each step ships on its own.
+
+**Measured today** (synthetic data, 10 clients, 50 molecules): the server answers in well under a second, but the page data a manager loads grows with the library: about 3.5 MB at 2,000 articles and about 17 MB at 10,000, and the app reloads it after most actions.
+
+### Stage A: before go-live (this week)
+| Step | What | Status |
+|---|---|---|
+| A1 | **Compress responses** (gzip) in the server: the page drops from 745 KB to 214 KB; the large JSON about 10 times | Built |
+| A2 | **Lighter page data:** send abstracts and long fields only when an article is opened; refresh only what changed | Next |
+| A3 | **Go-live checklist:** secrets set, backup and restore test passed, every role signs in, roles and clients reviewed, one dry run of a full week (pull, allocate, screen, QC, Word, medical review) | Next |
+| A4 | **Runbook:** one page for the person on call (update, roll back, restore a backup, reset a password) | Next |
+
+### Stage B: first weeks in production (compliance value first)
+1. **S6 Clocks and escalation:** days left per case in IST, warnings before breach. Needs your decision: which clients use which regulatory clocks.
+2. **S3 Intake:** a potential ICSR creates a draft case in one click, carrying the article, comments and IRD; follow-up and duplicate detection.
+3. **S4 QC tools for cases:** checklist per client, error codes for case send-backs, side-by-side version diff.
+4. Notifications (email) for hand-offs and clocks; weekly quality report (QC accuracy already exists).
+
+### Stage C: after the first month (look and speed)
+V0 (split the interface file), V1 (design system), mock-ups in Framer, then S2 workspace speed together with the case workspace layout, then V2 to V5.
+
+### Why this order
+- Stage A protects the first week of real users: slow screens and a failed restore are the likeliest ways to lose their trust.
+- Stage B reduces regulatory risk (late reports) before it adds comfort features.
+- Stage C is a large change touching every screen; doing it before go-live would put the launch at risk, and doing it after lets real use decide what to restyle first.
+
+**Open decision still needed from you:** the regulatory clock and output format per client (for B1 and S7).

@@ -2,6 +2,7 @@
 import http from "node:http";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { Readable } from "node:stream";
+import { gzipSync } from "node:zlib";
 import { readFile } from "node:fs/promises";
 import worker from "../worker/index.js";
 import { FileBucket } from "./storage.mjs";
@@ -84,6 +85,11 @@ async function readBody(req, limit = 2_000_000) {
   const chunks = []; let size = 0;
   for await (const chunk of req) { size += chunk.length; if (size > limit) throw Object.assign(new Error("Request too large."), { status: 413 }); chunks.push(chunk); }
   return Buffer.concat(chunks);
+}
+function sendMaybeGzip(req, res, status, headers, buf) {
+  const out = { ...headers }; delete out["content-length"];
+  if (buf.length > 1024 && /\bgzip\b/.test(String(req.headers["accept-encoding"] || "")) && !out["content-encoding"]) { buf = gzipSync(buf, { level: 5 }); out["content-encoding"] = "gzip"; out.vary = "Accept-Encoding"; }
+  res.writeHead(status, { ...security, ...out, "content-length": buf.length }); res.end(buf);
 }
 const send = (res, status, body, headers = {}) => { res.writeHead(status, { ...security, ...headers }); res.end(body); };
 const reply = (res, status, data) => send(res, status, JSON.stringify(data), json);
@@ -260,7 +266,11 @@ async function handler(req, res) {
     const doc = (await response.text()).replace('<div class="spacer"></div>', '<div class="spacer"></div><form method="post" action="/logout" style="margin:0 10px 10px"><button class="btn outline sm" style="width:100%" type="submit">Sign out</button></form>')
       .replace('<button class="btn outline icon-btn" id="theme"', '<div style="display:flex;gap:8px;align-items:center">' + signOut + '<button class="btn outline icon-btn" id="theme"').replace('title="Toggle dark mode"></button>', 'title="Toggle dark mode"></button></div>');
     delete out["content-length"];
-    return send(res, response.status, doc, out);
+    return sendMaybeGzip(req, res, response.status, out, Buffer.from(doc));
+  }
+  // The JSON the page loads grows with the data (several MB at 10,000 articles), so text responses are compressed when the browser accepts it.
+  if (response.body && /^(application\/json|text\/(html|css|csv|plain)|application\/javascript)/.test(out["content-type"] || "") && !out["content-encoding"] && /\bgzip\b/.test(String(req.headers["accept-encoding"] || ""))) {
+    return sendMaybeGzip(req, res, response.status, out, Buffer.from(await response.arrayBuffer()));
   }
   res.writeHead(response.status, { ...security, ...out });
   if (!response.body) return res.end();
