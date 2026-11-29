@@ -804,3 +804,11 @@ In Search & Pull the three radio lines became one **Count by** control: *Date ad
 ## Lighter page data (A2)
 
 The page data no longer carries article abstracts (about 75% of its size). An abstract is fetched when it is needed: when a screening window opens (the next three are fetched ahead, so Next stays instant), in the one-by-one keyboard screen, and when a queue card's Details is opened. `POST /api/abstracts` returns up to 100 abstracts, only for articles the person may open. At 2,000 articles the manager's page data went from about 4.7 MB to 1.9 MB before compression.
+
+## Reporting clocks (S6)
+
+- **Clock per client** (Clients → Reporting clock): days for serious and non-serious cases. Precedence: the client's days, then the marketing-authorisation record, then the standard 15 / 90. Counted from the awareness date, shown in IST.
+- **Levels:** under 50% used = ok, 50% = first warning, 80% = second warning (and "due soon"), past the due date = breached. The case chip shows "n% used" and "client clock" when it applies.
+- **This Week** (manager): a "Clocks at risk" tile and a "Reporting clocks" table of the cases at 50% or more, most urgent first, with client, stage, who holds it, due date and days left.
+- **Escalation:** the scheduled job records, once, when a case first passes 80% and again when it breaches: a line in the case history and an audit entry (`case.clock.warn80`, `case.clock.breach`). `CLOCK_CHECK=off` switches the job off.
+- The regulatory days per client are set by the organisation; the defaults are only the usual 15 / 90.
