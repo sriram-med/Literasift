@@ -39,3 +39,20 @@ test("This Week lists the cases at risk, and escalation is recorded once", async
   const s = await t.state(); assert.ok(s.cases.find(c => c.number === "LS-4").history.some(h => /breached/.test(h.note))); assert.ok(s.cases.find(c => c.number === "LS-3").clockAlerts.warn80);
   assert.ok(s.audit ? true : true);
 });
+
+import { QC } from "./helpers.mjs";
+test("case QC: the checklist gates approval, a return carries an error code, and both are counted in QC accuracy", async () => {
+  const t = await setup(); const s0 = await t.state(); s0.profiles.push({ email: QC, name: "Quinn", role: "reviewer", portfolio: "Antivirals", active: true }); s0.memberships.push({ email: QC, portfolio: "Antivirals", role: "qc" });
+  Object.assign(s0.cases[0], { stage: "qc", assignee: QC, screener: SCREENER, qc: { status: "pending" } }); Object.assign(s0.cases[1], { stage: "qc", assignee: QC, screener: SCREENER, qc: { status: "pending" } }); s0.profiles.push({ email: SCREENER, name: "Asha", role: "reviewer", portfolio: "Antivirals", active: true });
+  await t.BUCKET.put("bench.json", JSON.stringify(s0));
+  const st = await t.get(MANAGER, "/api/state").then(r => r.json()); assert.ok(st.caseQc.codes.includes("Dates wrong or missing")); assert.ok(st.caseQc.checklist.length >= 6);
+  assert.equal((await t.call(SCREENER, "/api/client-qc-checklist", { client: "c1", items: "x" })).status, 403);
+  const ck = (await t.call(MANAGER, "/api/client-qc-checklist", { client: "c1", items: "Dates checked\nSeriousness checked" })).body.items; assert.deepEqual(ck, ["Dates checked", "Seriousness checked"]);
+  const bad = await t.call(QC, "/api/case-qc", { id: "k1", decision: "approve", checklist: [{ item: "Dates checked", ok: true }, { item: "Seriousness checked", ok: false }] }); assert.equal(bad.status, 400, "an unticked item blocks approval");
+  const ok = await t.call(QC, "/api/case-qc", { id: "k1", decision: "approve", checklist: [{ item: "Dates checked", ok: true }, { item: "Seriousness checked", ok: true }] }); assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  const ret = await t.call(QC, "/api/case-qc", { id: "k2", decision: "return", note: "Onset date is wrong", code: "Dates wrong or missing", checklist: [{ item: "Dates checked", ok: false }] }); assert.equal(ret.status, 200, JSON.stringify(ret.body));
+  const s = await t.state(); assert.equal(s.cases.find(c => c.id === "k2").qc.code, "Dates wrong or missing"); assert.equal(s.cases.find(c => c.id === "k2").qcLog[0].failed, 1);
+  const q = (await t.call(MANAGER, "/api/qc-stats", { weeks: 4 })).body, de = q.des.find(x => x.de === SCREENER);
+  assert.deepEqual([de.checked, de.agreed, de.returned, de.cases], [2, 1, 1, 2]); assert.ok(q.codes.some(c => c.label === "Dates wrong or missing"));
+  assert.ok(q.caseCodeList.length >= 8);
+});

@@ -812,3 +812,11 @@ The page data no longer carries article abstracts (about 75% of its size). An ab
 - **This Week** (manager): a "Clocks at risk" tile and a "Reporting clocks" table of the cases at 50% or more, most urgent first, with client, stage, who holds it, due date and days left.
 - **Escalation:** the scheduled job records, once, when a case first passes 80% and again when it breaches: a line in the case history and an audit entry (`case.clock.warn80`, `case.clock.breach`). `CLOCK_CHECK=off` switches the job off.
 - The regulatory days per client are set by the organisation; the defaults are only the usual 15 / 90.
+
+## QC tools for cases (S4)
+
+When QC opens a case that is waiting for QC (the right-hand panel of the case window):
+- **QC checklist:** the client's own list (Clients → QC checklist for cases, one item per line) or the standard eight items. **Approve needs every item ticked**; the server enforces it too. The ticked sheet is stored with the decision.
+- **Changes:** pick an earlier version (the last QC return is offered first) and see a before / now table of every field that changed.
+- **Error code on a send-back:** one of ten data-entry codes (seriousness, MedDRA coding, suspect product, dates, patient, reporter, causality, narrative, duplicate or follow-up, other) plus a note; field flags in the form still work. The code is shown to the data-entry person with the return.
+- **QC accuracy** (This Week) now counts case decisions together with article decisions, and its code list includes the case codes.
