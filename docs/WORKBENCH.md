@@ -796,3 +796,7 @@ Every place that makes an image of counts also has a **Copy table** button that 
 ## Allocation: who appears in which dropdown
 
 The **DE** dropdowns (ranges, teams) list only data-entry people: anyone with the screener role, or a reviewer who has no QC or medical reviewer role. QC and medical reviewers (and managers who are not set up as screeners) are left out. The QC and medical reviewer dropdowns are unchanged, and **Reassign work** still lists everybody.
+
+## Date basis: a clearer control
+
+In Search & Pull the three radio lines became one **Count by** control: *Date added* (like PubMed alerts), *Published*, *Either*. Labels cannot be text-selected by clicking (this was the odd blue highlight), the chosen one is filled, and the whole control is dimmed with the sentence "No dates chosen: every article PubMed has" until a date range is picked, because the basis only matters with dates. The watchlist "Counted by" list uses the same names and order.
