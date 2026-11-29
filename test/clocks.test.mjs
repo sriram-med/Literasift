@@ -135,3 +135,16 @@ test("outputs overview lists cases with validation, approval, clock and delivery
   assert.equal(rep.client, "Navinta"); assert.equal(rep.month, month); assert.equal(rep.cases, 0, "the fixture cases were created in January"); assert.ok(rep.overdueNow >= 0 && Array.isArray(rep.molecules));
   const pdf = await t.raw(MANAGER, "/api/client-report-pdf", { client: "c1", month }); assert.equal(pdf.status, 200); assert.match(pdf.headers.get("content-type"), /pdf/); assert.equal(new TextDecoder().decode((await pdf.arrayBuffer()).slice(0, 5)), "%PDF-");
 });
+
+test("authors: every secondary author is recognised as HCP, Other HCP or Not HCP from the affiliation", async () => {
+  const t = await makeEnv({ profiles: [{ email: MANAGER, name: "Boss", role: "manager", active: true }], clients: [{ id: "c1", name: "Navinta" }], watches: [{ portfolio: "Antivirals", molecule: "aciclovir", query: "x", client: "c1" }],
+    articles: { 1: { id: "1", title: "Aciclovir neurotoxicity", abstract: "A 70-year-old woman developed confusion after aciclovir.", authors: ["Anna Rao", "Ben Cole", "Carla Diaz", "Dev Rao", "Eli Stone", "Fay Wu"],
+      authorDetails: [{ name: "Anna Rao", affiliations: ["Department of Nephrology, City Hospital, Pune, India"] }, { name: "Ben Cole", affiliations: ["Department of Cardiology, General Hospital, London, United Kingdom"] }, { name: "Carla Diaz", affiliations: ["College of Pharmacy, University of Madrid, Spain"] },
+        { name: "Dev Rao", affiliations: ["School of Nursing, University of Delhi, India"] }, { name: "Eli Stone", affiliations: ["Acme Pharmaceuticals Inc., Boston, USA"] }, { name: "Fay Wu", affiliations: ["Institute of Technology, Shanghai, China"] }] } },
+    assignments: [{ id: "a1", pmid: "1", portfolio: "Antivirals", molecules: ["aciclovir"], reviewer: "", status: "Pending" }] });
+  const c = (await t.call(MANAGER, "/api/case-create", { pmid: "1" })).body.case, r = Object.fromEntries(c.data.other_reporters.map(x => [x.name, x]));
+  assert.equal(c.data.other_reporters.length, 5, "every author after the first");
+  assert.deepEqual([r["Ben Cole"].hcp_group, r["Ben Cole"].qualification], ["HCP", "Physician"]); assert.deepEqual([r["Carla Diaz"].hcp_group, r["Carla Diaz"].qualification], ["HCP", "Pharmacist"]);
+  assert.deepEqual([r["Dev Rao"].hcp_group, r["Dev Rao"].qualification], ["Other HCP", "Other health professional"]); assert.equal(r["Eli Stone"].hcp_group, "Not HCP"); assert.equal(r["Fay Wu"].hcp_group, "Not HCP");
+  assert.equal(c.data.reporter.qualification.value, "Physician", "the first author is classified too");
+});
