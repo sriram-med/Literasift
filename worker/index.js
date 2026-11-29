@@ -9430,6 +9430,21 @@ section,.panel{max-width:100%}
 }
 @media(max-width:420px){.qstrip{grid-template-columns:1fr 1fr}.top h1{font-size:20px}.acard{padding:14px}.btn{padding:8px 12px}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}.tile3d{transform:none}}
+.lit-split{display:grid;grid-template-columns:minmax(220px,1fr) minmax(0,1.6fr);gap:12px;align-items:start}
+.lit-list,.lit-detail,.wl-results{border:1px solid var(--border);border-radius:12px;background:var(--card);overflow:auto}
+.lit-list,.lit-detail,.wl-results{max-height:min(58vh,620px)}
+.lit-detail{padding:14px;overflow-wrap:anywhere;scroll-margin-top:12px}
+.lit-detail h3{margin:0 0 8px}.lit-detail dl{display:flex;gap:10px 18px;flex-wrap:wrap;margin:0 0 14px}.lit-detail dd{margin:0}.lit-abstract{white-space:pre-wrap;line-height:1.55}
+.lit-item{display:block;width:100%;text-align:left;background:none;color:inherit;font:inherit;border:0;padding:9px 12px;cursor:pointer}
+.lit-item[aria-pressed=true]{background:var(--accent);box-shadow:inset 3px 0 var(--brand)}
+.lit-row{display:flex;align-items:center;border-bottom:1px solid var(--border)}
+.lit-row[hidden]{display:none}
+.lit-row>label{padding:0 0 0 10px;margin:0}
+.lit-item .sub{display:block}.lit-item:focus-visible{outline-offset:-3px}
+.lit-tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 10px}
+.lit-tools input[type=search]{width:min(320px,100%)}.lit-tools select{width:auto}
+.wl-admin{margin-top:12px}.wl-admin>summary{cursor:pointer;padding:12px;font-weight:650}
+@media(max-width:760px){.lit-split{grid-template-columns:minmax(0,1fr)}.lit-list{max-height:34vh}.lit-detail{max-height:none}}
 </style>
 <div class="shell"><div class="navscrim" id="navscrim"></div><aside><div class="brand"><span class="logo">${logoSymbol("lg")}</span><span class="bname">LiteraSift</span></div><nav id="nav" aria-label="LiteraSift"></nav><div class="spacer"></div><div class="who" id="identity"></div></aside>
 <div><div class="top"><button type="button" class="btn outline icon-btn" id="sidetoggle" aria-label="Collapse the side panel" title="Collapse or expand the side panel"></button><div style="margin-right:auto"><h1 id="heading">LiteraSift</h1><p id="subhead"></p></div><input id="gsearch" type="search" placeholder="Search drugs, brands, cases, citations…" aria-label="Search everything" style="margin-left:auto;margin-right:8px;width:min(340px,40vw);border-radius:999px;padding:9px 16px"><span class="hdrclock" title="India time, and the next automatic client pull"><b data-clock="1"></b><span class="sub" id="hdrnext"></span></span><span class="sub" style="margin-right:8px;white-space:nowrap">v0.01 · Dr Sriram</span><button class="btn outline icon-btn" id="theme" aria-label="Toggle dark mode" title="Toggle dark mode"></button></div>
@@ -10468,7 +10483,7 @@ document.addEventListener("change",e=>{const t=e.target;if(!t.dataset)return;
   if(t.id==="emfiles"){emUpload(t);return;}
   if(t.id==="emfrom"||t.id==="emto"){if(t.id==="emfrom")alState.from=t.value;else alState.to=t.value;return;}
   if(t.dataset.ovall||t.dataset.ovclient||t.dataset.ovmol){const req=t.dataset.ovclient?api("client-auto",{client:t.dataset.ovclient,overlap:t.value}):api("overlap-set",t.dataset.ovall?{scope:"all",value:t.value}:{scope:"molecule",watch:t.dataset.ovmol,value:t.value});
-    t.disabled=true;req.then(()=>refresh()).then(()=>message("Overlapping searches saved.")).catch(err=>{message(err.message,true);t.disabled=false;});return;}if(t.dataset.ccountry!==undefined){ccSaveCountry(t);return;}if(t.dataset.ccevery){const w=document.querySelector('[data-ccweekday="'+CSS.escape(t.dataset.ccevery)+'"]');if(w)w.hidden=t.value!=="weekly";return;}if(t.dataset.ctog){const on=t.checked,id=t.dataset.ctog;t.disabled=true;api("client-auto",{client:id,on}).then(()=>{message(on?"Automatic pull on for this client.":"Automatic pull paused for this client.");return refresh();}).then(()=>{render();}).catch(err=>{t.checked=!on;t.disabled=false;message(err.message,true);});return;}if(t.dataset.ssfrom||t.dataset.ssto){const k=t.dataset.ssfrom||t.dataset.ssto;cpState.ssOwn=cpState.ssOwn||{};const o=cpState.ssOwn[k]||(cpState.ssOwn[k]={});o[t.dataset.ssfrom?"from":"to"]=t.value;return;}if(t.dataset.cpmol&&t.closest(".sscard")){cpState.ssOff=cpState.ssOff||{};cpState.ssOff[t.dataset.cpmol]=!t.checked;return;}if(t.dataset.pfitem){const box=t.closest(".pfpick");box.querySelector("input[type=hidden]").value=[...box.querySelectorAll("[data-pfitem]:checked")].map(x=>x.value).join(NL);}if(t.dataset.rowsel)rowSelect(t);if(t.dataset.wcfg){const [pf,mol,field]=t.dataset.wcfg.split("|"),body={watch:pf+"|"+mol};body[field]=t.value;api("watch-config",body).then(()=>{message("Saved.");return refresh();}).then(()=>{render();}).catch(e=>{message(e.message,true);});return;}if(t.dataset.tog){const body={};body[t.dataset.tog]=t.checked?t.dataset.on:t.dataset.off;api("settings",body).then(()=>refresh()).then(()=>{render();message("Saved.");}).catch(e=>{message(e.message,true);t.checked=!t.checked;});return;}if(t.dataset.wssrc){if(t.checked)wsState.src.add(t.dataset.wssrc);else wsState.src.delete(t.dataset.wssrc);}if(t.dataset.wsreg){if(t.checked)wsState.regions.add(t.dataset.wsreg);else wsState.regions.delete(t.dataset.wsreg);}if(t.dataset.wssel!==undefined){if(t.checked)wsState.sel.add(Number(t.dataset.wssel));else wsState.sel.delete(Number(t.dataset.wssel));}if(t.id==="mqclient"){mqState.client=t.value;loadMyQueue();}if(t.id==="plperson"){plState.person=t.value;loadPlanner();}if(t.id==="plclient"){plState.client=t.value;loadPlanner();}if(t.dataset.wtog){const on=t.checked;t.disabled=true;api("watch-auto",{watch:t.dataset.wtog,on}).then(()=>{message(on?"Automatic pull on.":"Automatic pull off.");return refresh();}).then(()=>{if($("autobox"))loadAutoPull();}).catch(err=>{t.checked=!on;message(err.message,true);}).finally(()=>{t.disabled=false;});return;}if(t.dataset.sp){const k=t.dataset.sp;if(k==="mode")spState.broad=t.value==="broad";else if(k==="from"||k==="to"||k==="basis"){spState[k]=t.value;spDateSync();}else spState[k]=t.checked;return;}if(t.id==="cplimit"){document.querySelectorAll(".cpdates").forEach(l=>{l.style.display=t.checked?"":"none";});return;}if(t.id==="cpclient"){const c=(data.clients||[]).find(x=>x.id===t.value),b=c&&alertsC(c)?"crdt":"pdat",r=document.querySelector('[data-sp="basis"][value="'+b+'"]');if(r&&!r.checked){r.checked=true;spState.basis=b;spDateSync();}cpMolsFill();return;}if(t.id==="dwclient"){const c=(data.clients||[]).find(x=>x.id===t.value),by=$("dwby");if(by&&c)by.value=alertsC(c)?"crdt":"pdat";return;}if(t.id==="dbclient"){dbState.client=t.value;loadDashboard();return;}if(t.id==="dbperson"){dbState.person=t.value;loadDashboard();}if(t.id==="syn_group"){synGroup=t.value;render();}if(t.id==="arc_group"){arcGroup=t.value;render();}if(t.id==="srch_group"){srchGroup=t.value;if(srch.res)$("sres").innerHTML=searchResults();}if(t.id==="arc_filter"){arcFilter=t.value;render();}});
+    t.disabled=true;req.then(()=>refresh()).then(()=>message("Overlapping searches saved.")).catch(err=>{message(err.message,true);t.disabled=false;});return;}if(t.dataset.ccountry!==undefined){ccSaveCountry(t);return;}if(t.dataset.ccevery){const w=document.querySelector('[data-ccweekday="'+CSS.escape(t.dataset.ccevery)+'"]');if(w)w.hidden=t.value!=="weekly";return;}if(t.dataset.ctog){const on=t.checked,id=t.dataset.ctog;t.disabled=true;api("client-auto",{client:id,on}).then(()=>{message(on?"Automatic pull on for this client.":"Automatic pull paused for this client.");return refresh();}).then(()=>{render();}).catch(err=>{t.checked=!on;t.disabled=false;message(err.message,true);});return;}if(t.dataset.ssfrom||t.dataset.ssto){const k=t.dataset.ssfrom||t.dataset.ssto;cpState.ssOwn=cpState.ssOwn||{};const o=cpState.ssOwn[k]||(cpState.ssOwn[k]={});o[t.dataset.ssfrom?"from":"to"]=t.value;return;}if(t.dataset.cpmol&&t.closest("#ssbrowse")){cpState.ssOff=cpState.ssOff||{};cpState.ssOff[t.dataset.cpmol]=!t.checked;return;}if(t.dataset.pfitem){const box=t.closest(".pfpick");box.querySelector("input[type=hidden]").value=[...box.querySelectorAll("[data-pfitem]:checked")].map(x=>x.value).join(NL);}if(t.dataset.rowsel)rowSelect(t);if(t.dataset.wcfg){const [pf,mol,field]=t.dataset.wcfg.split("|"),body={watch:pf+"|"+mol};body[field]=t.value;api("watch-config",body).then(()=>{message("Saved.");return refresh();}).then(()=>{render();}).catch(e=>{message(e.message,true);});return;}if(t.dataset.tog){const body={};body[t.dataset.tog]=t.checked?t.dataset.on:t.dataset.off;api("settings",body).then(()=>refresh()).then(()=>{render();message("Saved.");}).catch(e=>{message(e.message,true);t.checked=!t.checked;});return;}if(t.dataset.wssrc){if(t.checked)wsState.src.add(t.dataset.wssrc);else wsState.src.delete(t.dataset.wssrc);}if(t.dataset.wsreg){if(t.checked)wsState.regions.add(t.dataset.wsreg);else wsState.regions.delete(t.dataset.wsreg);}if(t.dataset.wssel!==undefined){if(t.checked)wsState.sel.add(Number(t.dataset.wssel));else wsState.sel.delete(Number(t.dataset.wssel));}if(t.id==="mqclient"){mqState.client=t.value;loadMyQueue();}if(t.id==="plperson"){plState.person=t.value;loadPlanner();}if(t.id==="plclient"){plState.client=t.value;loadPlanner();}if(t.dataset.wtog){const on=t.checked;t.disabled=true;api("watch-auto",{watch:t.dataset.wtog,on}).then(()=>{message(on?"Automatic pull on.":"Automatic pull off.");return refresh();}).then(()=>{if($("autobox"))loadAutoPull();}).catch(err=>{t.checked=!on;message(err.message,true);}).finally(()=>{t.disabled=false;});return;}if(t.dataset.sp){const k=t.dataset.sp;if(k==="mode")spState.broad=t.value==="broad";else if(k==="from"||k==="to"||k==="basis"){spState[k]=t.value;spDateSync();}else spState[k]=t.checked;return;}if(t.id==="cplimit"){document.querySelectorAll(".cpdates").forEach(l=>{l.style.display=t.checked?"":"none";});return;}if(t.id==="cpclient"){const c=(data.clients||[]).find(x=>x.id===t.value),b=c&&alertsC(c)?"crdt":"pdat",r=document.querySelector('[data-sp="basis"][value="'+b+'"]');if(r&&!r.checked){r.checked=true;spState.basis=b;spDateSync();}cpMolsFill();return;}if(t.id==="dwclient"){const c=(data.clients||[]).find(x=>x.id===t.value),by=$("dwby");if(by&&c)by.value=alertsC(c)?"crdt":"pdat";return;}if(t.id==="dbclient"){dbState.client=t.value;loadDashboard();return;}if(t.id==="dbperson"){dbState.person=t.value;loadDashboard();}if(t.id==="syn_group"){synGroup=t.value;render();}if(t.id==="arc_group"){arcGroup=t.value;render();}if(t.id==="srch_group"){srchGroup=t.value;if(srch.res)$("sres").innerHTML=searchResults();}if(t.id==="arc_filter"){arcFilter=t.value;render();}});
 let srch={q:"",scope:"all",f:{},res:null};
 function searchHtml(){
   const pf=[...new Set((data.assignments||[]).map(a=>a.portfolio))].sort(),f=srch.f,sel=(id,label,opts)=>'<label>'+label+'<select id="'+id+'">'+opts.map(o=>'<option value="'+esc(o[0])+'"'+(String(f[id.slice(3)]||"")===o[0]?" selected":"")+'>'+esc(o[1])+'</option>').join("")+'</select></label>';
@@ -10828,9 +10843,12 @@ const paState={from:"",to:"",client:"all",who:"all",person:"",out:null};
 function paDefaults(){if(!paState.from){const t=new Date(Date.now()+5.5*3600000);paState.to=t.toISOString().slice(0,10);paState.from=new Date(t.getTime()-6*864e5).toISOString().slice(0,10);}}
 async function loadPulled(){
   const box=$("pabox");if(!box)return;paDefaults();
+  const request=paState.request=(paState.request||0)+1;
   box.innerHTML='<div class="skel"></div>';
   try{
-    const r=await api("pulled-articles",{from:paState.from,to:paState.to,client:paState.client,who:paState.who,person:paState.person});paState.out=r;
+    const r=await api("pulled-articles",{from:paState.from,to:paState.to,client:paState.client,who:paState.who,person:paState.person});
+    if($("pabox")!==box||paState.request!==request)return;
+    paState.out=r;
     const mgr=data.viewer.role==="manager";
     const ctl='<div class="filters slim" style="border:0;padding:0 0 10px;display:flex;gap:8px;flex-wrap:wrap;align-items:end">'+
       '<label class="fl"><span class="sub">IRD from</span><input type="date" id="pafrom" value="'+esc(paState.from)+'"></label><label class="fl"><span class="sub">IRD to</span><input type="date" id="pato" value="'+esc(paState.to)+'"></label>'+
@@ -10839,11 +10857,10 @@ async function loadPulled(){
       (mgr&&r.people.length?'<label class="fl"><span class="sub">Person</span><select id="paperson"><option value="">Anyone</option>'+r.people.map(p=>'<option value="'+esc(p.email)+'"'+(paState.person===p.email?" selected":"")+'>'+esc(p.name)+'</option>').join("")+'</select></label>':"")+'</div>';
     const acts='<div class="paacts"><b>'+r.total+' article'+(r.total===1?"":"s")+'</b><span class="sub">'+(r.from||"start")+' to '+(r.to||"today")+'</span><span style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap">'+
       '<button type="button" class="btn sm" data-pacounts="1">Counts per client (image)</button><button type="button" class="btn sm" data-pacopycounts="1">Copy counts table</button><button type="button" class="btn sm" data-pacopy="1">Copy table</button><button type="button" class="btn outline sm" data-papng="1">Save as image</button><button type="button" class="btn outline sm" data-paxlsx="1">Excel</button><button type="button" class="btn outline sm" data-pacsv="1">CSV</button></span></div>';
-    const sum=r.summary.length?'<div class="pasum">'+r.summary.map(x=>'<span class="badge">'+esc(x.client)+' &middot; '+esc(x.drug||"-")+' <b>'+x.count+'</b></span>').join(" ")+'</div>':"";
-    const shown=r.rows.slice(0,500);
-    const tbl=r.rows.length?'<div class="tablewrap"><table id="patable"><thead><tr>'+r.head.map(h=>'<th>'+esc(h)+'</th>').join("")+'</tr></thead><tbody>'+shown.map((x,i)=>'<tr><td>'+(i+1)+'</td><td>'+esc(x.client)+'</td><td>'+esc(x.drug)+'</td><td>'+esc(x.also)+'</td><td><a href="https://pubmed.ncbi.nlm.nih.gov/'+esc(x.pmid)+'/" target="_blank" rel="noopener">'+esc(x.pmid)+'</a></td><td>'+esc(x.title)+'</td><td>'+esc(x.journal)+'</td><td>'+esc(x.published)+'</td><td>'+esc(x.ird)+'</td><td>'+esc(x.pulledBy)+'</td><td>'+esc(x.reviewer)+'</td><td>'+esc(x.status)+'</td></tr>').join("")+'</tbody></table></div>'+(r.rows.length>500?'<p class="sub">Showing 500 of '+r.rows.length+' on screen. Copy, CSV and Excel include all of them.</p>':""):'<div class="empty">No pulled articles in these dates.</div>';
-    box.innerHTML=ctl+acts+paCountsTable(r)+tbl;
-  }catch(e){box.innerHTML='<div class="empty">'+esc(e.message)+'</div>';}
+    box.innerHTML=ctl+acts+paCountsTable(r)+'<div class="lit-tools"><input type="search" aria-label="Filter pulled articles" placeholder="Filter by title, PMID, client or molecule" id="paq"><span class="sub" id="pamatches" role="status"></span></div><div class="lit-split"><div class="lit-list" id="palist" aria-label="Pulled articles"></div><div class="lit-detail" id="papreview" tabindex="-1" aria-label="Article preview"></div></div>';
+    $("paq").oninput=()=>paDraw(r);
+    paDraw(r);
+  }catch(e){if($("pabox")===box&&paState.request===request)box.innerHTML='<div class="empty">'+esc(e.message)+'</div>';}
   box.onchange=ev=>{const t=ev.target,m={pafrom:"from",pato:"to",paclient:"client",pawho:"who",paperson:"person"}[t.id];if(!m)return;paState[m]=t.value;loadPulled();};
   box.onclick=async ev=>{const t=ev.target.closest("[data-pacopy],[data-papng],[data-paxlsx],[data-pacsv],[data-pacounts],[data-pacopycounts]");if(!t||!paState.out)return;const r=paState.out;
     if(t.dataset.pacounts)return paCountsImage(r);
@@ -10861,6 +10878,42 @@ async function loadPulled(){
       const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([String.fromCharCode(65279)+csv],{type:"text/csv"}));a.download="literasift-pulled-"+(r.from||"all")+"-to-"+(r.to||"today")+".csv";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),4000);return;}
     if(t.dataset.paxlsx){t.disabled=true;try{await downloadPost("/api/pulled-articles",{from:paState.from,to:paState.to,client:paState.client,who:paState.who,person:paState.person,format:"xlsx"},"literasift-pulled.xlsx");}catch(e){message(e.message,true);}t.disabled=false;return;}
     if(t.dataset.papng)paImage(r);};
+}
+function paDraw(r){
+  const list=$("palist"),q=$("paq").value.trim().toLowerCase();
+  const rows=r.rows.filter(x=>[x.title,x.pmid,x.client,x.drug,x.also,x.journal].join(" ").toLowerCase().includes(q));
+  $("pamatches").textContent=rows.length+" of "+r.total+" articles";
+  list.innerHTML=rows.map((x,i)=>'<div class="lit-row"><button type="button" class="lit-item" data-pa-row="'+i+'" aria-pressed="false"><b>'+esc(x.title||"PMID "+x.pmid)+'</b><span class="sub">'+esc([x.client,x.drug,x.status].filter(Boolean).join(" · "))+'</span></button></div>').join("")||'<div class="empty">No matching articles.</div>';
+  list.onclick=e=>{
+    const item=e.target.closest("[data-pa-row]");if(!item)return;
+    paPreview(rows[Number(item.dataset.paRow)],item);
+    if(matchMedia("(max-width:760px)").matches)$("papreview").focus();
+  };
+  paPreview(rows[0],list.querySelector("[data-pa-row]"));
+}
+async function paPreview(x,item){
+  const box=$("papreview");
+  box.replaceChildren();
+  const previous=$("palist").querySelector('[aria-pressed="true"]');
+  if(previous)previous.setAttribute("aria-pressed","false");
+  if(!x){box.textContent="No article to preview.";return;}
+  item.setAttribute("aria-pressed","true");
+  box.scrollTop=0;
+  const facts=[["Client",x.client],["Molecule",x.drug],["Also found by",x.also],["IRD",x.ird],["Pulled by",x.pulledBy],["Screener",x.reviewer],["Status",x.status]];
+  box.innerHTML='<h3>'+esc(x.title||"PMID "+x.pmid)+'</h3><div class="sub">'+esc([x.journal,x.published,"PMID "+x.pmid].filter(Boolean).join(" · "))+'</div>'+
+    '<p><a href="https://pubmed.ncbi.nlm.nih.gov/'+encodeURIComponent(x.pmid)+'/" target="_blank" rel="noopener">Open in PubMed</a></p>'+
+    '<dl>'+facts.filter(f=>f[1]).map(f=>'<div><dt class="sub">'+f[0]+'</dt><dd>'+esc(f[1])+'</dd></div>').join("")+'</dl><h3>Abstract</h3><div class="lit-abstract" aria-live="polite">Loading abstract…</div>';
+  const out=box.querySelector(".lit-abstract");
+  const pmid=x.pmid,art=(data.articles||{})[pmid];
+  try{
+    let abstract=absOf(art,pmid);
+    if(!abstract&&absCache[pmid]===undefined){
+      const result=await api("abstracts",{pmids:[pmid]});
+      abstract=(result.abstracts||{})[pmid]||"";
+      if(abstract)absCache[pmid]=abstract;
+    }
+    out.textContent=abstract||"No abstract available here. Open in PubMed to check the source.";
+  }catch(e){out.textContent="Could not load the abstract. Open in PubMed or select the article again.";}
 }
 // Article counts per client (each drug under its client) as a picture: articles, not screened, rejected, safety present, and the QC state.
 function paCounts(rows){
@@ -11220,7 +11273,7 @@ async function clientRangePull(btn){
   try{const r=await api("pull-client",{client:btn.dataset.clientrange,from,to});out.textContent=r.total+" article"+(r.total===1?"":"s")+" found, "+r.added+" new across "+r.results.length+" molecule"+(r.results.length===1?"":"s")+(r.results.some(x=>x.error)?" ("+r.results.filter(x=>x.error).length+" failed)":"")+".";await refresh();}
   catch(err){out.textContent=err.message;}btn.disabled=false;
 }
-let wlState={by:"client",q:""}, wlData=null;
+let wlState={by:"molecule",q:"",client:"all",status:"all"}, wlData=null;
 // ---- Live clocks: every element with data-clock shows India time; data-countdown="YYYY-MM-DD HH:MM" (India time) counts down to it. One timer for the page.
 function istStamp(){return new Date().toLocaleString("en-GB",{timeZone:"Asia/Kolkata",weekday:"short",day:"numeric",month:"short",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false});}
 function untilText(slot){if(!slot)return "";const t=Date.parse(slot.replace(" ","T")+":00+05:30")-Date.now();if(t<=0)return "due now, at the next scheduler check";
@@ -11249,12 +11302,25 @@ async function loadAutoPull(){
   const box=$("autobox");if(!box)return;
   try{
     const s=await api("scheduler-status",{}),h=s.heartbeat,when=x=>x?istT(x):"never";
+    if($("autobox")!==box)return;
+    wlData=s;
     if(s.readOnly){
       // Screener view: the automatic pull of their own clients, read-only, with Pull now, custom dates and Show what is new.
       const st=!s.autoPull?badge("Paused","amber"):!h.lastBeatAt?badge("Waiting for first run","amber"):s.stale?badge("Not running","red"):badge("On","green");
       const rows=ws=>ws.length?table(["Molecule","Articles","Last pulled","Status"],ws.map(w=>['<b>'+esc(w.molecule||w.portfolio)+'</b>',esc(String(w.counted??w.articles))+(w.shared?' <span class="sub" title="Also found by '+esc((w.sharedWith||[]).join(", "))+'. Screened once.">('+w.shared+' shared with '+esc((w.sharedWith||[]).slice(0,2).join(", "))+')</span>':""),w.lastRunAt?esc(when(w.lastRunAt)):'<span class="sub">never</span>',w.missing?badge(w.missing+" day-range"+(w.missing===1?"":"s")+" waiting","amber"):badge("up to date","green")]),"",true):'<div class="empty">No molecules.</div>';
       box.innerHTML='<section><div class="body"><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><b style="font-size:16px">Automatic PubMed pull</b>'+st+'<span class="ap-now"><span class="sub">India time</span> <b data-clock="1">'+esc(istStamp())+'</b></span></div><div class="sub" style="margin-top:4px">Your clients are pulled on their schedules. Last check <b>'+esc(when(h.lastBeatAt))+'</b>. A manager sets the schedules, searches and molecules; you can pull now or pull chosen dates into your own queue.</div></div></section>'+
-        ((s.perClient||[]).map(c=>{const ws=s.perWatch.filter(w=>w.clientId===c.id);return autoClientCard({...c,readOnly:true},ws,rows(ws));}).join("")||'<div class="empty">You are not on any client yet. Ask a manager to add you.</div>');
+        ((s.perClient||[]).length?
+          '<div class="lit-tools"><label class="fl"><span class="sub">Client</span><select id="wlownclient">'+s.perClient.map(c=>'<option value="'+esc(c.id)+'"'+(wlState.ownClient===c.id?" selected":"")+'>'+esc(c.name)+'</option>').join("")+'</select></label></div><div id="wlowncard"></div>':
+          '<div class="empty">You are not on any client yet. Ask a manager to add you.</div>');
+      const picker=$("wlownclient");
+      if(picker){
+        const draw=()=>{
+          wlState.ownClient=picker.value;
+          const c=s.perClient.find(x=>x.id===picker.value),ws=s.perWatch.filter(w=>w.clientId===c.id);
+          $("wlowncard").innerHTML=autoClientCard({...c,readOnly:true},ws,'<div class="wl-results">'+rows(ws)+'</div>');
+        };
+        picker.onchange=draw;draw();
+      }
       return;
     }
     const next=h.lastBeatAt?new Date(Date.parse(h.lastBeatAt)+s.everyMinutes*60000):null, missing=s.perWatch.reduce((n,w)=>n+(w.auto?w.missing:0),0);
@@ -11262,22 +11328,30 @@ async function loadAutoPull(){
     const head='<div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;justify-content:space-between"><div><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><b style="font-size:16px">Automatic PubMed pull</b>'+state+'<span class="ap-now"><span class="sub">India time</span> <b data-clock="1">'+esc(istStamp())+'</b></span></div><div class="sub" style="margin-top:4px">'+(s.autoPull?'Each client is pulled on its own schedule, through yesterday: like PubMed alerts (by the date articles are added to PubMed) or by publication date. Last check <b>'+esc(when(h.lastBeatAt))+'</b>'+(next&&!s.stale?' · next check <b>'+esc(when(next))+'</b> (<span data-countdown="'+esc(new Date(next.getTime()+5.5*36e5).toISOString().slice(0,16).replace("T"," "))+'"></span>)':"")+(missing?' · '+missing+' day-range'+(missing===1?"":"s")+' waiting':' · nothing waiting'):'Nothing is pulled automatically while this is paused.')+'</div></div>'+
       '<div style="display:flex;gap:8px"><form data-route="settings" style="margin:0"><input type="hidden" name="autoPull" value="'+(s.autoPull?"off":"on")+'"><button class="btn outline">'+(s.autoPull?"Pause":"Turn on")+'</button></form><button type="button" class="btn" data-autorun="1">Pull now</button></div></div>'+
       '<form data-route="settings" style="margin:12px 0 0;display:flex;gap:8px;align-items:end;flex-wrap:wrap"><label style="margin:0">Start pulling from<input type="date" name="autoPullFrom" value="'+esc(s.autoPullFrom||"")+'"></label><button class="btn outline">Save start date</button>'+(s.autoPullFrom?'<button class="btn outline" name="autoPullFrom" value="">Clear</button>':"")+'<span class="sub">'+(s.autoPullFrom?(s.autoPullFrom>istToday()?'Pulling starts on '+esc(s.autoPullFrom)+'. Nothing is pulled before then.':'Every day from '+esc(s.autoPullFrom)+' is pulled, including earlier days not yet covered.'):'Empty: pulling starts from the first day already covered, or yesterday for a new molecule.')+'</span></form>';
-    wlData=s;
     const win=w=>{const e=w.effective||{};return (e.from?'from '+esc(e.from):'<span class="sub">no start limit</span>')+(e.until?' · until '+esc(e.until):' · <span class="sub">until paused</span>');};
     const molRow=(w,showClient)=>['<b>'+esc(w.molecule||w.portfolio)+'</b><div class="sub">'+esc(w.portfolio)+(showClient?' · '+esc(w.client||"No client"):"")+'</div>',esc(String(w.articles)),w.lastRunAt?esc(when(w.lastRunAt)):'<span class="sub">never</span>',w.missing?badge(w.missing+" waiting","amber"):badge("up to date","green"),'<span class="sub">'+win(w)+'</span>'+(w.startFrom||w.until?' <span class="badge">own dates</span>':""),
       '<span style="display:flex;gap:6px;flex-wrap:wrap"><label class="swinline" title="Automatic pull for this molecule"><span class="switch"><input type="checkbox" data-wtog="'+esc(w.watch)+'"'+(w.auto?" checked":"")+' aria-label="Automatic pull"><i class="knob"></i></span><span class="sub">'+(w.auto?"Auto":"Off")+'</span></label><button type="button" class="btn outline sm" data-moldates="'+esc(w.watch)+'">Dates…</button></span>'];
     const head2=["Molecule","Articles","Last pulled","Status","Pulling window",""];
-    const bar='<div class="fbar" style="margin:12px 0"><button type="button" class="fchip'+(wlState.by==="client"?" on":"")+'" data-wlby="client">By client</button><button type="button" class="fchip'+(wlState.by==="molecule"?" on":"")+'" data-wlby="molecule">By molecule</button></div>';
-    let view="";
-    if(wlState.by==="client"){
-      view=(s.perClient||[]).filter(c=>c.id||s.perWatch.some(w=>!w.clientId)).map(c=>{const ws=s.perWatch.filter(w=>w.clientId===c.id);return autoClientCard(c,ws,ws.length?table(head2,ws.map(w=>molRow(w,false)),"",true):'<div class="empty">No molecules yet.</div>');}).join("")||'<div class="empty">Add a client on the Clients page, then add its molecules.</div>';
-    }else{
-      const q=wlState.q.trim().toLowerCase(),list=s.perWatch.filter(w=>!q||(w.molecule+" "+w.portfolio+" "+w.client).toLowerCase().includes(q));
-      view='<div class="filters slim" style="border:0;padding:0 0 10px"><input id="wlq" type="search" placeholder="Search molecule, portfolio or client" value="'+esc(wlState.q)+'" aria-label="Search molecules"></div>'+
-        '<section><div class="body">'+(list.length?table(["Molecule","Articles","Last pulled","Status","Pulling window",""],list.map(w=>molRow(w,true)),"",true):'<div class="empty">No molecules match.</div>')+'</div></section>';
+    const bar='<div class="fbar" style="margin:12px 0"><button type="button" class="fchip'+(wlState.by==="molecule"?" on":"")+'" data-wlby="molecule">By molecule</button><button type="button" class="fchip'+(wlState.by==="client"?" on":"")+'" data-wlby="client">By client</button></div>';
+    const byClient=()=> (s.perClient||[]).map(c=>{const ws=s.perWatch.filter(w=>w.clientId===c.id);return autoClientCard(c,ws,ws.length?'<div class="wl-results">'+table(head2,ws.map(w=>molRow(w,false)),"",true)+'</div>':'<div class="empty">No molecules yet.</div>');}).join("")||'<div class="empty">Add a client on the Clients page, then add its molecules.</div>';
+    box.innerHTML='<section><div class="body">'+head+'</div></section>'+bar+(wlState.by==="client"?byClient():
+      '<div class="lit-tools"><input id="wlq" type="search" placeholder="Search molecule, portfolio or client" value="'+esc(wlState.q)+'" aria-label="Search watchlists">'+
+      '<select id="wlclient" aria-label="Filter by client"><option value="all">All clients</option>'+(s.perClient||[]).map(c=>'<option value="'+esc(c.id)+'"'+(wlState.client===c.id?" selected":"")+'>'+esc(c.name)+'</option>').join("")+'</select>'+
+      '<select id="wlstatus" aria-label="Filter by status">'+[["all","All statuses"],["active","Auto on"],["paused","Auto off"],["waiting","Waiting"]].map(opt=>'<option value="'+opt[0]+'"'+(wlState.status===opt[0]?" selected":"")+'>'+opt[1]+'</option>').join("")+'</select><span class="sub" id="wlcount" role="status"></span></div><div class="wl-results" id="wlresults"></div>');
+    if($("wlq")){
+      const draw=()=>{
+        const q=wlState.q.trim().toLowerCase(),status=wlState.status;
+        const list=s.perWatch.filter(w=>(wlState.client==="all"||w.clientId===wlState.client)&&
+          (status==="all"||(status==="active"&&w.auto)||(status==="paused"&&!w.auto)||(status==="waiting"&&w.missing))&&
+          (!q||[w.molecule,w.portfolio,w.client,...(w.names||[])].join(" ").toLowerCase().includes(q)));
+        $("wlcount").textContent=list.length+" of "+s.perWatch.length+" watchlists";
+        $("wlresults").innerHTML=table(head2,list.map(w=>molRow(w,true)),"No watchlists match.",true);
+      };
+      $("wlq").oninput=e=>{wlState.q=e.target.value;draw();};
+      $("wlclient").onchange=e=>{wlState.client=e.target.value;draw();};
+      $("wlstatus").onchange=e=>{wlState.status=e.target.value;draw();};
+      draw();
     }
-    box.innerHTML='<section><div class="body">'+head+'</div></section>'+bar+view;
-    if($("wlq"))$("wlq").oninput=e=>{wlState.q=e.target.value;const pos=e.target.selectionStart;loadAutoPull().then(()=>{const el=$("wlq");if(el){el.focus();el.setSelectionRange(pos,pos);}});};
   }catch(e){box.innerHTML='<div class="sub">'+esc(e.message)+'</div>';}
 }
 async function loadScheduler(){
@@ -12139,7 +12213,7 @@ function ssCard(x){
   const k=esc(x.key),on=SS_FILTERS.filter(f=>x.filters&&x.filters[f[0]]).map(f=>f[1]),c=cpState.ssCounts&&cpState.ssCounts[x.key];
   const cnt=!c?"":c.busy?'<span class="sub">Counting…</span>':c.error?'<span class="sub" style="color:var(--red)">'+esc(c.error)+'</span>':'<span class="badge">'+esc(String(c.count==null?"?":c.count))+' in PubMed</span> <span class="sub">'+esc(c.dateBasisLabel||"")+(c.from?" · "+esc(c.from)+" to "+esc(c.to):"")+'</span>'+(c.warnings&&c.warnings.length?'<div class="sub" style="color:var(--amber)">PubMed: '+esc(c.warnings.join("; "))+'</div>':"")+ssHint(c.warnings)+ssLoose(c)+(c.translation?'<details class="sub"><summary>PubMed read it as</summary><code>'+esc(c.translation)+'</code></details>':"");
   const edit=cpState.ssEdit===x.key?ssEditor(x):"";
-  return '<div class="sscard" data-sskey="'+k+'"><div class="ss-top"><label class="check"><input type="checkbox" data-cpmol="'+k+'"'+(cpState.ssOff&&cpState.ssOff[x.key]?"":" checked")+'>&nbsp;<b>'+esc(x.molecule)+'</b></label>'+
+  return '<div class="sscard" data-sskey="'+k+'"><div class="ss-top"><b>'+esc(x.molecule)+'</b>'+
     badge(x.modeLabel?x.mode==="pubmed"?"PubMed default":x.mode==="precise"?"Precise":"Custom":x.mode,x.mode==="custom"?"amber":"blue")+(on.length?" "+on.map(f=>badge(f,"")).join(" "):"")+(x.auto?"":" "+badge("Daily pull off",""))+(x.countries&&x.countries.length?" "+badge("Country: "+x.countries.join(", "),"green"):"")+
     '<span class="sub">query v'+esc(String(x.queryVersion||1))+'</span><span style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap"><button type="button" class="btn outline sm" data-sscount="'+k+'">Count in PubMed</button>'+(x.canEdit?'<button type="button" class="btn outline sm" data-ssedit="'+k+'">'+(cpState.ssEdit===x.key?"Close":"Edit")+'</button>':"")+'</span></div>'+
     ssDatesRow(x.key)+(x.mode==="custom"?'<div class="sub">Runs its custom PubMed query exactly as written.</div>':x.names&&x.names.length?'<div class="sub">Also searched as: '+esc(x.names.join(", "))+'</div>':'<div class="sub">Searched by the molecule name only.</div>')+
@@ -12166,9 +12240,49 @@ function ssOwn(key){const o=(cpState.ssOwn||{})[key];return o&&o.from&&o.to?o:nu
 function ssStFor(key,st){const o=ssOwn(key);if(!o)return st;const v={...st,from:o.from,to:o.to};delete v.allDates;return v;}
 function ssOwnMap(sel){const m={};for(const k of sel){const o=ssOwn(k);if(o)m[k]={from:o.from,to:o.to};}return m;}
 function ssDates(key){const st=ssStFor(key,cpSavedSettings());return st.allDates?{}:{from:st.from,to:st.to,dateField:st.dateField};}
-function ssDraw(){const box=$("cpmols");if(!box)return;const list=cpState.ssList||[];box.innerHTML=list.length?list.map(ssCard).join(""):'<div class="empty">This client has no molecules yet.</div>';}
-async function cpMolsFill(){const box=$("cpmols");if(!box)return;const c=$("cpclient").value;if(cpState.client!==c){cpState.ssEdit="";cpState.ssCounts={};cpState.ssOff={};cpState.ssOwn={};}cpState.client=c;if($("ssbulkbox"))$("ssbulkbox").innerHTML=c&&c!=="none"?ssBulkHtml(c,"sp"):"";
-  try{const r=await api("saved-searches",{client:c});if($("cpclient").value!==c)return;cpState.ssList=r.searches||[];ssDraw();}catch(err){box.innerHTML='<div class="sub" style="color:var(--red)">'+esc(err.message)+'</div>';}}
+function ssDraw(){
+  const box=$("cpmols");if(!box)return;
+  const list=cpState.ssList||[];
+  if(!list.length){box.innerHTML='<div class="empty">This client has no molecules yet.</div>';return;}
+  const selected=list.find(x=>x.key===cpState.ssSelected)||list[0];
+  cpState.ssSelected=selected.key;
+  const scroll=$("ssbrowse")?.scrollTop||0;
+  box.innerHTML='<div class="lit-tools"><input type="search" id="ssq" aria-label="Filter molecules" placeholder="Filter molecules" value="'+esc(cpState.ssQuery||"")+'"><span id="ssmatches" class="sub" role="status"></span></div><div class="lit-split"><div class="lit-list" id="ssbrowse" aria-label="Saved molecule searches">'+list.map(x=>
+    '<div class="lit-row"><label><input type="checkbox" data-cpmol="'+esc(x.key)+'" aria-label="Include '+esc(x.molecule)+' in pull"'+(cpState.ssOff?.[x.key]?"":" checked")+'></label>'+
+    '<button type="button" class="lit-item" data-sspick="'+esc(x.key)+'" aria-pressed="'+(x.key===selected.key)+'">'+esc(x.molecule)+'</button></div>').join("")+
+    '</div><div class="lit-detail" id="ssdetail" tabindex="-1" aria-label="Saved search details">'+ssCard(selected)+'</div></div>';
+  const browse=$("ssbrowse"),query=$("ssq");
+  const filter=()=>{
+    cpState.ssQuery=query.value;
+    const q=query.value.trim().toLowerCase();
+    let matches=0;
+    [...browse.children].forEach((row,i)=>{
+      const x=list[i];
+      row.hidden=![x.molecule,...(x.names||[])].join(" ").toLowerCase().includes(q);
+      if(!row.hidden)matches++;
+    });
+    $("ssmatches").textContent=matches+" of "+list.length+" molecules · "+browse.querySelectorAll("[data-cpmol]:checked").length+" selected for pull";
+  };
+  query.oninput=filter;
+  browse.onchange=filter;
+  filter();
+  browse.scrollTop=scroll;
+  browse.onclick=e=>{
+    const item=e.target.closest("[data-sspick]");if(!item)return;
+    if(item.dataset.sspick!==cpState.ssSelected){
+      cpState.ssEdit="";
+      cpState.ssSelected=item.dataset.sspick;
+      const previous=$("ssbrowse").querySelector('[aria-pressed="true"]');
+      if(previous)previous.setAttribute("aria-pressed","false");
+      item.setAttribute("aria-pressed","true");
+      $("ssdetail").innerHTML=ssCard(list.find(x=>x.key===cpState.ssSelected));
+      $("ssdetail").scrollTop=0;
+    }
+    if(matchMedia("(max-width:760px)").matches)$("ssdetail").focus();
+  };
+}
+async function cpMolsFill(){const box=$("cpmols");if(!box)return;const c=$("cpclient").value;if(cpState.client!==c){cpState.ssQuery="";cpState.ssSelected="";cpState.ssEdit="";cpState.ssCounts={};cpState.ssOff={};cpState.ssOwn={};}cpState.client=c;if($("ssbulkbox"))$("ssbulkbox").innerHTML=c&&c!=="none"?ssBulkHtml(c,"sp"):"";
+  try{const r=await api("saved-searches",{client:c});if($("cpmols")!==box||$("cpclient").value!==c)return;cpState.ssList=r.searches||[];ssDraw();}catch(err){box.innerHTML='<div class="sub" style="color:var(--red)">'+esc(err.message)+'</div>';}}
 async function ssCount(key){cpState.ssCounts=cpState.ssCounts||{};cpState.ssCounts[key]={busy:true};ssDraw();
   try{const r=await api("saved-search",{key,...ssDates(key)});cpState.ssCounts[key]=r.count||{error:"No answer from PubMed."};}catch(err){cpState.ssCounts[key]={error:err.message};}ssDraw();}
 async function ssPreview(key,save,btn){const d=ssDraft(key);if(!d)return;btn.disabled=true;const out=$("sspv-"+key);
@@ -12531,7 +12645,7 @@ function render() {
   }
   if(tab==="All Assignments") html=queueView(items);
   if(tab==="Watchlists"&&!manager) html='<div id="autobox"><div class="skel"></div></div>';
-  else if(tab==="Watchlists") html='<div id="autobox"><div class="skel"></div></div>'+panel("Product dictionaries",'<div id="dictbox"></div><form class="grid" data-route="dictionary-save" style="margin-top:12px"><label>Client<input id="dictpf" name="portfolio" required list="pfopts"></label><label class="wide">Products, one per line: name | generics | brands | salts | aliases (names separated by commas)<textarea id="dicttext" name="productsText" rows="5" placeholder="aciclovir | acyclovir | Zovirax, Zovir | aciclovir sodium | ACV"></textarea></label><div><button class="btn">Save dictionary</button></div></form>',"A product listed here is searched under all its names. A name can belong to one product only. Saving a dictionary does not change a watchlist until you preview and apply a new query version.")+
+  else if(tab==="Watchlists") html='<div id="autobox"><div class="skel"></div></div><details class="wl-admin"><summary>Manage watchlists</summary>'+panel("Product dictionaries",'<div id="dictbox"></div><form class="grid" data-route="dictionary-save" style="margin-top:12px"><label>Client<input id="dictpf" name="portfolio" required list="pfopts"></label><label class="wide">Products, one per line: name | generics | brands | salts | aliases (names separated by commas)<textarea id="dicttext" name="productsText" rows="5" placeholder="aciclovir | acyclovir | Zovirax, Zovir | aciclovir sodium | ACV"></textarea></label><div><button class="btn">Save dictionary</button></div></form>',"A product listed here is searched under all its names. A name can belong to one product only. Saving a dictionary does not change a watchlist until you preview and apply a new query version.")+
     panel("Query versions",(data.watches.length?'<div class="grid" style="margin-bottom:10px"><label>Watchlist<select id="wsel">'+watchOptions+'</select></label><label>Effective from<input id="wefrom" type="date"></label><label class="wide">Note<input id="wnote" placeholder="Why the query changes"></label><div><button type="button" class="btn outline" id="wprevbtn" data-wpreview="1">Preview change from dictionary</button></div></div><div id="wprev"></div>':'<div class="empty">Save a watchlist first.</div>')+table(["Watchlist","Version","Effective from","By","Note"],data.watches.flatMap(w=>(w.versions||[{version:1,query:w.query,effectiveFrom:"initial",by:"",note:""}]).slice().reverse().slice(0,3).map(v=>[esc(w.portfolio+(w.molecule?" · "+w.molecule:"")),"v"+v.version,esc(v.effectiveFrom==="0000-00-00"?"start":v.effectiveFrom),esc(v.by||""),esc(v.note||"")])),"No versions yet."),"Versions apply prospectively. An import records the version and the exact query it ran with.")+
     panel("Add a watchlist",'<form class="grid" data-route="watch">'+((data.clients||[]).length?'<label>Client<select name="client"><option value="">No client</option>'+data.clients.map(c=>'<option value="'+esc(c.id)+'">'+esc(c.name)+'</option>').join("")+'</select></label>':"")+'<label>Client<input name="portfolio" required list="pfopts" autocomplete="off" placeholder="Choose, or type a new one"></label><label>Molecule<input name="molecule" placeholder="Optional"></label>'+'<label class="wide">PubMed query<input name="query" required placeholder="e.g. aciclovir OR acyclovir"></label><div><button class="btn">Save watchlist</button></div></form>')+
     panel("Add molecules in bulk",'<form class="grid" data-route="watches">'+((data.clients||[]).length?'<label>Client<select name="client"><option value="">No client</option>'+data.clients.map(c=>'<option value="'+esc(c.id)+'">'+esc(c.name)+'</option>').join("")+'</select></label>':"")+'<label>Client<input name="portfolio" required list="pfopts" autocomplete="off" placeholder="Choose, or type a new one"></label>'+'<label class="wide">Molecules<textarea name="list" rows="6" required placeholder="aciclovir, acyclovir, Zovirax&#10;metformin, Glucophage"></textarea></label><label>Assign all to<select name="owner">'+peopleOptions("","Auto-assign")+'</select></label><label class="check"><input type="checkbox" name="safety">&nbsp;Safety-related articles only</label><div><button class="btn">Save molecules</button></div></form>',"One molecule per line: the molecule first, then synonyms, brands or salts, separated by commas or tabs.")+
@@ -12539,7 +12653,7 @@ function render() {
       "The employee receives every pulled article for the molecule that is not yet complete, and every article pulled for it from now on. Their open-article limit does not apply to owned molecules.")+
     panel("Assign by number",watchOptions?'<div class="grid"><label>Molecule<select id="rkwatch">'+watchOptions+'</select></label><label>Order<select id="rkorder"><option value="relevance">Most relevant first</option><option value="newest">Newest first</option><option value="oldest">Oldest first</option></select></label><label>Articles<select id="rkpool"><option value="open">All not yet complete</option><option value="unassigned">Unassigned only</option></select></label></div><div id="rkrows" style="margin-top:12px"></div><div style="display:flex;gap:8px;flex-wrap:wrap;margin:12px 0"><button type="button" class="btn outline" data-rkadd="1">Add range</button><button type="button" class="btn outline" data-rkpreview="1">Preview ranked list</button><button type="button" class="btn" data-rkapply="1">Assign</button></div><div id="rkpreview"></div>':'<div class="empty">Save a watchlist first.</div>',
       "Number the articles in the order you choose (#1 is the top) and give each range to a person, for example 1 to 20 to one person and 21 to 30 to another. Articles outside the ranges stay as they are.")+
-    panel("Saved watchlists ("+data.watches.length+")",table(["Client","Molecule","Owner","Query",""],data.watches.map(w=>[esc(w.portfolio),esc(w.molecule||"—"),w.owner?esc((data.profiles.find(p=>p.email===w.owner)||{name:w.owner}).name):'<span class="sub">Auto</span>','<span class="sub">'+esc(w.query)+"</span>",'<button class="btn outline sm" data-delwatch="'+esc(encodeURIComponent(w.portfolio)+"|"+encodeURIComponent(w.molecule||""))+'">Delete</button>']),"Add a molecule or client watchlist to start."),"",true);
+    panel("Saved watchlists ("+data.watches.length+")",table(["Client","Molecule","Owner","Query",""],data.watches.map(w=>[esc(w.portfolio),esc(w.molecule||"—"),w.owner?esc((data.profiles.find(p=>p.email===w.owner)||{name:w.owner}).name):'<span class="sub">Auto</span>','<span class="sub">'+esc(w.query)+"</span>",'<button class="btn outline sm" data-delwatch="'+esc(encodeURIComponent(w.portfolio)+"|"+encodeURIComponent(w.molecule||""))+'">Delete</button>']),"Add a molecule or client watchlist to start."),"",true)+'</details>';
   if(tab==="Settings") html=userPermsHtml()+panel("Unpaywall (open access)",'<form class="grid" data-route="settings"><label class="wide">Contact email for Unpaywall<input type="email" name="unpaywallEmail" value="'+esc(data.config.unpaywallEmail)+'" placeholder="you@example.com"'+(data.config.unpaywallFromEnv?' disabled':'')+'></label><div><button class="btn"'+(data.config.unpaywallFromEnv?' disabled':'')+'>Save</button></div></form>'+
       '<div class="row"><span>Status</span>'+(data.config.unpaywall?badge("Active","green"):badge("Not configured","amber"))+'</div>'+
       '<form data-route="recheck-access" style="margin-top:10px"><button class="btn outline">Re-check open access for all articles</button></form>',
