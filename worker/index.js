@@ -168,7 +168,7 @@ function workItems(state, viewer) {
     const days = daysFor(state, watch, wf === "screening" ? "screen" : wf === "qc" ? "qc" : "medical"), override = a.timeline?.[wf] || null;
     const due = wf === "screening" ? (a.dueAt || addWorkingDays(start, days, tl)) : addWorkingDays(start, days, tl);
     const flags = [art.caseFacts?.minimum?.verdict === "Valid ICSR candidate" ? "icsr" : "", a.qc?.status === "returned" || a.returnedAt ? "returned" : ""].filter(Boolean);
-    out.push(finish({ kind:"article", id:a.id, ref:"PMID " + a.pmid, title:art.title || "PMID " + a.pmid, workflow:wf, owner:(wf === "screening" ? a.reviewer : wf === "qc" ? a.qc?.reviewer : a.medicalReviewer) || "", client:clientIdFor(state, a), molecule:(a.molecules || []).length > 1 && overlapOf(state, clientIdFor(state, a)) === "once" ? primaryMolecule(a.molecules) : (a.molecules || [])[0] || "", also:(a.molecules || []).length > 1 ? a.molecules.filter(m => m !== ((a.molecules || []).length > 1 && overlapOf(state, clientIdFor(state, a)) === "once" ? primaryMolecule(a.molecules) : a.molecules[0])) : [], portfolio:a.portfolio, ird, start, due, status:a.status, flags, override }, watch));
+    out.push(finish({ kind:"article", id:a.id, pmid:a.pmid, ref:"PMID " + a.pmid, title:art.title || "PMID " + a.pmid, workflow:wf, owner:(wf === "screening" ? a.reviewer : wf === "qc" ? a.qc?.reviewer : a.medicalReviewer) || "", client:clientIdFor(state, a), molecule:(a.molecules || []).length > 1 && overlapOf(state, clientIdFor(state, a)) === "once" ? primaryMolecule(a.molecules) : (a.molecules || [])[0] || "", also:(a.molecules || []).length > 1 ? a.molecules.filter(m => m !== ((a.molecules || []).length > 1 && overlapOf(state, clientIdFor(state, a)) === "once" ? primaryMolecule(a.molecules) : a.molecules[0])) : [], portfolio:a.portfolio, ird, start, due, status:a.status, flags, override }, watch));
   }
   for (const c of state.cases || []) {
     if (c.archived || c.locked || ["Sent to PV Nexus", "Closed: not a valid ICSR"].includes(c.status) || !caseVisible(state, viewer, c)) continue;
@@ -176,7 +176,7 @@ function workItems(state, viewer) {
     const watch = watchFor(state, c.portfolio, c.molecule || ""), start = String(c.assignedAt || c.submittedAt || c.updatedAt || c.createdAt || new Date().toISOString()).slice(0, 10), override = c.timeline?.[wf] || null;
     const due = addWorkingDays(start, daysFor(state, watch, wf === "screening" ? "screen" : wf === "qc" ? "qc" : "medical"), tl);
     const cls = (c.data?.events || []).some(e => Object.values(e.seriousness || {}).some(x => x === true));
-    out.push(finish({ kind:"case", id:c.id, ref:c.number, title:state.articles[c.pmid]?.title || "PMID " + c.pmid, workflow:wf, owner:c.assignee || "", client:watch?.client || "", molecule:c.molecule || "", portfolio:c.portfolio, ird:start, start, due, regDue:c.dueAt || "", status:c.status, flags:[cls ? "serious" : "", c.qc?.status === "returned" ? "returned" : ""].filter(Boolean), override }, watch));
+    out.push(finish({ kind:"case", id:c.id, pmid:c.pmid, ref:c.number, title:state.articles[c.pmid]?.title || "PMID " + c.pmid, workflow:wf, owner:c.assignee || "", client:watch?.client || "", molecule:c.molecule || "", portfolio:c.portfolio, ird:start, start, due, regDue:c.dueAt || "", status:c.status, flags:[cls ? "serious" : "", c.qc?.status === "returned" ? "returned" : ""].filter(Boolean), override }, watch));
   }
   return out.sort((a, b) => b.priority.score - a.priority.score || String(a.due).localeCompare(String(b.due)));
 }
@@ -10057,8 +10057,9 @@ function weekLabel(due,today){
 function queueCard(i,today){
   const ageDays=Math.max(0,Math.round((Date.parse(today)-Date.parse(i.ird))/864e5)),act=i.kind==="case"?'<button type="button" class="btn sm" data-opencase="'+esc(i.id)+'">Open</button>':'<button type="button" class="btn sm" data-review="'+esc(i.id)+'">Open</button>';
   const asg0=i.kind==="article"&&mqState.wf==="screening"?(data.assignments||[]).find(x=>x.id===i.id):null,sgHtml=(asg0&&asg0.suggest?" "+sgBadge(asg0.suggest):"")+(asg0&&asg0.others?" "+othersHtml(asg0.others):"");
+  const fullArticle=i.workflow==="screening"||i.workflow==="qc"?fullArticleActions(data.articles?.[i.pmid],i.pmid):"";
   const pick=mqPickOn&&i.kind==="article"?'<input type="checkbox" class="mqpick" data-mqpick="'+esc(i.id)+'"'+(mqSel.has(i.id)?" checked":"")+' aria-label="Select">':"";
-  return '<article class="acard mq'+(i.overdue?" r-red":i.daysLeft!==null&&i.daysLeft<=NEAR_DAYS?" r-amber":"")+(pick?" haspick":"")+'">'+pick+'<div class="ac-main"><div class="ac-meta" style="margin:0 0 6px">'+prioBadge(i.priority)+' <span class="agechip" title="Weeks since the IRD">In queue week '+(Math.floor(ageDays/7)+1)+'</span>'+sgHtml+' '+(i.also&&i.also.length?'<span class="badge blue" title="Also found by these searches. Screened once.">also '+esc(i.also.join(", "))+'</span> ':"")+(i.flags||[]).map(f=>'<span class="badge '+(f==="serious"||f==="returned"?"red":"blue")+'">'+({icsr:"Likely ICSR",serious:"Serious",returned:"Returned"})[f]+'</span>').join(" ")+'</div><div class="ac-title" style="-webkit-line-clamp:2">'+esc(i.title)+'</div><div class="ac-meta">'+esc(i.ref)+(i.clientName?' · '+esc(i.clientName):"")+(i.molecule?' · '+esc(i.molecule):"")+'</div>'+irdLine(i.ird,i.due,i.daysLeft,WF_NAME[i.workflow]+" due")+(i.override?'<div class="sub">Date set by a manager'+(i.override.reason?': '+esc(i.override.reason):"")+'</div>':"")+'</div><div class="ac-side"><div class="sub">'+dueText(i)+'</div>'+act+'</div></article>';
+  return '<article class="acard mq'+(i.overdue?" r-red":i.daysLeft!==null&&i.daysLeft<=NEAR_DAYS?" r-amber":"")+(pick?" haspick":"")+'">'+pick+'<div class="ac-main"><div class="ac-meta" style="margin:0 0 6px">'+prioBadge(i.priority)+' <span class="agechip" title="Weeks since the IRD">In queue week '+(Math.floor(ageDays/7)+1)+'</span>'+sgHtml+' '+(i.also&&i.also.length?'<span class="badge blue" title="Also found by these searches. Screened once.">also '+esc(i.also.join(", "))+'</span> ':"")+(i.flags||[]).map(f=>'<span class="badge '+(f==="serious"||f==="returned"?"red":"blue")+'">'+({icsr:"Likely ICSR",serious:"Serious",returned:"Returned"})[f]+'</span>').join(" ")+'</div><div class="ac-title" style="-webkit-line-clamp:2">'+esc(i.title)+'</div><div class="ac-meta">'+esc(i.ref)+(i.clientName?' · '+esc(i.clientName):"")+(i.molecule?' · '+esc(i.molecule):"")+'</div>'+irdLine(i.ird,i.due,i.daysLeft,WF_NAME[i.workflow]+" due")+(i.override?'<div class="sub">Date set by a manager'+(i.override.reason?': '+esc(i.override.reason):"")+'</div>':"")+'</div><div class="ac-side"><div class="sub">'+dueText(i)+'</div>'+fullArticle+act+'</div></article>';
 }
 // Suggested decision: a short label for a card or the focus view.
 // The same article for other clients: their decisions, so this one stays consistent.
@@ -12132,6 +12133,20 @@ function mark(text,molecules,extra){
 }
 const badge=(text,color="")=>'<span class="badge '+color+'">'+esc(text)+'</span>';
 const flagged=item=>["Retracted","Expression of concern"].includes(item?.retractionStatus);
+function fullArticleActions(item,id){
+  if(!item)return "";
+  const links=[];
+  const seen=new Set();
+  const add=(url,label)=>{
+    if(!/^https?:\/\//i.test(url||"")||seen.has(url))return;
+    seen.add(url);
+    links.push('<a class="btn outline sm" target="_blank" rel="noopener noreferrer" href="'+esc(url)+'">'+esc(label)+'</a>');
+  };
+  if(item.fullTextKey)links.push('<a class="btn outline sm" href="/api/full-text/'+esc(encodeURIComponent(id))+'">Download full article</a>');
+  add(item.fullTextLink,"Open full article");
+  for(const link of item.linkOut||[])if(link.free)add(link.url,"Full article · "+(link.provider||"PubMed LinkOut"));
+  return links.join("");
+}
 function evidenceChips(item){
   const chips=[sourceBadge(item)];
   const ctry=artCountry(item);
@@ -12167,7 +12182,7 @@ function queueRows(items){
     return '<article class="acard r-'+(RAIL[a.status]||"")+'"><div class="ac-main">'+
       '<a class="ac-title" target="_blank" rel="noopener" href="'+esc(item.url)+'">'+esc(item.title||"PMID "+a.pmid)+'</a>'+
       '<div class="ac-meta">'+(libNumbers&&libNumbers[a.pmid]?'<b>No. '+esc(libNumbers[a.pmid])+'</b> · ':"")+[esc(item.journal||""),esc(item.date||""),esc(first),"PMID "+esc(a.pmid)].filter(Boolean).join(" · ")+'</div>'+irdLine(a.ird,a.dueAt,a.wdLeft,"Screen by")+
-      '<div class="ac-chips">'+key+(a.molecules||[]).map(m=>'<span class="badge mol">'+esc(m)+'</span>').join("")+'</div>'+
+      '<div class="ac-chips">'+fullArticleActions(item,a.pmid)+key+(a.molecules||[]).map(m=>'<span class="badge mol">'+esc(m)+'</span>').join("")+'</div>'+
       '<details class="ac-more"><summary>Details</summary><div class="chips" style="margin:8px 0">'+evidenceChips({...item,id:a.pmid})+'</div>'+(ev?'<div class="chips" style="margin-bottom:8px"><span class="sub">Events:</span>'+ev+'</div>':"")+
         ((item.abstract||item.hasAbstract||item.fullTextKey)?'<div class="abstract" data-absid="'+esc(a.id)+'">'+((absMissing([a.pmid]).length||ftMissing([a.pmid]).length)?"":(ftHtml(a.pmid,a.molecules,(item.entities||{}).diseases,6000)||mark(absOf(item,a.pmid).slice(0,2500),a.molecules,(item.entities||{}).diseases)))+'</div>':"")+
         (((item.entities||{}).diseases||[]).length?'<div class="sub" style="margin-top:6px">Conditions mentioned: '+esc(item.entities.diseases.slice(0,5).join(", "))+'</div>':"")+'</details></div>'+
