@@ -936,3 +936,9 @@ The PDF export (screenshots and record cards) now makes **one PDF** for everythi
 ## Counts include every client and molecule, also with 0 articles
 
 Every article-count table, copy and picture (Dashboard, This Week, Search & Pull → Pulled articles, Screened, the Watchlists client buttons, the per-client ZIP) now lists **all** clients and all of their molecules, with 0 where nothing was pulled in the dates, instead of leaving them out. A client with no molecule yet is listed with its own 0 row. The server sends the list of watched molecules and clients with the counts; the totals are unchanged. This Week's client table also lists clients with nothing pulled.
+
+## Whole-app redesign and accessibility pass (apple-design skill)
+
+- The **new look is now the default** (stored preference still respected; Classic stays selectable under Account → Look and density).
+- Measured with axe-core across manager/DE/QC screens in light and dark: contrast failures (sidebar labels, amber badges, the look/basis selector in dark mode, active segment buttons), unlabelled controls (allocation tick boxes, inputs with only a placeholder), empty table headers, keyboard access to scrollable tables, the notification bell name, tooltip and tablist roles — all fixed or repaired by a small post-render pass.
+- Added: skip-to-content link, banner landmark, visible focus ring everywhere, 28 px minimum targets for small buttons and chips, 11 px minimum text, `prefers-reduced-transparency`, `prefers-contrast: more` and `forced-colors` support.
