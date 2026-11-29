@@ -9676,11 +9676,72 @@ section,.panel{max-width:100%}
 .lit-tools input[type=search]{width:min(320px,100%)}.lit-tools select{width:auto}
 .wl-admin{margin-top:12px}.wl-admin>summary{cursor:pointer;padding:12px;font-weight:650}
 @media(max-width:760px){.lit-split{grid-template-columns:minmax(0,1fr)}.lit-list{max-height:34vh}.lit-detail{max-height:none}}
-/* New look (preview): calmer, flatter, one set of controls. Switched per browser in Account; the classic look stays the default until the organisation approves. */
-html[data-look=new]{--bg:#f6f6f4;--border:#e5e8e3;--radius:12px;--shadow:0 1px 2px #0d15120a}
-html[data-look=new][data-theme=dark]{--bg:#0b100e;--card:#111916;--border:#25302a}
+/* Workspace appearance. The Classic setting retains the earlier styles. */
+html[data-look=new]{--bg:#eef3f5;--fg:#142530;--muted:#4d626e;--card:#fff;--border:#d3dfe5;--accent:#edf3f6;--brand:#08675f;--primary:#08675f;--brand-soft:#dcefeb;--ring:#637e8d;--side:#112731;--side-fg:#d5e3e9;--side-hover:#213b47;--side-label:#9eb6c2;--surface-raised:#f5f8fa;--radius:8px;--shadow:0 1px 2px #1425300d;--font:"IBM Plex Sans","Segoe UI",system-ui,sans-serif}
+html[data-look=new][data-theme=dark]{--bg:#0e1a22;--fg:#ebf4f7;--muted:#a8bec8;--card:#162730;--border:#324955;--accent:#213843;--brand:#72dac8;--primary:#72dac8;--primary-fg:#0c2626;--brand-soft:#214b48;--ring:#8eacba;--side:#0a151c;--side-fg:#d5e3e9;--side-hover:#203744;--side-label:#9eb6c2;--surface-raised:#192e39;--shadow:none}
 html[data-look=new] body{letter-spacing:0}
-html[data-look=new] main{padding:22px 28px}
+html[data-look=new] main{padding:24px 32px 56px;margin-inline:auto;max-width:1680px}
+html[data-look=new] .top{background:var(--card);border-bottom:1px solid var(--border);padding:12px 32px;box-shadow:var(--shadow)}
+.workspace-heading{min-width:0;margin-right:auto}
+#workspace-group,.cmd-icon{display:none}
+html[data-look=new] #workspace-group:not(:empty){display:block;color:var(--brand);font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.11em;margin-bottom:2px}
+html[data-look=new] .top h1{font-size:24px;font-weight:680;line-height:1.2}
+html[data-look=new] #subhead{margin-top:4px;max-width:65ch;font-size:12px}
+html[data-look=new] #gsearch{flex:0 1 280px;min-width:0;margin:0!important;border-radius:8px!important;background:var(--surface-raised)}
+html[data-look=new] .hdrclock{font-variant-numeric:tabular-nums}
+html[data-look=new] .top .btn.outline{box-shadow:none}
+html[data-look=new] .shell>aside{gap:8px}
+html[data-look=new] .brand{padding-block:4px 14px;border-bottom:1px solid #ffffff26;margin-bottom:4px;font-size:17px}
+html[data-look=new] .navlabel{padding-top:16px}
+html[data-look=new] .navbtn{min-height:34px}
+html[data-look=new] .navbtn[aria-current]{background:var(--side-hover);box-shadow:inset 3px 0 #72dac8;color:#fff;font-weight:700}
+html[data-look=new] .navbtn:focus-visible{outline-color:#a9ebde;outline-offset:-2px}
+html[data-look=new] section>header{padding:16px;border-bottom:1px solid var(--border)}
+html[data-look=new] section>header h2{font-size:16px}
+html[data-look=new] section>header p{font-size:13px}
+html[data-look=new] section>.body{padding:16px}
+html[data-look=new] .twtile{border-radius:var(--radius);font-variant-numeric:tabular-nums}
+html[data-look=new] .acard{border-radius:var(--radius);box-shadow:var(--shadow)}
+html[data-look=new] .wlrail{padding:8px;border:1px solid var(--border);border-radius:var(--radius);background:var(--card)}
+html[data-look=new] .wlci{border-radius:6px}
+html[data-look=new] .wlci.on{background:var(--brand-soft);border-color:var(--brand);box-shadow:none}
+html[data-look=new] .lit-split{gap:16px}
+html[data-look=new] .lit-list,html[data-look=new] .lit-detail{border-radius:var(--radius)}
+html[data-look=new] .lit-detail{padding:16px}
+html[data-look=new] .lit-item[aria-pressed=true]{background:var(--brand-soft)}
+html[data-look=new] .wlmain>.tablewrap{max-height:clamp(280px,56vh,720px);overflow:auto;border:1px solid var(--border);border-radius:var(--radius)}
+html[data-look=new] .wltbl th{position:sticky;top:0;z-index:2}
+html[data-look=new] .cw-top,html[data-look=new] .cw-nav{background:var(--surface-raised)}
+html[data-look=new] .cw-tabs{border-color:var(--border)}
+.work-modes{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:0 0 16px}
+.work-mode{display:grid;grid-template-columns:auto minmax(0,1fr);gap:10px;align-items:start;text-align:left;padding:12px;background:var(--card);border:1px solid var(--border);border-radius:var(--radius);cursor:pointer;color:var(--fg);min-height:60px}
+.work-mode:hover{border-color:var(--ring);background:var(--accent)}
+.work-mode[aria-pressed=true]{background:var(--brand-soft);border-color:var(--brand)}
+.work-mode>.ic{width:18px;height:18px;margin-top:2px;color:var(--brand)}
+.work-mode b,.work-mode .sub{display:block}
+.work-mode b{font-size:14px;line-height:1.35;margin-bottom:2px}
+.work-mode .sub{font-size:12px}
+@media(max-width:1200px){html[data-look=new] .hdrclock{display:none}}
+@media(max-width:1040px){.work-modes{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:860px){
+  html[data-look=new] .top{padding:10px 14px}
+  html[data-look=new] .top .icon-btn,html[data-look=new] #cmdkbtn{min-width:44px;min-height:44px}
+  html[data-look=new] #gsearch{flex:1 1 100%;min-height:44px}
+  html[data-look=new] .navbtn{min-height:44px}
+}
+@media(max-width:460px){
+  .work-mode{gap:8px;padding:10px}
+  .work-mode .sub{display:none}
+  html[data-look=new] .top{column-gap:6px}
+  html[data-look=new] .workspace-heading{flex:1 1 92px}
+  html[data-look=new] #cmdkbtn kbd{display:none}
+  html[data-look=new] .cmd-icon{display:inline;font-size:18px;line-height:1}
+}
+@media(prefers-contrast:more){
+  html[data-look=new]{--border:#647d89;--muted:#314854}
+  html[data-look=new][data-theme=dark]{--border:#9ab3bf;--muted:#c7dce4}
+}
+@media(forced-colors:active){.work-mode[aria-pressed=true]{outline:2px solid Highlight;outline-offset:-3px}}
 html[data-look=new] h1{letter-spacing:-.02em}
 html[data-look=new] .btn{box-shadow:none;border-radius:10px;font-weight:600;letter-spacing:0;transform:none;transition:background .15s,border-color .15s,filter .15s}
 html[data-look=new] .btn:not(.outline){background:var(--primary);color:var(--primary-fg);border:1px solid transparent}
@@ -9695,7 +9756,9 @@ html[data-look=new] th{font-size:11px;letter-spacing:.06em;text-transform:upperc
 html[data-look=new] td{padding-top:9px;padding-bottom:9px;border-bottom:1px solid var(--border)}
 html[data-look=new] tbody tr:hover td{background:var(--accent)}
 html[data-look=new] input,html[data-look=new] select,html[data-look=new] textarea{border-radius:10px;border-color:var(--border);min-height:36px}
-html[data-look=new] textarea{min-height:0}
+html[data-look=new] textarea,html[data-look=new] input[type=checkbox],html[data-look=new] input[type=radio]{min-height:0}
+html[data-look=new] .sp-col label.check{min-height:32px;cursor:pointer}
+html[data-look=new] .sp-col label.check input{accent-color:var(--primary)}
 html[data-look=new] input:focus,html[data-look=new] select:focus,html[data-look=new] textarea:focus{border-color:var(--primary);box-shadow:0 0 0 3px color-mix(in srgb,var(--primary) 18%,transparent)}
 html[data-look=new] .badge{border-radius:999px;font-weight:600;font-size:11.5px;padding:2px 9px}
 html[data-look=new] .navbtn{border-radius:10px}
@@ -9716,7 +9779,7 @@ html[data-density=compact] .card{padding:12px 14px}
 @media(forced-colors:active){.btn,.fchip,.navbtn{border:1px solid ButtonText}.navbtn[aria-current]{outline:2px solid Highlight}}
 </style>
 <div class="shell"><div class="navscrim" id="navscrim"></div><aside><div class="brand"><span class="logo">${logoSymbol("lg")}</span><span class="bname">LiteraSift</span></div><nav id="nav" aria-label="LiteraSift"></nav><div class="spacer"></div><div class="who" id="identity"></div></aside>
-<div><a class="skip" href="#content">Skip to content</a><div class="top" role="banner"><button type="button" class="btn outline icon-btn" id="sidetoggle" aria-label="Collapse the side panel" title="Collapse or expand the side panel"></button><div style="margin-right:auto"><h1 id="heading">LiteraSift</h1><p id="subhead"></p></div><input id="gsearch" type="search" placeholder="Search drugs, brands, cases, citations…" aria-label="Search everything" style="margin-left:auto;margin-right:8px;width:min(340px,40vw);border-radius:999px;padding:9px 16px"><span class="hdrclock" title="India time, and the next automatic client pull"><b data-clock="1"></b><span class="sub" id="hdrnext"></span></span><span class="sub" style="margin-right:8px;white-space:nowrap">v0.01 · Dr Sriram</span><button class="btn outline sm" id="cmdkbtn" type="button" title="Jump to any tab, client, article or case (Ctrl+K)" style="white-space:nowrap"><kbd style="font:11px var(--mono)">Ctrl K</kbd></button><button class="btn outline icon-btn" id="bell" aria-label="Notifications" title="Notifications" style="position:relative"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg><span id="bellN" style="display:none;position:absolute;top:-6px;right:-6px;background:#c0392b;color:#fff;border-radius:999px;font-size:10px;min-width:16px;height:16px;line-height:16px;text-align:center;padding:0 3px"></span></button><button class="btn outline icon-btn" id="theme" aria-label="Toggle dark mode" title="Toggle dark mode"></button></div>
+<div><a class="skip" href="#content">Skip to content</a><div class="top" role="banner"><button type="button" class="btn outline icon-btn" id="sidetoggle" aria-label="Collapse the side panel" title="Collapse or expand the side panel"></button><div class="workspace-heading"><span id="workspace-group"></span><h1 id="heading">LiteraSift</h1><p id="subhead"></p></div><input id="gsearch" type="search" placeholder="Search drugs, brands, cases, citations…" aria-label="Search everything" style="margin-left:auto;margin-right:8px;width:min(340px,40vw);border-radius:999px;padding:9px 16px"><span class="hdrclock" title="India time, and the next automatic client pull"><b data-clock="1"></b><span class="sub" id="hdrnext"></span></span><button class="btn outline sm" id="cmdkbtn" type="button" aria-label="Open command palette" title="Jump to any tab, client, article or case (Ctrl+K)" style="white-space:nowrap"><kbd style="font:11px var(--mono)">Ctrl K</kbd><span class="cmd-icon" aria-hidden="true">&#8984;</span></button><button class="btn outline icon-btn" id="bell" aria-label="Notifications" title="Notifications" style="position:relative"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg><span id="bellN" style="display:none;position:absolute;top:-6px;right:-6px;background:#c0392b;color:#fff;border-radius:999px;font-size:10px;min-width:16px;height:16px;line-height:16px;text-align:center;padding:0 3px"></span></button><button class="btn outline icon-btn" id="theme" aria-label="Toggle dark mode" title="Toggle dark mode"></button></div>
 <main id="content" tabindex="-1"><div class="skel"></div><div class="skel"></div><div class="skel"></div></main><footer class="sub" style="margin:28px 0 12px;text-align:center">LiteraSift v0.01 · Developed by Dr Sriram</footer></div></div>
 <div id="toast" role="status"></div><div id="navtip" aria-hidden="true"></div>
 <dialog id="casedlg" class="cwin"><div class="cw-top"><div id="casehead" class="cw-head"></div><div class="cw-actions"><span id="casesaved" class="cwsaved" aria-live="polite"></span><button type="button" class="btn outline" id="cwartbtn" title="Show the article beside the form (Alt+A)" aria-pressed="false">Article</button><button type="button" class="btn" data-caseact="save" id="casesave">Save</button><button type="button" class="btn" data-caseact="aifill" id="caseaifill">Fill with AI</button><button type="button" class="btn" data-caseact="submitqc" id="casesubmit">Submit to QC</button><button type="button" class="btn" data-caseact="qcapprove" id="caseqcok">Approve → medical review</button><button type="button" class="btn outline" data-caseact="qcreturn" id="caseqcback">Return to screener</button><details class="cw-more"><summary class="btn outline">Export</summary><div class="cw-menu"><button type="button" data-caseact="e2b">E2B(R3) XML</button><button type="button" data-caseact="cioms">CIOMS I (PDF)</button><button type="button" data-caseact="fhir">FHIR JSON</button><button type="button" data-caseact="json">ICSR JSON</button><button type="button" data-caseact="csv">Line listing (CSV)</button><button type="button" data-caseact="package">Full package (ZIP)</button></div></details>
@@ -11668,7 +11731,7 @@ function wlDraw(){const box=$("wlws"),s=wlData;if(!box||!s)return;
   const bulk=wlWs.picked.size?'<div class="wlbulk"><b>'+wlWs.picked.size+' selected</b><button type="button" class="btn sm" data-wlbulk="on">Turn automatic pull on</button><button type="button" class="btn outline sm" data-wlbulk="off">Turn it off</button><button type="button" class="linkbtn" data-wlbulk="clear">Clear</button></div>':"";
   const allTick=shown.length&&shown.every(w=>wlWs.picked.has(w.watch));
   const rows=shown.map(w=>{const fl=wlFlag(w),ch=WL_CHIP[fl],e=w.effective||{};return '<tr class="wlrow"><td><input type="checkbox" data-wlpick="'+esc(w.watch)+'"'+(wlWs.picked.has(w.watch)?" checked":"")+' aria-label="Select"></td><td><button type="button" class="wlname" data-wlopen="'+esc(w.watch)+'"><b>'+esc(w.molecule||w.portfolio)+'</b></button><div class="sub">'+((w.names||[]).length?"+"+(w.names||[]).length+" name"+((w.names||[]).length===1?"":"s")+" · ":"")+esc(cur.id==="all"||cur.id==="none"?(w.client||"No client"):w.portfolio)+'</div></td><td>'+(w.articles||0)+'</td><td>'+esc(wlAgo(w.lastRunAt))+'</td><td>'+badge(ch[1]+(fl==="waiting"?" ("+w.missing+")":""),ch[0])+'</td><td>'+wlClockBadge(wlClockOf(c=>c.portfolio===w.portfolio&&(c.molecule||"")===(w.molecule||"")))+'</td><td class="sub">'+(e.from?"from "+esc(e.from):"no start limit")+(e.until?" · until "+esc(e.until):"")+'</td><td><label class="swinline" title="Automatic pull for this molecule"><span class="switch"><input type="checkbox" data-wtog="'+esc(w.watch)+'"'+(w.auto?" checked":"")+' aria-label="Automatic pull"><i class="knob"></i></span></label></td><td style="text-align:right"><button type="button" class="btn outline sm" data-wlopen="'+esc(w.watch)+'">Details</button></td></tr>';}).join("");
-  const tbl=ws.length?'<div class="tablewrap"><table class="wltbl"><thead><tr><th style="width:30px"><input type="checkbox" data-wlpickall="1"'+(allTick?" checked":"")+' aria-label="Select all shown"></th><th>Molecule</th><th>Articles</th><th>Last pulled</th><th>Status</th><th>Clock</th><th>Pulling window</th><th>Auto</th><th><span class="sr">Actions</span></th></tr></thead><tbody>'+(rows||'<tr><td colspan="9" class="sub" style="padding:14px">No molecule matches.</td></tr>')+'</tbody></table></div>':'<div class="empty">No molecule yet. Add some below.</div>';
+  const tbl=ws.length?'<div class="tablewrap" role="region" aria-label="Watchlist molecules" tabindex="0"><table class="wltbl"><thead><tr><th style="width:30px"><input type="checkbox" data-wlpickall="1"'+(allTick?" checked":"")+' aria-label="Select all shown"></th><th>Molecule</th><th>Articles</th><th>Last pulled</th><th>Status</th><th>Clock</th><th>Pulling window</th><th>Auto</th><th><span class="sr">Actions</span></th></tr></thead><tbody>'+(rows||'<tr><td colspan="9" class="sub" style="padding:14px">No molecule matches.</td></tr>')+'</tbody></table></div>':'<div class="empty">No molecule yet. Add some below.</div>';
   const clientSel=(!c)?'<label class="fl"><span class="sub">Client</span><select name="client"><option value="">No client</option>'+(data.clients||[]).map(x=>'<option value="'+esc(x.id)+'">'+esc(x.name)+'</option>').join("")+'</select></label>':'<input type="hidden" name="client" value="'+esc(c.id)+'">';
   const add='<details class="wladd"><summary><b>Add molecules'+(c?" to "+esc(c.name):"")+'</b> <span class="sub">paste a list, one per line; brands and other names after commas</span></summary><form class="grid" data-route="watches" style="margin-top:8px">'+clientSel+'<label class="wide">Molecules<textarea name="list" rows="5" required placeholder="aciclovir, acyclovir, Zovirax&#10;valsartan, Diovan&#10;metformin, Glycomet"></textarea></label><div class="wide"><button class="btn">Add to the watchlist</button> <span class="sub">Each line becomes a molecule with its own saved search. Combinations: write them with &ldquo;and&rdquo;, for example amlodipine and lisinopril.</span></div></form></details>';
   const ck=c?c.clock||(((data.clients||[]).find(x=>x.id===c.id)||{}).clock)||{}:{},kc=c?wlClockOf(cs=>ws.some(w=>w.portfolio===cs.portfolio&&(w.molecule||"")===(cs.molecule||""))):null;
@@ -12465,7 +12528,10 @@ function spTabsHtml(mgr){
     ["alerts","Alerts and reconciliation","What is new this week"+(missed?" · "+missed+" missed":"")+", and the pulled articles",[["alerts","PubMed alerts"],["pulled","Pulled articles"]]],
     ["other","Other sources","Europe PMC, OpenAlex, trials, regulators",[["world","Other sources"]].concat(mgr?[["posts","Patient posts"]]:[])]];
   const cur=groups.find(g=>g[3].some(x=>x[0]===spState.tab))||groups[0];
-  const tiles='<div class="steptiles sptabs">'+groups.map((g,i)=>'<button type="button" class="steptile'+(g===cur?" on":"")+'" data-sptab="'+g[3][0][0]+'"><span class="st-n">'+(i+1)+'</span><span class="st-t"><b>'+g[1]+'</b><span class="sub">'+g[2]+'</span></span></button>').join("")+'</div>';
+  const icons={saved:"Watchlists",oneoff:"Search",alerts:"Batches",other:"Discover"};
+  const tiles='<div class="work-modes" role="group" aria-label="Search and pull mode">'+groups.map(g=>
+    '<button type="button" class="work-mode" aria-pressed="'+(g===cur)+'" data-sptab="'+g[3][0][0]+'">'+ic(icons[g[0]])+
+    '<span><b>'+g[1]+'</b><span class="sub">'+g[2]+'</span></span></button>').join("")+'</div>';
   const sub=cur[3].length>1?'<div class="basisseg" role="radiogroup" aria-label="'+esc(cur[1])+'" style="margin:0 0 12px;width:fit-content">'+cur[3].map(x=>'<label><input type="radio" name="spsub" value="'+x[0]+'"'+(spState.tab===x[0]?" checked":"")+'><span><b>'+x[1]+'</b></span></label>').join("")+'</div>':"";
   return tiles+sub;
 }
@@ -12995,6 +13061,7 @@ function render() {
   let lastG=-1;
   $("nav").innerHTML=navTabs.map(x=>{const g=NAVG[x]||0,head=g!==lastG?'<div class="navlabel">'+NAVL[g]+'</div>':"";lastG=g;return head+'<button class="navbtn" title="'+x+'" data-tab="'+x+'" '+(x===tab?'aria-current="page"':'')+'>'+ic(x)+'<span class="nl">'+x+'</span>'+(x==="My Queue"&&open?'<span class="n">'+open+"</span>":"")+'</button>';}).join("");
   $("heading").textContent=tab; $("subhead").textContent=subtitles[tab];
+  $("workspace-group").textContent=NAVL[NAVG[tab]||0];
   {const bn=$("bellN"),u=((data.notify||{}).unread)||0;if(bn){bn.style.display=u?"":"none";bn.textContent=u>99?"99+":String(u);const bb=$("bell");if(bb)bb.setAttribute("aria-label",(u?bn.textContent+" unread ":"")+"Notifications");}}
   const watchOptions=data.watches.map(w=>'<option value="'+esc(encodeURIComponent(w.portfolio)+"|"+encodeURIComponent(w.molecule||""))+'">'+esc(w.portfolio+(w.molecule?" · "+w.molecule:""))+'</option>').join("");
   let html="";
@@ -13153,7 +13220,7 @@ function render() {
       '<div class="row"><span>GROBID: structured text from PDFs (self-hosted, optional)</span>'+(data.config.grobid?badge("On","green"):badge("Not configured","amber"))+'</div>',"All sources are free and open; none needs an account. Full text is stored only when its licence allows it. Key passages are sentences mentioning the molecule and a safety term.")+
     panel("What Unpaywall adds across the site",'<div class="row"><span>Overview</span><span class="sub">Open-access share and breakdown</span></div><div class="row"><span>Queues</span><span class="sub">OA badge on every citation and an access filter</span></div><div class="row"><span>Full text</span><span class="sub">Fallback when PubMed Central has no eligible copy</span></div><div class="row"><span>CSV export</span><span class="sub">OA status, licence and link columns</span></div>');
   if(tab==="Account") html=panel("Change password",'<form class="grid" data-route="/host/change-password"><label>Current password<input type="password" name="current" autocomplete="current-password" required></label><label>New password<input type="password" name="next" autocomplete="new-password" minlength="12" required></label><label>Confirm new password<input type="password" name="confirm" autocomplete="new-password" minlength="12" required></label><div><button class="btn">Change password</button></div></form>',"At least 12 characters. Changing it signs you out everywhere else.")+
-    panel("Look and density",'<div style="display:flex;gap:18px;flex-wrap:wrap"><div><span class="sp-h">Look</span><div class="basisseg" role="radiogroup" aria-label="Look">'+[["classic","Classic","as it is today"],["new","New look","preview"]].map(x=>'<label><input type="radio" name="lookpick" value="'+x[0]+'"'+((document.documentElement.dataset.look||"classic")===x[0]?" checked":"")+'><span><b>'+x[1]+'</b><small>'+x[2]+'</small></span></label>').join("")+'</div></div><div><span class="sp-h">Density</span><div class="basisseg" role="radiogroup" aria-label="Density">'+[["comfortable","Comfortable","more space"],["compact","Compact","more on screen"]].map(x=>'<label><input type="radio" name="densitypick" value="'+x[0]+'"'+((document.documentElement.dataset.density||"comfortable")===x[0]?" checked":"")+'><span><b>'+x[1]+'</b><small>'+x[2]+'</small></span></label>').join("")+'</div></div></div>','Saved in this browser only. The new look is a preview of the redesign: the same screens and buttons, calmer and more consistent, so nothing changes for anyone until you choose it.')+
+    panel("Look and density",'<div style="display:flex;gap:18px;flex-wrap:wrap"><div><span class="sp-h">Look</span><div class="basisseg" role="radiogroup" aria-label="Look">'+[["classic","Classic","Previous appearance"],["new","Workspace","Current appearance"]].map(x=>'<label><input type="radio" name="lookpick" value="'+x[0]+'"'+((document.documentElement.dataset.look||"classic")===x[0]?" checked":"")+'><span><b>'+x[1]+'</b><small>'+x[2]+'</small></span></label>').join("")+'</div></div><div><span class="sp-h">Density</span><div class="basisseg" role="radiogroup" aria-label="Density">'+[["comfortable","Comfortable","more space"],["compact","Compact","more on screen"]].map(x=>'<label><input type="radio" name="densitypick" value="'+x[0]+'"'+((document.documentElement.dataset.density||"comfortable")===x[0]?" checked":"")+'><span><b>'+x[1]+'</b><small>'+x[2]+'</small></span></label>').join("")+'</div></div></div>','Saved in this browser only. The new look is a preview of the redesign: the same screens and buttons, calmer and more consistent, so nothing changes for anyone until you choose it.')+
     panel("Email notices",'<label class="check" style="margin:0"><input type="checkbox" id="notifyemail"'+(data.viewer.notifyEmail===false?"":" checked")+'>&nbsp;Email me when new work is handed to me or a reporting clock needs attention</label><div class="sub" style="margin-top:6px">The bell in the top bar always shows these notices. Emails carry no patient details and need the server\u2019s mail settings.</div>')+
     panel("Your account",'<div class="row"><span>Name</span><b>'+esc(data.viewer.name)+'</b></div><div class="row"><span>Email</span><b>'+esc(data.viewer.email)+'</b></div><div class="row"><span>Role</span>'+badge(data.viewer.role,data.viewer.role==="manager"?"blue":"")+'</div>');
   if(tab==="Admin")html=adminHtml();
@@ -13450,7 +13517,12 @@ document.addEventListener("click",event=>{
   if(target.dataset.moldates){openMolDates(target.dataset.moldates);return;}
   if(target.dataset.clientrange){clientRangePull(target);return;}
   if(target.dataset.wlby){wlState.by=target.dataset.wlby;if($("autobox"))loadAutoPull();return;}
-  if(target.dataset.sptab){spState.tab=target.dataset.sptab;cpState.out="";render();return;}
+  if(target.dataset.sptab){
+    if(target.getAttribute("aria-pressed")==="true")return;
+    spState.tab=target.dataset.sptab;cpState.out="";render();
+    document.querySelector('.work-mode[aria-pressed="true"]')?.focus();
+    return;
+  }
   if(target.dataset.sprange){const k=target.dataset.sprange;if(k==="all"){spState.from="";spState.to="";}else{spState.to=istToday();spState.from=istDay(Date.now()-Number(k)*864e5);}render();return;}
   if(target.dataset.cpretry!==undefined){if(cpState.retry)cpState.retry(Number(target.dataset.cpretry),target);return;}
   if(target.dataset.runrepair){if(cpState.repair)cpState.repair(target.dataset.runrepair,Number(target.dataset.row),target);return;}
