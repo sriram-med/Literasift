@@ -820,3 +820,7 @@ When QC opens a case that is waiting for QC (the right-hand panel of the case wi
 - **Changes:** pick an earlier version (the last QC return is offered first) and see a before / now table of every field that changed.
 - **Error code on a send-back:** one of ten data-entry codes (seriousness, MedDRA coding, suspect product, dates, patient, reporter, causality, narrative, duplicate or follow-up, other) plus a note; field flags in the form still work. The code is shown to the data-entry person with the return.
 - **QC accuracy** (This Week) now counts case decisions together with article decisions, and its code list includes the case codes.
+
+## Go-live check and runbook (A3, A4)
+
+**Settings → Go-live check** (managers) lists what must be true before real users start, with Fix / Look / OK lines: managers (at least two), DEs, QC and medical reviewers, DE capacity, teams complete, clients with molecules, molecules without a client, reporting clocks, scheduler heartbeat, automatic pull on, NCBI key, daily backup, restore test, and audit-trail integrity. Failures come first, each with what to do. `docs/RUNBOOK.md` is the one-page guide for the on-call person: health, update, rollback, backup and restore, people and sign-in, common problems, and the go-live tick list.

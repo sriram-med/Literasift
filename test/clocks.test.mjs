@@ -56,3 +56,15 @@ test("case QC: the checklist gates approval, a return carries an error code, and
   assert.deepEqual([de.checked, de.agreed, de.returned, de.cases], [2, 1, 1, 2]); assert.ok(q.codes.some(c => c.label === "Dates wrong or missing"));
   assert.ok(q.caseCodeList.length >= 8);
 });
+
+test("the go-live check reports what is missing and what is fine, for managers only", async () => {
+  const t = await setup();
+  assert.equal((await t.call(SCREENER, "/api/golive-check", {})).status, 403);
+  const r = (await t.call(MANAGER, "/api/golive-check", {})).body, by = l => r.checks.find(c => c.label === l);
+  assert.equal(by("Managers").status, "warn", "one manager only"); assert.equal(by("QC reviewers").status, "fail"); assert.equal(by("Medical reviewers").status, "ok");
+  assert.equal(by("Clients have molecules").status, "ok"); assert.equal(by("Reporting clock per client").status, "warn");
+  assert.equal(by("Audit trail intact").status, "ok"); assert.equal(by("Restore test").status, "warn");
+  assert.ok(r.counts.fail >= 1 && r.counts.ok >= 3); assert.equal(r.checks[0].status, "fail", "failures come first");
+  await t.call(MANAGER, "/api/client-clock", { client: "c1", seriousDays: 15, nonSeriousDays: 60 });
+  assert.equal((await t.call(MANAGER, "/api/golive-check", {})).body.checks.find(c => c.label === "Reporting clock per client").status, "ok");
+});
