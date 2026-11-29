@@ -860,3 +860,12 @@ Admin → **Open limit for everyone**: one number (100 by default) applied to ev
 ## Debug sweep (notes)
 
 Checked: every tab for manager, DE, QC and medical reviewer (no page errors, no failed requests, no "undefined" text), the screening window, palette and bell. Measured with 10,000 articles and 2,000 cases: the scheduled notification and clock job takes about 1.3 s a tick (ledger about 185 KB). **Fixed:** intake compared each new case with every existing case (3.3 s for 50 cases against 2,000, growing with the library); it now compares only cases that share the article or molecule (the 200 most recent plus every case of the same article): 0.5 s, and it no longer grows.
+
+## Watchlists workspace (redesign)
+
+Watchlists (managers) is now a workspace instead of two long lists:
+- **Left:** the clients (All clients, each client, "No client" if any molecule has none) with their molecule count, a status dot (red = a window is waiting, amber = never pulled, green = fine) and how many molecules need a look.
+- **Right, for the chosen client:** its name, next pull and counting basis with **Pull now** and **Show what is new**; four tiles (molecules, articles, new since the last pull, to look at); search and filter chips (All, To look at, Auto off, Never pulled); a molecule table with articles, last pulled ("2 h ago"), a status chip, the pulling window, the automatic-pull switch and **Details**.
+- **Bulk:** tick molecules (or all shown) and turn automatic pull on or off for all of them at once.
+- **Details window** for a molecule: other names searched (edit and save; the search is rebuilt and the earlier version kept), the PubMed search text with **Copy search** and **Open in PubMed**, and **Pulling dates**.
+- **Add molecules** to the chosen client right under the table (paste a list; brands after commas; combinations with "and"); **Client settings and custom pull** holds the schedule, counting basis, overlap rule and date-range pull that used to crowd the card. The advanced forms (dictionaries, query versions) stay under *Manage watchlists*.
