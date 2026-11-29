@@ -298,6 +298,24 @@ async function runScheduled() {
   }
   console.log(JSON.stringify({ time: new Date().toISOString(), batches: results.length, failed: results.filter(r => r.error).length, remaining: last?.remaining || 0, evidence: last?.evidence }));
 }
+// Evidence backlog: full texts and snapshots are gathered in the background every couple of minutes, newest work for people first, until nothing is left
+// (the hourly schedule alone cannot keep up with a large pull). It never runs at the same time as the schedule.
+let evidenceRunning = false;
+async function drainEvidence() {
+  if (evidenceRunning || running) return;
+  evidenceRunning = true;
+  try {
+    let previous = Infinity;
+    for (let call = 0; call < 40; call++) {
+      const response = await worker.fetch(new Request("http://localhost/api/evidence", { method: "POST", headers: { Authorization: "Bearer " + runToken }, body: "{}" }), env);
+      if (!response.ok) break;
+      const r = await response.json();
+      if (!r.queued || r.queued >= previous && !r.processed) break;
+      previous = r.queued;
+    }
+  } catch (error) { console.error("Evidence queue:", error.message); }
+  finally { evidenceRunning = false; }
+}
 // Process a bounded batch without running the PubMed schedule again.
 let synchronyRunning = false;
 async function tickSynchrony() {
@@ -372,3 +390,4 @@ const everyMs = Math.max(5, Number(e.SCHEDULE_MINUTES || 60)) * 60000;
 let running = false;
 const tick = () => { if (running) return; running = true; runScheduled().catch(err => console.error("Scheduler:", err.message)).finally(() => { running = false; mirror(); }); };
 setTimeout(tick, 120000); setInterval(tick, everyMs);
+setTimeout(drainEvidence, 45000); setInterval(drainEvidence, Math.max(60, Number(e.EVIDENCE_SECONDS || 120)) * 1000);

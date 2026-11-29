@@ -942,3 +942,10 @@ Every article-count table, copy and picture (Dashboard, This Week, Search & Pull
 - The **new look is now the default** (stored preference still respected; Classic stays selectable under Account → Look and density).
 - Measured with axe-core across manager/DE/QC screens in light and dark: contrast failures (sidebar labels, amber badges, the look/basis selector in dark mode, active segment buttons), unlabelled controls (allocation tick boxes, inputs with only a placeholder), empty table headers, keyboard access to scrollable tables, the notification bell name, tooltip and tablist roles — all fixed or repaired by a small post-render pass.
 - Added: skip-to-content link, banner landmark, visible focus ring everywhere, 28 px minimum targets for small buttons and chips, 11 px minimum text, `prefers-reduced-transparency`, `prefers-contrast: more` and `forced-colors` support.
+
+## Screening card redesign and evidence backlog
+
+- **Why most articles had no full text or snapshot:** the background pass handled only 4 articles per run, one at a time, and the host ran it only with the hourly schedule. A big pull therefore stayed "pending" for days.
+- **Now:** a pass handles 12 articles (4 in parallel; `EVIDENCE_BATCH`, `EVIDENCE_LANES`), articles somebody still has to screen/QC/review come first, and the host drains the backlog every 2 minutes on its own (`EVIDENCE_SECONDS`), never at the same time as the schedule.
+- **Screening card:** reading pane (full text by section, section jump buttons, molecule highlighting) beside a sticky decision panel; an evidence strip shows "Full text stored (source)" or "No full text yet" with the reason, "Snapshot saved/pending", and a **Get it now** button (`/api/article-evidence`) that fetches that one article immediately.
+- If PubMed Central, Europe PMC and Unpaywall have no open copy, the strip says so; full text for closed-access articles must still be attached by hand (Full text needed).

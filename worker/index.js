@@ -4923,9 +4923,11 @@ async function collectEvidence(baseEnv, ids) {
     results.forEach(([id, r]) => Object.assign(state.articles[id], r));
     await write(env, data => results.forEach(([id, r]) => data.articles[id] && Object.assign(data.articles[id], r)));
   }
+  // Articles somebody still has to screen, QC or review come first, so the queue in front of people is filled before the backlog.
+  const openWork = new Set(state.assignments.filter(x => !["Complete", "Full text needed"].includes(x.status) || (x.qc && x.qc.status === "pending")).map(x => x.pmid));
   const pending = articles.filter(a=>needsFullText(a) || needsScreen(a) || needsRetraction(a) || needsOa(a) || needsEnrich(a) || needsEntities(a) || needsLinks(a) || needsPdfText(a))
-    .sort((a,b)=>String(a.evidenceAttempt || "").localeCompare(String(b.evidenceAttempt || ""))).slice(0,4);
-  for (let article of pending) {
+    .sort((a,b)=>(openWork.has(b.id)-openWork.has(a.id)) || String(a.evidenceAttempt || "").localeCompare(String(b.evidenceAttempt || ""))).slice(0, ids ? 300 : Math.max(4, Math.min(40, Number(env.EVIDENCE_BATCH || 12))));
+  const processOne = async article => {
     const status = {evidenceAttempt:new Date().toISOString()};
     let lookup; // at most one Unpaywall request per article per pass
     const lookupOnce = async () => (lookup ||= await unpaywallLookup(env,article));
@@ -4996,7 +4998,9 @@ async function collectEvidence(baseEnv, ids) {
     Object.assign(status, applyDetection({ ...article, ...status }, moleculesOf(article.id), ime, promotions, capturedText));
     const evidencePatch = status.evidencePatch; delete status.evidencePatch;
     await write(env, data => { const target = data.articles[article.id]; if (!target) return; Object.assign(target, status); if (evidencePatch) target.evidence = { ...(target.evidence || {}), ...evidencePatch }; });
-  }
+  };
+  { const queue = pending.slice(), lanes = Math.max(1, Math.min(6, Number(env.EVIDENCE_LANES || 4)));
+    await Promise.all(Array.from({ length:Math.min(lanes, queue.length) }, async () => { while (queue.length) { const next = queue.shift(); try { await processOne(next); } catch { /* the article stays queued for the next pass */ } } })); }
   if (state.assignments.some(a => !a.reviewer)) await write(env, data => data.assignments.filter(a => !a.reviewer).forEach(a => allocate(data, a)));
   if (state.settings?.autoIcsr !== false) {
     const intake = await write(env, data => icsrIntake(data, "system", a => syncModeFor(data, a.portfolio)!=="active", 50));
@@ -6599,6 +6603,16 @@ async function apiCore(request, env, path) {
     await write(env, data => { const x = data.clients.find(y => y.id === c.id); if (Object.keys(words).length) x.reasonWords = words; else delete x.reasonWords; if (extra.length) x.extraReasons = extra; else delete x.extraReasons; });
     await audit(env, { by:email, action:"client.reasons", target:c.name, detail:{ reworded:Object.keys(words).length, extra } });
     return json({ ok:true, words, extra });
+  }
+  if (path === "/api/article-evidence" && viewer) {
+    // One article, on demand, from the screening card: fetch its full text and snapshot now instead of waiting for the background queue.
+    const id = String(body.pmid || ""), article = state.articles?.[id]; if (!article) return json({ error:"Article not found." }, 404);
+    const ok = viewer.role === "manager" || state.assignments.some(a => a.pmid === id && (mayAccess(state, viewer, a) || rolesIn(state, email, a.portfolio).has("qc") || rolesIn(state, email, a.portfolio).has("medical_reviewer")));
+    if (!ok) return json({ error:"Not permitted." }, 403);
+    await write(env, data => { const x = data.articles[id]; if (x) { delete x.evidenceAttempt; if (x.fullTextStatus === "Retry needed") x.fullTextStatus = undefined; if (!x.fullTextKey && /^(No PMC record|No eligible PMC file|No open-access copy|Not in Unpaywall)/.test(x.fullTextStatus || "")) { x.fullTextStatus = undefined; delete x.oaCheckedAt; } } });
+    await collectEvidence(env, [id]);
+    const fresh = (await load(env)).state.articles[id] || {};
+    return json({ pmid:id, fullText:Boolean(fresh.fullTextKey), fullTextStatus:fresh.fullTextStatus || "", fullTextOrigin:fresh.fullTextOrigin || "", screenshot:Boolean(fresh.screenshotKey), screenshotStatus:fresh.screenshotStatus || "", snapshot:Boolean(fresh.evidence && fresh.evidence.snapshot) });
   }
   if (path === "/api/article-text" && viewer) {
     // The readable text of an article for the screening, QC, medical review and case screens: the stored full text, section by section, when there is one; otherwise the abstract.
@@ -9690,6 +9704,16 @@ html[data-density=compact] .card{padding:12px 14px}
 #content:focus{outline:0}
 :focus-visible{outline:2px solid var(--primary);outline-offset:2px}
 .btn.sm,.fchip{min-height:28px}.btn.sm{min-width:28px}.alcx{min-width:28px;min-height:28px}
+.fcdlg{width:min(1240px,97vw)!important;max-height:94vh}
+.fcev{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:10px 0 4px}
+.fcgrid{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:20px;align-items:start;margin-top:8px}
+.fcread{min-width:0}.fcjump{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 6px}
+.fcread .fcabs{max-height:66vh;font-size:16px;line-height:1.65;padding:12px 4px 12px 0}
+.fcread .ftbody p{margin:0 0 .8em;max-width:78ch}
+.fcside{position:sticky;top:0;display:grid;align-content:start;align-self:start;height:auto;gap:8px;background:var(--accent);border-radius:14px;padding:14px}
+.fcside select,.fcside input{width:100%;max-width:none}.fcacts{display:grid;gap:6px;margin-top:4px}.fcacts .btn{justify-content:space-between;display:flex}
+.fcside label{margin:4px 0 -4px;display:block;line-height:1.2}.fcside select,.fcside input{padding:6px 10px;height:auto;min-height:32px;margin:0}.fcside .fcacts .btn{padding:7px 12px}.fcside .fcsg{margin:0;background:var(--card)}.fcside .fcnav{margin-top:4px}
+@media(max-width:860px){.fcgrid{grid-template-columns:1fr}.fcside{position:static}}
 @media(prefers-reduced-transparency:reduce){*{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}}
 @media(prefers-contrast:more){:root{--border:#59655e;--muted:#3d4741}[data-theme=dark]{--border:#93a199;--muted:#c3cdc7}.btn.outline,.card,input,select,textarea{border-width:2px}}
 @media(forced-colors:active){.btn,.fchip,.navbtn{border:1px solid ButtonText}.navbtn[aria-current]{outline:2px solid Highlight}}
@@ -10008,15 +10032,26 @@ function fcDraw(){const d=$("fcdlg");if(!d)return;const L=fcState.list,a=L[fcSta
   const mark=t=>{const src=String(t||""),low=src.toLowerCase(),hits=[];names.forEach(n=>{if(n.length<3)return;let k=low.indexOf(n);while(k>=0){hits.push([k,k+n.length]);k=low.indexOf(n,k+n.length);}});
     hits.sort((x,y)=>x[0]-y[0]);let out="",pos=0;hits.forEach(h=>{if(h[0]<pos)return;out+=esc(src.slice(pos,h[0]))+"<mark>"+esc(src.slice(h[0],h[1]))+"</mark>";pos=h[1];});return out+esc(src.slice(pos));};
   const reason=fcState.reason||(sg&&sg.value==="excluded"?sg.reason:"")||EXCLUSION_REASONS[1];
-  d.innerHTML='<div class="fchead"><span class="sub">'+(fcState.i+1)+' of '+L.length+' · '+esc(cl)+' · '+esc((a.molecules||[]).join(", "))+' · IRD '+esc(a.ird||"")+(a.dueAt?' · due '+esc(a.dueAt):"")+'</span><button type="button" class="alcx" data-fcclose="1" title="Close (Esc)">&times;</button></div>'+
+  const ftOk=ftHtml(a.pmid,a.molecules,(art.entities||{}).diseases),loading=absMissing([a.pmid]).length||ftMissing([a.pmid]).length;
+  const secs=(ftCache[a.pmid]&&ftCache[a.pmid].sections||[]).map(x=>x.section);
+  const evB=fcState.ev&&fcState.ev.pmid===a.pmid?fcState.ev:null,got=hasFt(a.pmid);
+  const ftLabel=got?'<span class="badge green">Full text stored'+((art.fullTextOrigin)?" · "+esc(art.fullTextOrigin):"")+'</span>':'<span class="badge amber">No full text yet</span>',
+    shotLabel=art.screenshotKey?'<span class="badge green">Snapshot saved</span>':'<span class="badge">Snapshot pending</span>',
+    why=!got?(art.fullTextStatus&&art.fullTextStatus!=="Retry needed"?esc(art.fullTextStatus):"queued for capture"):"";
+  const evStrip='<div class="fcev">'+ftLabel+shotLabel+(why?'<span class="sub">'+why+'</span>':"")+(!got||!art.screenshotKey?'<button type="button" class="btn outline sm" data-fcfetch="1"'+(fcState.fetching?" disabled":"")+'>'+(fcState.fetching?"Fetching…":"Get it now")+'</button>':"")+(evB&&evB.note?'<span class="sub">'+esc(evB.note)+'</span>':"")+'</div>';
+  const jump=secs.length>1?'<div class="fcjump" role="navigation" aria-label="Sections">'+secs.slice(0,12).map((x,k)=>'<button type="button" class="fchip" data-fcjump="'+k+'">'+esc(x)+'</button>').join("")+'</div>':"";
+  const body=loading?'<span class="sub">Loading the text…</span>':(ftOk?ftOk:absOf(art,a.pmid)?'<div class="sub" style="margin:0 0 6px">Abstract (no full text stored)</div>'+mark(absOf(art,a.pmid)):'<span class="sub">No abstract. Open the article (O) or mark Full text needed (F).</span>');
+  d.innerHTML='<div class="fchead"><span class="sub">'+(fcState.i+1)+' of '+L.length+' · '+esc(cl)+' · '+esc((a.molecules||[]).join(", "))+' · IRD '+esc(a.ird||"")+(a.dueAt?' · due '+esc(a.dueAt):"")+'</span><button type="button" class="alcx" data-fcclose="1" aria-label="Close" title="Close (Esc)">&times;</button></div>'+
     '<h2 class="fct"><a href="https://pubmed.ncbi.nlm.nih.gov/'+esc(a.pmid)+'/" target="_blank" rel="noopener">'+mark(art.title||"PMID "+a.pmid)+'</a></h2>'+
-    '<div class="sub">'+esc(art.journal||"")+(art.date?" · "+esc(art.date):"")+' · PMID '+esc(a.pmid)+((art.pubTypes||[]).length?" · "+esc(art.pubTypes.join(", ")):"")+'</div>'+
+    '<div class="sub">'+esc(art.journal||"")+(art.date?" · "+esc(art.date):"")+' · PMID '+esc(a.pmid)+((art.pubTypes||[]).length?" · "+esc(art.pubTypes.join(", ")):"")+'</div>'+evStrip+
+    '<div class="fcgrid"><div class="fcread">'+jump+'<div class="fcabs" id="fcabs">'+body+'</div></div>'+
+    '<aside class="fcside" aria-label="Decision">'+
     (sg?'<div class="fcsg">'+sgBadge(sg)+' <span class="sub">'+esc(sg.why)+'</span> <button type="button" class="btn sm" data-fcact="accept">Accept suggestion <kbd>A</kbd></button></div>':"")+
     (a.others&&a.others.length?'<div class="fcsg" style="background:color-mix(in srgb,var(--blue) 10%,var(--card))"><b>Same article for other clients:</b> '+a.others.map(x=>esc(x.client)+": <b>"+esc(x.decision)+"</b>"+(x.reason?" ("+esc(x.reason.split(" (")[0])+")":"")).join(" · ")+'</div>':"")+
-    '<div class="fcabs">'+((absMissing([a.pmid]).length||ftMissing([a.pmid]).length)?'<span class="sub">Loading the text…</span>':(ftHtml(a.pmid,a.molecules,(art.entities||{}).diseases)?ftHtml(a.pmid,a.molecules,(art.entities||{}).diseases):absOf(art,a.pmid)?mark(absOf(art,a.pmid)):'<span class="sub">No abstract. Open the article (O) or mark Full text needed (F).</span>'))+'</div>'+
-    '<div class="fcbar"><select id="fcreason" aria-label="Rejection reason">'+reasonsFor(a.client).map(r=>'<option value="'+esc(r)+'"'+(r===reason?" selected":"")+'>'+esc(reasonLabel(a.client,r))+'</option>').join("")+'</select><input type="text" id="fcnote" placeholder="Comment (optional; needed for Other)">'+
-    '<button type="button" class="btn sm" data-fcact="excluded">Reject <kbd>R</kbd></button><button type="button" class="btn outline sm" data-fcact="potential_icsr">Potential ICSR <kbd>I</kbd></button><button type="button" class="btn outline sm" data-fcact="aggregate_safety">Safety <kbd>S</kbd></button><button type="button" class="btn outline sm" data-fcact="full_text_needed">Full text <kbd>F</kbd></button></div>'+
-    '<div class="fcnav sub"><button type="button" class="linkbtn" data-fcmove="-1">&larr; Previous <kbd>K</kbd></button><span>O open PubMed · Esc close</span><button type="button" class="linkbtn" data-fcmove="1">Next <kbd>J</kbd> &rarr;</button></div>';
+    '<label class="sub" for="fcreason">Reason, if rejecting</label><select id="fcreason">'+reasonsFor(a.client).map(r=>'<option value="'+esc(r)+'"'+(r===reason?" selected":"")+'>'+esc(reasonLabel(a.client,r))+'</option>').join("")+'</select>'+
+    '<label class="sub" for="fcnote">Comment</label><input type="text" id="fcnote" placeholder="Optional; needed for Other">'+
+    '<div class="fcacts"><button type="button" class="btn" data-fcact="potential_icsr">Potential ICSR <kbd>I</kbd></button><button type="button" class="btn outline" data-fcact="aggregate_safety">Safety (aggregate) <kbd>S</kbd></button><button type="button" class="btn outline" data-fcact="full_text_needed">Full text needed <kbd>F</kbd></button><button type="button" class="btn outline" data-fcact="excluded">Reject <kbd>R</kbd></button></div>'+
+    '<div class="fcnav sub"><button type="button" class="linkbtn" data-fcmove="-1">&larr; Previous <kbd>K</kbd></button><button type="button" class="linkbtn" data-fcmove="1">Next <kbd>J</kbd> &rarr;</button></div><div class="sub">O open PubMed · Esc close</div></aside></div>';
 }
 async function fcDecide(value,fromSuggestion){if(fcState.busy)return;const a=fcState.list[fcState.i];if(!a)return;
   const sg=a.suggest,reasonSel=($("fcreason")||{}).value,noteIn=(($("fcnote")||{}).value||"").trim();
@@ -10034,6 +10069,8 @@ function fcKey(ev){if(ev.ctrlKey||ev.metaKey||ev.altKey)return;if(ev.target&&(ev
   else if(k==="o"&&a){ev.preventDefault();window.open("https://pubmed.ncbi.nlm.nih.gov/"+a.pmid+"/","_blank","noopener");}}
 function fcClick(ev){const t=ev.target.closest("[data-fcact],[data-fcmove],[data-fcclose]");if(!t)return;
   if(t.dataset.fcclose){$("fcdlg").close();return;}
+  if(t.dataset.fcjump!==undefined){const hs=document.querySelectorAll("#fcabs .ftsh"),h=hs[Number(t.dataset.fcjump)];if(h)h.scrollIntoView({block:"start",behavior:"smooth"});return;}
+  if(t.dataset.fcfetch){const at=(fcState.list[fcState.i]||{}).pmid;if(!at||fcState.fetching)return;fcState.fetching=true;fcDraw();api("article-evidence",{pmid:at}).then(r=>{const x=(data.articles||{})[at];if(x){if(r.fullText)x.fullTextKey=x.fullTextKey||"stored";x.fullTextStatus=r.fullTextStatus;x.fullTextOrigin=r.fullTextOrigin;if(r.screenshot)x.screenshotKey=x.screenshotKey||"stored";}delete ftCache[at];fcState.ev={pmid:at,note:r.fullText?"Full text captured.":(r.fullTextStatus||"No open full text was found.")};}).catch(e=>{fcState.ev={pmid:at,note:e.message||"Could not fetch."};}).finally(()=>{fcState.fetching=false;ftLoad([at]).then(()=>fcDraw());});return;}
   if(t.dataset.fcmove){fcState.i=Math.max(0,Math.min(fcState.list.length-1,fcState.i+Number(t.dataset.fcmove)));fcDraw();return;}
   const v=t.dataset.fcact,a=fcState.list[fcState.i];if(v==="accept"){if(a&&a.suggest)fcDecide(a.suggest.value,true);return;}fcDecide(v);}
 // Selecting many articles in My Queue: the DE rejects them with one reason and comment; QC agrees or sends them back together.
