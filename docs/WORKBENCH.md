@@ -830,3 +830,7 @@ When QC opens a case that is waiting for QC (the right-hand panel of the case wi
 - **Synchrony tab → "Potential ICSRs waiting for a draft case":** every potential ICSR whose decision passed QC (or needed none) and has no case yet, with client, IRD, the DE comment and QC state. Tick several (or all) and press **Create n draft cases** (up to 50 at a time); the list is audited as one batch.
 - **What the case starts with:** the article's evidence as before, the **IRD as the receipt date** (so the reporting clock starts from it unless the awareness date is confirmed), and the **DE and QC comments** copied into the case notes. Case window → right panel → **Intake** shows the IRD, client and both comments.
 - **Duplicates and follow-ups:** at intake the new case is compared with the open cases; up to three possible matches are listed in the Intake card (probable or possible, with the reasons) and noted in the history, so the person decides before typing anything.
+
+## Open limit: 100 for everyone
+
+Admin → **Open limit for everyone**: one number (100 by default) applied to every active person, or only to people who have no limit yet; one audit entry. **100 is now the default** for new people and for anyone with no limit set, so allocation and the team plans never skip someone just because no number was typed. A single person's limit can still be changed in the People table.

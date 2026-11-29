@@ -126,6 +126,8 @@ async function pubmed(env, operation, params) {
 }
 // ---- Timelines. Every item starts from its IRD (the day LiteraSift received it). Screening and routing to QC take 2 working days by default, QC 2 more, medical review 3; a manager changes the defaults,
 // the days for one molecule, or the date of a single item. Weekends and listed holidays do not count. ----
+// Every person can hold this many open articles unless a manager sets another limit.
+const DEFAULT_CAPACITY = 100;
 const TL_DEFAULT = { screenDays:2, qcDays:2, medicalDays:3, holidays:[], weekend:[0, 6] };
 const timelines = state => { const t = state.settings?.timelines || {}; return { ...TL_DEFAULT, ...t, holidays:Array.isArray(t.holidays) ? t.holidays : [], weekend:Array.isArray(t.weekend) ? t.weekend : TL_DEFAULT.weekend }; };
 const isWorkDay = (iso, tl) => !tl.weekend.includes(new Date(iso + "T00:00:00Z").getUTCDay()) && !tl.holidays.includes(iso);
@@ -253,7 +255,7 @@ function allocate(state, item) {
   const today = day(), away = p => p.awayFrom && p.awayFrom <= today && (!p.awayUntil || p.awayUntil >= today);
   const isOpen = a => !["Complete", "Full text needed"].includes(a.status);
   const open = p => state.assignments.filter(a => a.reviewer === p.email && isOpen(a)).length, overdue = p => state.assignments.filter(a => a.reviewer === p.email && isOpen(a) && a.dueAt && a.dueAt < today).length;
-  const reviewer = candidates.filter(p => !away(p)).map(p => ({ ...p, open:open(p), late:overdue(p) }))
+  const reviewer = candidates.filter(p => !away(p)).map(p => ({ ...p, capacity:Number(p.capacity) > 0 ? p.capacity : DEFAULT_CAPACITY, open:open(p), late:overdue(p) }))
     .filter(p => p.open < p.capacity).sort((a, b) => a.late - b.late || a.open / a.capacity - b.open / b.capacity || a.email.localeCompare(b.email))[0];
   item.ird ||= receiptIrd(state, item.portfolio, (item.molecules || [])[0] || "", "") || today; item.dueAt ||= screenDueFor(state, item);
   if (reviewer) item.reviewer = reviewer.email;
@@ -6306,7 +6308,7 @@ async function apiCore(request, env, path) {
       // Numbered within each client: every client card starts at 1.
       const seq = {}; rows.forEach(r => { r.no = (seq[r.client] = (seq[r.client] || 0) + 1); });
       const awayIn = p => Boolean(p.awayFrom && from && to && p.awayFrom <= to && (!p.awayUntil || p.awayUntil >= from)), awayAll = p => Boolean(p.awayFrom && from && to && p.awayFrom <= from && (!p.awayUntil || p.awayUntil >= to));
-      const people = state.profiles.filter(p => p.active).map(p => ({ email:p.email, name:p.name || p.email, capacity:Number(p.capacity) > 0 ? Number(p.capacity) : null, away:awayAll(p) ? "week" : awayIn(p) ? "part" : "", de:canReceiveInitialAllocation(state, p), qc:(state.memberships || []).some(m => m.email === p.email && m.role === "qc"), mr:(state.memberships || []).some(m => m.email === p.email && m.role === "medical_reviewer") }));
+      const people = state.profiles.filter(p => p.active).map(p => ({ email:p.email, name:p.name || p.email, capacity:Number(p.capacity) > 0 ? Number(p.capacity) : DEFAULT_CAPACITY, away:awayAll(p) ? "week" : awayIn(p) ? "part" : "", de:canReceiveInitialAllocation(state, p), qc:(state.memberships || []).some(m => m.email === p.email && m.role === "qc"), mr:(state.memberships || []).some(m => m.email === p.email && m.role === "medical_reviewer") }));
       // How many articles each person holds, as DE and as QC, in the same IRD dates (whatever the Articles filter), in total and per client.
       const load = teamLoad(state, from, to);
       return json({ from, to, rows, people, teams:state.allocTeams || [], load, clients:(state.clients || []).map(c => ({ id:c.id, name:c.name })) });
@@ -6631,7 +6633,7 @@ async function apiCore(request, env, path) {
     add("People", "Data-entry people (DE)", des.length ? "ok" : "fail", des.length + " active", des.length ? "" : "Add at least one DE in the Team tab.");
     add("People", "QC reviewers", hasRole("qc") ? "ok" : "fail", mems.filter(m => m.role === "qc").length + " assigned", hasRole("qc") ? "" : "Give someone the QC role in the Team tab.");
     add("People", "Medical reviewers", hasRole("medical_reviewer") ? "ok" : "fail", mems.filter(m => m.role === "medical_reviewer").length + " assigned", hasRole("medical_reviewer") ? "" : "Give someone the medical reviewer role in the Team tab.");
-    const noCap = des.filter(p => !(Number(p.capacity) > 0)); add("People", "DE capacity set", noCap.length ? "warn" : "ok", noCap.length ? noCap.length + " without a capacity (" + noCap.slice(0, 4).map(p => p.name || p.email).join(", ") + ")" : "all set", noCap.length ? "Allocation shares work by capacity. Set it in the Team tab." : "");
+    const noCap = des.filter(p => !(Number(p.capacity) > 0)); add("People", "DE capacity", "ok", noCap.length ? noCap.length + " use the default of " + DEFAULT_CAPACITY : "all set", "");
     // Teams
     const teams = state.allocTeams || [], inTeam = new Set(teams.map(t => t.de));
     add("Allocation", "Teams (DE + QC + medical reviewer)", teams.length ? (teams.every(t => t.qc && t.mr) ? "ok" : "warn") : "warn", teams.length + " team" + (teams.length === 1 ? "" : "s"), teams.length ? (teams.every(t => t.qc && t.mr) ? "" : "Some teams have no QC or no medical reviewer, so the app picks one automatically. Allocation tab.") : "No teams yet: hand-offs use the molecule owner or the least busy person. Allocation tab.");
@@ -7281,7 +7283,7 @@ async function apiCore(request, env, path) {
       await audit(env, { by:email, action:"person.deactivated", target, detail:{} }); return json({ ok:true });
     }
     const name = String(body.name || "").trim().slice(0, 120), roles = uniq((Array.isArray(body.roles) ? body.roles : []).map(String).filter(r => ["manager", "screener", "qc", "medical_reviewer"].includes(r)));
-    const cap = Math.round(Number(body.capacity ?? 25)), active = body.active !== false && body.active !== "false";
+    const cap = Math.round(Number(body.capacity ?? DEFAULT_CAPACITY)), active = body.active !== false && body.active !== "false";
     let pfs = uniq((Array.isArray(body.portfolios) ? body.portfolios : []).map(x => String(x).trim()).filter(Boolean)).slice(0, 100); if (!pfs.length || pfs.includes("*")) pfs = ["*"];
     if (!name) return json({ error:"Enter a name." }, 400); if (!roles.length) return json({ error:"Choose at least one role." }, 400); if (!(cap >= 1 && cap <= 500)) return json({ error:"The open assignment limit must be between 1 and 500." }, 400);
     const out = await write(env, d => {
@@ -7724,10 +7726,18 @@ async function apiCore(request, env, path) {
     await audit(env, { by:email, action:"case.deleted", target:doomed.length + " case" + (doomed.length === 1 ? "" : "s"), detail:{ cases:doomed.map(c => c.number + " (PMID " + c.pmid + ")").slice(0, 50).join(", "), reason:reason.slice(0, 300) } });
     return json({ ok:true, deleted:doomed.length, pmids:[...new Set(doomed.map(c => c.pmid))] });
   }
-  if (["/api/users-bulk", "/api/user-update", "/api/route-back", "/api/case-route"].includes(path) && viewer) {
+  if (["/api/users-bulk", "/api/user-update", "/api/capacity-all", "/api/route-back", "/api/case-route"].includes(path) && viewer) {
     const at = new Date().toISOString(), roleOf = r => ROLES.includes(r) ? r : "screener";
-    if (path === "/api/users-bulk" || path === "/api/user-update") {
+    if (path === "/api/users-bulk" || path === "/api/user-update" || path === "/api/capacity-all") {
       if (!manager) return json({ error:"Manager access required." }, 403);
+      if (path === "/api/capacity-all") {
+        const cap = Math.round(Number(body.capacity ?? DEFAULT_CAPACITY));
+        if (!Number.isInteger(cap) || cap < 1 || cap > 500) return json({ error:"Capacity must be a whole number from 1 to 500." }, 400);
+        const who = state.profiles.filter(p => p.active && (body.onlyUnset !== true || !(Number(p.capacity) > 0))), n = who.length;
+        await write(env, data => { for (const x of data.profiles) if (x.active && (body.onlyUnset !== true || !(Number(x.capacity) > 0))) x.capacity = cap; });
+        await audit(env, { by:email, action:"user.capacity_all", target:n + " people", detail:{ capacity:cap, onlyUnset:body.onlyUnset === true } });
+        return json({ ok:true, changed:n, capacity:cap });
+      }
       if (path === "/api/user-update") {
         const target = String(body.email || "").trim().toLowerCase(), prof = state.profiles.find(p => p.email === target);
         if (!prof) return json({ error:"Unknown team member." }, 404);
@@ -10336,6 +10346,7 @@ function adminHtml(){
   const tiles='<div style="display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));margin-bottom:14px">'+stat("Active people",act.length)+stat("Unassigned citations",unassigned.length,1)+stat("Overdue citations",openA.filter(a=>a.dueAt&&a.dueAt<today).length,1)+stat("Open cases",openC.length)+stat("Cases without owner",openC.filter(c=>!c.assignee).length,1)+stat("Ready for medical review",openC.filter(c=>c.status==="Ready for medical review").length)+'</div>';
   const personOpts=sel=>'<option value="">Nobody</option>'+act.map(p=>'<option value="'+esc(p.email)+'"'+(p.email===sel?" selected":"")+'>'+esc(p.name||p.email)+'</option>').join("");
   const roleOf=p=>[...new Set(mem.filter(m=>m.email===p.email).map(m=>m.role.replace("_"," ")+(m.portfolio==="*"?"":" ("+m.portfolio+")")))].join(", ")||(p.role==="manager"?"owner":"screener");
+  const capAll=panel("Open limit for everyone",'<div style="display:flex;gap:10px;align-items:end;flex-wrap:wrap"><label class="fl"><span class="sub">Articles each person can hold open</span><input type="number" min="1" max="500" id="adm_capall" value="100" style="width:110px"></label><label class="check" style="margin:0"><input type="checkbox" id="adm_capunset">&nbsp;only people with no limit yet</label><button type="button" class="btn sm" data-p4="capall">Apply to everyone</button></div>','Allocation shares work by this limit. 100 is the default for new people and for anyone without a limit.');
   const addUsers=panel("Add several people at once",'<div class="sub" style="margin-bottom:6px">One person per line: <b>name, email, role, portfolio, open limit, starting password</b>. Roles: screener, medical_reviewer, qc, manager. Client, limit and password are optional (blank portfolio means all; a password is at least 12 characters and people can change it under Account). Existing people are updated.</div><textarea id="adm_rows" rows="6" style="width:100%" placeholder="Meera Rao, meera@example.org, medical_reviewer, Antivirals, 30"></textarea><div style="margin-top:8px"><button type="button" class="btn" data-p4="bulkusers">Create people</button></div><div id="adm_result" class="sub" style="margin-top:8px"></div><div class="sub" style="margin-top:6px">Passwords can also be set or reset per person in the Team tab.</div>');
   const peopleRows=people.map(p=>{const own=openA.filter(a=>a.reviewer===p.email).length, cs=openC.filter(c=>c.assignee===p.email).length;
     return [esc(p.name||"")+'<div class="sub">'+esc(p.email)+'</div>',esc(roleOf(p)),esc(p.portfolio||"All"),own+" citations · "+cs+" cases",'<input type="number" min="1" max="500" value="'+esc(p.capacity||"")+'" style="width:76px" id="adm_cap_'+esc(p.email)+'" aria-label="Open limit">',p.active?badge("Active","green"):badge("Inactive",""),p.role==="manager"?"":'<button type="button" class="btn outline sm" data-p4="usersave|'+esc(p.email)+'">Save limit</button> <button type="button" class="btn outline sm" data-p4="useractive|'+esc(p.email)+'|'+(p.active?"0":"1")+'">'+(p.active?"Deactivate":"Activate")+'</button>'];});
@@ -10346,7 +10357,7 @@ function adminHtml(){
   const route=panel("Cases: reassign or route back",'<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px"><select id="adm_cto" aria-label="Person"><option value="__keep">Keep owner</option>'+personOpts("").replace("Nobody","Unassigned")+'</select><select id="adm_cstatus" aria-label="Status"><option value="">Keep status</option><option>Draft</option><option>Ready for medical review</option></select><input id="adm_creason" placeholder="Reason (required)" style="min-width:220px"><button type="button" class="btn outline" data-p4="routecases">Route selected</button><button type="button" class="btn outline" data-p4="routeC">Route to a stage…</button><button type="button" class="btn outline" data-p4="selall|adm_c">Select all shown</button></div><div class="sub" style="margin-bottom:6px">Choosing Draft sends a case back to its owner for rework and clears any approval.</div>'+
     table(["","Case","Event","Owner","Stage","Status","Serious"],openC.slice(0,200).map(c=>{const ser=(c.data.events||[]).some(e=>Object.values(e.seriousness||{}).some(Boolean));return ['<input type="checkbox" class="adm_c" value="'+esc(c.id)+'" aria-label="Select">','<b>'+esc(c.number)+'</b><div class="sub">PMID '+esc(c.pmid)+' · '+esc(c.portfolio||"")+'</div>',esc((((c.data.events||[])[0]||{}).verbatim||{}).value||"—"),c.assignee?esc(((people.find(p=>p.email===c.assignee)||{}).name)||c.assignee):badge("Unassigned","red"),stageBadge(caseStage(c)),badge(c.status,c.status==="Ready for medical review"?"blue":""),ser?badge("Serious","red"):""];}),"No open cases."),"",false);
   const sys=panel("System",'<div class="row"><span>LiteraSift v0.01 · Developed by Dr Sriram</span><span class="sub">Audit trail is in the Audit tab; backups and migration: docs/WORKBENCH.md</span></div>');
-  return tiles+pipelineTiles()+addUsers+peoplePanel+alloc+route+kbAdminHtml()+sys;
+  return tiles+pipelineTiles()+capAll+addUsers+peoplePanel+alloc+route+kbAdminHtml()+sys;
 }
 async function p4action(target){
   const [act,a1,a2]=target.dataset.p4.split("|"), checked=cls=>[...document.querySelectorAll("."+cls+":checked")].map(x=>x.value), done=async m=>{await refresh();message(m);};
@@ -10361,6 +10372,7 @@ async function p4action(target){
     if(act==="routeC"){await routeItems("case",checked("adm_c"));return;}
     if(act==="routeone"){await routeItems("assignment",[active.id]);active=data.assignments.find(x=>x.id===active.id)||active;renderDispo();return;}
     if(act==="routecase"){await routeItems("case",[curCase.id]);await refreshCase();return;}
+    if(act==="capall"){const n=Number($("adm_capall").value);if(!confirm("Set the open limit to "+n+($("adm_capunset").checked?" for people who have none?":" for every active person?")))return;const r=await api("capacity-all",{capacity:n,onlyUnset:$("adm_capunset").checked});await done("Limit "+r.capacity+" set for "+r.changed+" people.");return;}
     if(act==="usersave"){await api("user-update",{email:a1,capacity:Number($("adm_cap_"+a1).value)});await done("Limit saved.");return;}
     if(act==="useractive"){await api("user-update",{email:a1,active:a2==="1"});await done(a2==="1"?"Activated.":"Deactivated.");return;}
     if(act==="autoalloc"){const r=await api("allocate-bulk",{});await done(r.allocated+" allocated"+(r.unallocated?", "+r.unallocated+" could not be allocated (no available person)":"")+".");return;}

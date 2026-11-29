@@ -154,3 +154,15 @@ test("the page data leaves abstracts out; /api/abstracts returns them only to pe
   assert.ok(mine["1"].startsWith("A long abstract")); assert.equal(mine["2"], undefined, "not their article");
   assert.ok((await t.call(MANAGER, "/api/abstracts", { pmids: ["1", "2"] })).body.abstracts["2"]);
 });
+
+test("everyone's open limit can be set at once; 100 is the default for new people and for people with no limit", async () => {
+  const st = seed(); delete st.profiles.find(p => p.email === SCREENER).capacity; st.profiles.find(p => p.email === SCREENER2).capacity = 30;
+  const t = await makeEnv(st);
+  assert.equal((await t.call(SCREENER, "/api/capacity-all", { capacity: 100 })).status, 403, "managers only");
+  assert.equal((await t.call(MANAGER, "/api/capacity-all", { capacity: 0 })).status, 400);
+  const before = (await t.call(MANAGER, "/api/allocation-list", { from: "", to: "" })).body.people; assert.equal(before.find(p => p.email === SCREENER).capacity, 100, "no limit set: the default applies");
+  const only = (await t.call(MANAGER, "/api/capacity-all", { capacity: 80, onlyUnset: true })).body; assert.ok(only.changed >= 1);
+  let s = await t.state(); assert.equal(s.profiles.find(p => p.email === SCREENER2).capacity, 30, "people who had a limit keep it"); assert.equal(s.profiles.find(p => p.email === SCREENER).capacity, 80);
+  const all = (await t.call(MANAGER, "/api/capacity-all", {})).body; assert.equal(all.capacity, 100);
+  s = await t.state(); assert.ok(s.profiles.filter(p => p.active).every(p => p.capacity === 100));
+});
