@@ -856,3 +856,7 @@ Admin → **Open limit for everyone**: one number (100 by default) applied to ev
 - **Medical review sheet** (right panel of a case in medical review): one table with each event's seriousness, listedness and the reviewer's causality (red "Missing" where it is not set yet), then the client's **checklist** and an assessment note. **Record medical review** needs every item ticked and a causality on every event; the server checks both.
 - **Per client** (Clients → Medical review template): one item per line. Saving the client's own list also makes the recorded review **required before the case can be approved**; a client with no list of its own uses the standard six items and approval is not blocked.
 - The review is stored on the case (who, when, checklist, note), written to its history and audit trail, and included in the structured case export. Signing in the Release tab still approves and locks the case.
+
+## Debug sweep (notes)
+
+Checked: every tab for manager, DE, QC and medical reviewer (no page errors, no failed requests, no "undefined" text), the screening window, palette and bell. Measured with 10,000 articles and 2,000 cases: the scheduled notification and clock job takes about 1.3 s a tick (ledger about 185 KB). **Fixed:** intake compared each new case with every existing case (3.3 s for 50 cases against 2,000, growing with the library); it now compares only cases that share the article or molecule (the 200 most recent plus every case of the same article): 0.5 s, and it no longer grows.
