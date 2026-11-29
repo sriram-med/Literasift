@@ -64,14 +64,58 @@ const security = { "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-r
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const html = { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" };
 const json = { "Content-Type": "application/json", "Cache-Control": "no-store" };
-const page = (title, inner) => `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} · LiteraSift</title><link rel="icon" type="image/svg+xml" href="${worker.FAVICON}"><style>
+const page = (title, inner, { styles = "", bodyClass = "" } = {}) => `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} · LiteraSift</title><link rel="icon" type="image/svg+xml" href="${worker.FAVICON}"><style>
 *{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#fafafa;color:#09090b;font:14px/1.5 ui-sans-serif,system-ui,sans-serif}
-@media(prefers-color-scheme:dark){body{background:#09090b;color:#fafafa}form,.box{background:#111113!important;border-color:#27272a!important}input{background:#111113!important;border-color:#27272a!important;color:#fafafa}}
+@media(prefers-color-scheme:dark){body:not(.landing){background:#09090b;color:#fafafa}body:not(.landing) :is(form,.box){background:#111113;border-color:#27272a}body:not(.landing) input{background:#111113;border-color:#27272a;color:#fafafa}}
 form,.box{width:min(380px,92vw);background:#fff;border:1px solid #e4e4e7;border-radius:12px;padding:28px;display:grid;gap:14px}h1{margin:0;font-size:20px;letter-spacing:-.02em}h1.lg{display:block}h1.lg svg{width:210px;height:auto;display:block;color:#0e3b35}@media(prefers-color-scheme:dark){h1.lg svg{color:#fff}}p{margin:0;color:#71717a}
 label{display:grid;gap:5px;font-weight:500}input{padding:9px 10px;border:1px solid #e4e4e7;border-radius:8px;font:inherit}input:focus{outline:2px solid #0f766e55;border-color:#0f766e}
-button{background:#0f766e;color:#fff;border:0;border-radius:8px;padding:10px;font:inherit;font-weight:600;cursor:pointer}.err{color:#dc2626}.ok{color:#15803d}a{color:#0f766e}small{color:#71717a}</style>${inner}</html>`;
-const loginPage = (error = "", notice = "") => page("Sign in", `<form method="post" action="/login"><h1 class="lg" aria-label="LiteraSift">${worker.logoLockup("")}</h1><p>Sign in to continue.</p>${error ? `<p class="err" role="alert">${esc(error)}</p>` : ""}${notice ? `<p class="ok" role="status">${esc(notice)}</p>` : ""}
-<label>Email<input name="email" type="email" autocomplete="username" required autofocus></label><label>Password<input name="password" type="password" autocomplete="current-password" required></label><button>Sign in</button><small><a href="/forgot">Forgot your password?</a></small></form>`);
+button{background:#0f766e;color:#fff;border:0;border-radius:8px;padding:10px;font:inherit;font-weight:600;cursor:pointer}.err{color:#dc2626}.ok{color:#15803d}a{color:#0f766e}small{color:#71717a}${styles}</style><body class="${esc(bodyClass)}">${inner}</body></html>`;
+const landingStyles = `
+.landing{display:block;place-items:normal;background:#faf8f3;color:#172c29}
+.landing-bar{display:flex;justify-content:space-between;align-items:center;gap:16px;min-height:76px;padding:15px clamp(20px,5vw,76px);border-bottom:1px solid #dedfd6}
+.landing-brand svg{width:150px;height:auto;display:block;color:#0e3b35}
+.landing-bar span{font-size:12px;color:#465b53}
+.landing-main{display:grid;grid-template-columns:1.15fr 1fr;min-height:calc(100svh - 76px)}
+.landing-story{display:grid;align-content:center;gap:24px;background:radial-gradient(ellipse at 12% 80%,#163a37,#0b1f20 68%);color:#f4f6ef;padding:clamp(40px,7vw,110px)}
+.landing-story h1{font:500 clamp(42px,5.4vw,83px)/.99 Georgia,serif;letter-spacing:-.055em;max-width:13ch;margin:0}
+.landing-story h1 span{color:#91d9c6}
+.landing-story>p{font-size:16px;line-height:1.65;color:#bdd2ca;max-width:43ch}
+.landing-feed{margin:8px 0 0;max-width:450px;border:1px solid #52706a;border-radius:10px;background:#0d2525;color:#cae0d7;font:12px/1.5 ui-monospace,monospace}
+.landing-feed figcaption{color:#99d8c7;padding:12px 16px;border-bottom:1px solid #405c56}
+.landing-feed ul{list-style:none;margin:0;padding:4px 16px 8px}
+.landing-feed li{display:flex;justify-content:space-between;gap:10px;padding:8px 0}
+.landing-feed li+li{border-top:1px solid #334c47}
+.landing-feed li span:last-child{color:#a0c5b9;text-align:right}
+.landing-access{display:grid;place-items:center;padding:clamp(20px,5vw,74px)}
+.landing-access form{width:min(100%,420px);padding:clamp(20px,4vw,36px);gap:17px;border-color:#d9dfd6;border-radius:14px;box-shadow:0 24px 70px -48px #25433f80}
+.landing-access h2{font:500 35px/1.1 Georgia,serif;letter-spacing:-.03em;margin:0 0 6px}
+.landing-access p{color:#465b53}
+.landing-access input{min-height:44px;width:100%;color:#172c29;border-color:#aebdb5}
+.landing-access button{min-height:46px;background:#0d534a}
+.landing-access a{color:#0d534a;text-underline-offset:3px}
+.landing-access .err{color:#a32125}.landing-access .ok{color:#176138}
+.landing :focus-visible{outline:2px solid #127064;outline-offset:3px}
+@media(max-width:760px){.landing-main{grid-template-columns:1fr;min-height:0}.landing-access{grid-row:1;padding-block:30px}.landing-story{padding:36px 24px}.landing-bar{min-height:64px}.landing-bar span{display:none}}
+`;
+const loginPage = (error = "", notice = "") => page("Sign in", `<header class="landing-bar">
+<div class="landing-brand" aria-label="LiteraSift" role="img">${worker.logoLockup("")}</div><span>Literature screening workspace</span></header>
+<main class="landing-main">
+<section class="landing-story" aria-labelledby="landing-heading">
+<h1 id="landing-heading">Published evidence. <span>Ready for review.</span></h1>
+<p>Monitor the literature, screen safety findings, and follow cases through review in one workspace.</p>
+<figure class="landing-feed"><figcaption>Sample screening workflow</figcaption><ul>
+<li><span>PubMed search</span><span>Citations pulled</span></li>
+<li><span>Article screening</span><span>Ready for review</span></li>
+<li><span>Case handoff</span><span>Assigned to QC</span></li>
+</ul></figure></section>
+<section class="landing-access" aria-labelledby="sign-in-heading">
+<form method="post" action="/login">
+<div><h2 id="sign-in-heading">Sign in</h2><p>Use your LiteraSift account to continue.</p></div>
+${error ? `<p class="err" role="alert">${esc(error)}</p>` : ""}${notice ? `<p class="ok" role="status">${esc(notice)}</p>` : ""}
+<label>Email<input name="email" type="email" autocomplete="username" required></label>
+<label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+<button type="submit">Sign in</button><small><a href="/forgot">Forgot your password?</a></small>
+</form></section></main>`, { styles:landingStyles, bodyClass:"landing" });
 const forgotPage = (message = "") => page("Reset password", `<form method="post" action="/forgot"><h1>Reset your password</h1><p>Enter your account email and we'll send a reset link.</p>${message ? `<p class="ok" role="status">${esc(message)}</p>` : ""}
 <label>Email<input name="email" type="email" autocomplete="username" required autofocus></label><button>Send reset link</button><small><a href="/login">Back to sign in</a></small></form>`);
 const resetPage = (token, invite, error = "") => page(invite ? "Set your password" : "Choose a new password", `<form method="post" action="/reset"><h1>${invite ? "Welcome to LiteraSift" : "Choose a new password"}</h1><p>${invite ? "Set a password to finish creating your account." : "Pick a new password for your account."} Use at least 12 characters.</p>${error ? `<p class="err" role="alert">${esc(error)}</p>` : ""}

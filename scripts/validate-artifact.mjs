@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { Script } from "node:vm";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -22,4 +23,11 @@ assert.equal(
   `${pathToFileURL(workerPath)} must export default.fetch`,
 );
 
-console.log("Artifact is valid ESM and exports default.fetch");
+const page = await workerModule.default.fetch(new Request("https://build.invalid/"), {});
+assert.equal(page.status, 200);
+const html = await page.text();
+const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+assert.ok(scripts.length, "The rendered app must contain a browser script");
+for (const [, script] of scripts) new Script(script, { filename: "LiteraSift browser script" });
+
+console.log("Worker and rendered browser scripts are valid");
