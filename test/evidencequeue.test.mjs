@@ -101,3 +101,14 @@ test("alert e-mails: the real total (not the 200 listed), the alert window, the 
   const again = (await t.call(MANAGER, "/api/alert-emails", { client: "c1", files: [{ name: "a.eml", text: real }] })).body.results[0]; assert.equal(again.same, true, "the molecule now runs the alert's own search");
   assert.equal((await t.call(SCREENER, "/api/alert-emails-adopt", { client: "c1", items: [] })).status, 403);
 });
+
+test("make the list exactly these: the others stop being searched, articles stay, a preview changes nothing", async () => {
+  const t = await makeEnv({ profiles: [{ email: MANAGER, name: "Boss", role: "manager", active: true }], clients: [{ id: "c1", name: "USV" }],
+    watches: [{ portfolio: "USV", molecule: "aspirin", query: "x", client: "c1" }, { portfolio: "USV", molecule: "insulin glargine", query: "x", client: "c1" }, { portfolio: "USV", molecule: "citrus bioflavonoids", query: "x", client: "c1" }],
+    articles: { 1: { id: "1", title: "A", abstract: "x", authors: [] } }, assignments: [{ id: "a1", pmid: "1", portfolio: "USV", molecules: ["insulin glargine"], status: "Pending" }] });
+  const rows = [{ molecule: "aspirin", synonyms: ["Ecosprin"] }, { molecule: "citrus bioflavonoid", synonyms: ["CVP"] }, { molecule: "metformin", synonyms: [] }];
+  const dry = (await t.call(MANAGER, "/api/watches", { client: "c1", rows, removeOthers: true, dry: true })).body; assert.deepEqual(dry.removed, ["insulin glargine"]); assert.equal(dry.created, 1); assert.equal(dry.updated, 2);
+  assert.equal((await t.state()).watches.length, 3, "a preview changes nothing");
+  const r = (await t.call(MANAGER, "/api/watches", { client: "c1", rows, removeOthers: true })).body; assert.deepEqual(r.removed, ["insulin glargine"]);
+  const s = await t.state(); assert.deepEqual(s.watches.map(w => w.molecule).sort(), ["aspirin", "citrus bioflavonoids", "metformin"]); assert.equal(s.assignments.length, 1); assert.ok(s.articles["1"]);
+});
