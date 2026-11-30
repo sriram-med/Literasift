@@ -242,7 +242,33 @@ function dashboardFor(state, viewer, workflow, person, client = "") {
   caseRows.sort((a, b) => (a.wd ?? 999) - (b.wd ?? 999) || (b.serious - a.serious));
   const sTot = Object.values(flow.serious).reduce((a, b) => a + b, 0), nTot = Object.values(flow.nonserious).reduce((a, b) => a + b, 0);
   const casesMix = { total:sTot + nTot, serious:sTot, nonSerious:nTot, flow, cells, rows:caseRows.slice(0, 20) };
-  return { casesMix, clientCards, workflow, label:WORKFLOW_LABEL[workflow], timeline:{ days:{ screening:tl.screenDays, qc:tl.qcDays, medical:tl.medicalDays }[workflow], holidays:tl.holidays.length }, kpi, completed7d:mineDone.length, onTimeRate:mineDone.length ? Math.round(mineDone.filter(d => d.ontime).length / mineDone.length * 100) : null, next:mine.slice(0, 12), days, byClient, people:Object.values(people).sort((a, b) => b.overdue - a.overdue || b.open - a.open) };
+  const caseActivity = [];
+  const byAssignment = new Map(), byArticle = new Map();
+  for (const a of state.assignments || []) {
+    if (!mayAccess(state, viewer, a)) continue;
+    byAssignment.set(a.id, a);
+    const key = JSON.stringify([a.portfolio, a.pmid]);
+    byArticle.set(key, byArticle.has(key) ? null : a);
+  }
+  for (const c of state.cases || []) {
+    if (c.archived || !caseVisible(state, viewer, c)) continue;
+    const cid = watchFor(state, c.portfolio, c.molecule || "")?.client || "";
+    if (client && (client === "none" ? cid : cid !== client)) continue;
+    const a = c.provenance?.assignmentId ? byAssignment.get(c.provenance.assignmentId) : byArticle.get(JSON.stringify([c.portfolio, c.pmid]));
+    const stage = stageOf(c), cls = caseClass(c);
+    const submitted = (c.history || []).findLast(h => /submitted to QC/i.test(h.action || ""));
+    const entry = (label, status, by, at) => ({ label, status, by:by ? nameOf(by) : "", at:at || "" });
+    caseActivity.push({
+      id:c.id, number:c.number, pmid:c.pmid, title:state.articles?.[c.pmid]?.title || "", molecule:c.molecule || "",
+      serious:cls.serious, listedness:cls.listedness, status:c.status,
+      steps:[
+        entry("DE", stage === "screening" ? (c.qc?.status === "returned" ? "Returned for correction" : "Data entry") : c.submittedAt ? "Submitted to QC" : a?.disposition?.value ? "Screened" : "No submission recorded", stage === "screening" ? c.assignee : submitted?.by || c.screener || a?.disposition?.by || a?.reviewer, c.submittedAt || a?.disposition?.at),
+        entry("QC", c.qc?.status || a?.qc?.status || "No decision recorded", c.qc?.by || (stage === "qc" ? c.assignee : a?.qc?.decidedBy || a?.qc?.reviewer), c.qc?.at || a?.qc?.decidedAt),
+        entry("MR", c.approval?.status === "approved" ? "Approved" : c.data?.dates?.reviewed?.at ? "Reviewed" : stage === "medical_review" ? "In medical review" : "No review recorded", c.approval?.by || c.data?.dates?.reviewed?.by || (stage === "medical_review" ? c.assignee : a?.medicalReviewer), c.approval?.at || c.data?.dates?.reviewed?.at)
+      ]
+    });
+  }
+  return { caseActivity, casesMix, clientCards, workflow, label:WORKFLOW_LABEL[workflow], timeline:{ days:{ screening:tl.screenDays, qc:tl.qcDays, medical:tl.medicalDays }[workflow], holidays:tl.holidays.length }, kpi, completed7d:mineDone.length, onTimeRate:mineDone.length ? Math.round(mineDone.filter(d => d.ontime).length / mineDone.length * 100) : null, next:mine.slice(0, 12), days, byClient, people:Object.values(people).sort((a, b) => b.overdue - a.overdue || b.open - a.open) };
 }
 // Who may screen in a portfolio. Profiles made before roles existed screen their one portfolio (or all). Profiles with an explicit role list screen only where they hold the screener role.
 // A profile made before role lists existed screens, unless a manager gave it QC or medical review and no screener role: those are what the person is for.
@@ -11468,6 +11494,27 @@ function casesFlowSvg(m){
   lis.forEach(l=>{const h=rightTot[l]*k;if(!h)return;out+='<rect x="'+xR+'" y="'+rightY[l]+'" width="'+nw+'" height="'+h+'" fill="'+LIS_COL[l]+'" rx="3"></rect><text x="'+(xR+nw+8)+'" y="'+(rightY[l]+Math.min(h,22)/2+4)+'" class="fl-t" fill="'+LIS_COL[l]+'">'+LIS_NAME[l]+' '+rightTot[l]+'</text>';});
   out+='<text x="'+(xL+nw+8)+'" y="'+(leftY-6)+'" class="fl-t">All cases '+total+'</text></svg>';return out;
 }
+let dashboardSeverity = "serious";
+function dashboardCaseActivity(rows){
+  const serious=rows.filter(c=>c.serious), nonserious=rows.filter(c=>!c.serious);
+  const shown=dashboardSeverity==="serious"?serious:nonserious;
+  const count=key=>shown.filter(c=>LIS_NAME[c.listedness] ? c.listedness===key : key==="unknown").length;
+  const tabs=[["serious","Serious",serious.length],["nonserious","Non-serious",nonserious.length]].map(([key,label,n])=>'<button type="button" class="btn outline sm" data-dbseverity="'+key+'" aria-pressed="'+(key===dashboardSeverity)+'">'+label+' ('+n+')</button>').join(" ");
+  const groups=["listed","unlisted","unknown"].map(key=>{
+    const items=shown.filter(c=>(LIS_NAME[c.listedness]?c.listedness:"unknown")===key);
+    return '<h4>'+LIS_NAME[key]+' ('+count(key)+')</h4>'+items.map(c=>'<details class="card" style="margin-bottom:8px"><summary style="cursor:pointer;padding:10px"><b>'+esc(c.number||"Case")+'</b> · '+esc(c.title||"PMID "+c.pmid)+'</summary><div class="body"><p class="sub">PMID '+esc(c.pmid)+' · '+esc(c.molecule)+' · '+esc(c.status)+'</p><ol>'+c.steps.map(step=>'<li><b>'+esc(step.label)+'</b> · '+esc(step.status)+(step.by?' · '+esc(step.by):"")+(step.at?' · '+esc(istT(step.at)):"")+'</li>').join("")+'</ol><button type="button" class="btn outline sm" data-opencase="'+esc(c.id)+'">Open case</button></div></details>').join("");
+  }).join("");
+  return '<section><div class="body"><h3>Case activity</h3><div aria-label="Case seriousness">'+tabs+'</div>'+(shown.length?groups:'<p class="sub">No cases in this category.</p>')+'</div></section>';
+}
+function dashboardCaseActivityWire(rows){
+  const panel=$("dbcaseactivity");if(!panel)return;
+  panel.innerHTML=dashboardCaseActivity(rows);
+  panel.querySelectorAll("[data-dbseverity]").forEach(button=>{button.onclick=()=>{
+    dashboardSeverity=button.dataset.dbseverity;
+    dashboardCaseActivityWire(rows);
+    panel.querySelector('[data-dbseverity="'+dashboardSeverity+'"]').focus();
+  };});
+}
 function casesMixHtml(r){
   const m=r.casesMix;if(!m||!m.total)return '<section><div class="body"><h3 style="margin:0 0 6px">Serious and non-serious cases</h3><div class="empty">No cases at this stage.</div></div></section>';
   const pct=Math.round(m.serious/m.total*100),big=(l,n,c)=>'<div class="cm-big" style="border-color:'+c+'"><span class="sub">'+l+'</span><b style="color:'+c+'">'+n+'</b></div>';
@@ -11514,7 +11561,7 @@ async function loadDashboard(){
     const clSec='<section style="grid-column:1/-1"><div class="body"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 10px"><h3 style="margin:0">Clients and molecules</h3>'+((r.clients||[]).length?'<select id="dbclient" aria-label="Client"><option value="">All clients</option>'+r.clients.map(c=>'<option value="'+esc(c.id)+'"'+(dbState.client===c.id?" selected":"")+'>'+esc(c.name)+'</option>').join("")+'</select>':"")+(data.clientAdmin?'<button type="button" class="btn outline sm" data-go-clients="1" style="margin-left:auto">Manage in Clients</button>':"")+'</div>'+((r.clientCards||[]).length?'<div class="ccgrid">'+r.clientCards.map(card).join("")+'</div>':'<div class="empty">Nothing open.</div>')+'</div></section>';
     const ppl=mgr?'<section><div class="body"><h3 style="margin:0 0 6px">People</h3>'+table(["Person","Open","Overdue","High","Done 7d","Capacity"],r.people.map(p=>['<b>'+esc(p.name)+'</b>',String(p.open),p.overdue?'<b style="color:var(--red)">'+p.overdue+'</b>':"0",String(p.high),String(p.completed7d),p.capacity?String(p.capacity):"-"]),"No one has work here.")+'</div></section>':"";
     const nx='<h3 class="cg-title">Next up</h3>'+(r.next.length?'<div class="plist">'+r.next.map(i=>planItem(i,mgr,[])).join("")+'</div>':'<div class="empty">Nothing waiting.</div>');
-    box.innerHTML=dbCountsHtml()+tabs+who+strip+'<div class="qstrip" style="margin-top:8px">'+dtile("Full texts required",(r.docReq||{}).fulltext||0,"fulltext")+dtile("Translations required",(r.docReq||{}).translation||0,"translation")+'</div>'+'<p class="sub" style="margin:0 0 12px">'+esc(r.label)+': '+r.timeline.days+' working days from the IRD'+(r.workflow==="screening"?" to screen and route to QC":"")+'. Managers can change the days per molecule on the Clients page.</p>'+casesMixHtml(r)+'<div class="dgrid">'+bars+clSec+'</div>'+ppl+nx;dbCountsWire();
+    box.innerHTML=dbCountsHtml()+tabs+who+strip+'<div class="qstrip" style="margin-top:8px">'+dtile("Full texts required",(r.docReq||{}).fulltext||0,"fulltext")+dtile("Translations required",(r.docReq||{}).translation||0,"translation")+'</div>'+'<p class="sub" style="margin:0 0 12px">'+esc(r.label)+': '+r.timeline.days+' working days from the IRD'+(r.workflow==="screening"?" to screen and route to QC":"")+'. Managers can change the days per molecule on the Clients page.</p>'+'<div id="dbcaseactivity"></div>'+casesMixHtml(r)+'<div class="dgrid">'+bars+clSec+'</div>'+ppl+nx;dbCountsWire();dashboardCaseActivityWire(r.caseActivity||[]);
   }catch(e){box.innerHTML='<div class="sub">'+esc(e.message)+'</div>';}
 }
 // Screened: Rejected and Safety present articles by client, with the DE comment highlighted, and a minimal QC re-check (Agree / Send back with a comment).
