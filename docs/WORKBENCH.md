@@ -1038,3 +1038,7 @@ Explored with the 55 USV and 8 Square alert e-mails of the week 22 to 28 Nov (`S
 ## A partial window (Invengene sugammadex)
 
 A window stays **partial** when PubMed's count is higher than what could be stored. One cause: a record whose summary has **no title** (a reply, correction or an ahead-of-print item) was counted as "missing" on every retry. Such a PMID is now read from its full EFetch record (title, journal, year; the XML is kept as evidence; the article is marked `titleFromRecord`), so the window reconciles. A PMID that has no record anywhere is still missing and stays visible as a gap, listed in the row under **Missing**. After updating, press **Retry missing PMIDs** on the row.
+
+## Counts per client showing zero
+
+Two causes were found. (1) Articles pasted without a molecule were counted under "-", so every molecule row read 0; the counts (table, image, ZIP, copy) now attribute such an article to the molecules its text and their searches point to. (2) When the chosen IRD dates hold no article, every count is 0 and nothing said why; the image and ZIP buttons now say "No article has an IRD from X to Y" and name the newest IRD that has articles (`latestIrd` in the answer).

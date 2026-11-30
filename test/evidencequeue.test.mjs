@@ -193,3 +193,13 @@ test("a PMID whose summary has no title is stored from its full record, so the w
   assert.equal(r.status, 200, JSON.stringify(r.body)); const row = r.body.results[0]; assert.equal(row.complete, true, JSON.stringify(row)); assert.equal(row.retrieved, 3);
   const s = await t.state(); assert.equal(s.assignments.filter(a => a.portfolio === "Invengene").length, 3); assert.ok(s.articles["40000202"].title, "stored with the title of its full record"); assert.equal(s.articles["40000202"].titleFromRecord, true);
 });
+
+test("counts per molecule are not zero for articles pasted without a molecule; an empty range says where the articles are", async () => {
+  const day = n => new Date(Date.now() + 5.5 * 3600000 - n * 864e5).toISOString().slice(0, 10);
+  const t = await makeEnv({ profiles: [{ email: MANAGER, name: "Boss", role: "manager", active: true }], clients: [{ id: "c1", name: "Invengene" }], watches: [{ portfolio: "Invengene", molecule: "sugammadex", query: "x", client: "c1" }, { portfolio: "Invengene", molecule: "decitabine", query: "x", client: "c1" }],
+    articles: { 40000301: { id: "40000301", title: "Sugammadex versus neostigmine", abstract: "x", authors: [] }, 40000302: { id: "40000302", title: "Decitabine in leukaemia", abstract: "x", authors: [] } },
+    assignments: [{ id: "a1", pmid: "40000301", portfolio: "Invengene", molecules: [], status: "Pending", ird: day(2) }, { id: "a2", pmid: "40000302", portfolio: "Invengene", molecules: [], status: "Pending", ird: day(2) }] });
+  const r = (await t.call(MANAGER, "/api/pulled-articles", { from: day(7), to: day(0), client: "all" })).body;
+  assert.deepEqual(r.rows.map(x => x.drug).sort(), ["decitabine", "sugammadex"]); assert.equal(r.total, 2);
+  const none = (await t.call(MANAGER, "/api/pulled-articles", { from: day(-7), to: day(-1), client: "all" })).body; assert.equal(none.total, 0); assert.equal(none.latestIrd, day(2), "the newest IRD with articles is named");
+});
