@@ -976,3 +976,7 @@ The background full-text queue now waits while a pull is running, saves one arti
 ## DE comment wording in exports
 
 A rejection by a DE is exported (Word file, lists, CSV, client pack, portal) as one sentence: **The article discusses <topic> without safety information. Hence, the article is rejected.** The topic is what the DE typed as the note; with no note it is the start of the article title. Other reasons: no individual patient ("with aggregate or study data only, without an individual patient"), no suspect product, not a drug safety report, duplicate, outside scope. A note that is already a full sentence is kept; "Other" shows the DE's own explanation; a client's own reason wording is used as the client wrote it.
+
+## Brand names no longer make pulls fail
+
+The 55 USV lines add brands such as Tazloc-H, Pioz MF and Glycomet GP. Left bare, PubMed split them and dropped words, so the safety check refused the whole molecule ("PubMed could not read part of ..."). Brand-like added names (a hyphen, a digit or a short code word) are now searched as exact phrases in title and abstract; the molecule's own name and ordinary salt names (atorvastatin calcium) are still given to PubMed unquoted for its term mapping.

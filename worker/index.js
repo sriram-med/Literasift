@@ -3596,7 +3596,8 @@ async function fullSearch(env, state, kb, w, base, { online = true } = {}) {
 function buildBroadQuery(names, safetyOnly) {
   const clean = [...new Set(names.map(n => String(n || "").replace(/["\[\]()*]/g, " ").replace(/\s+/g, " ").trim()).filter(x => x.length > 0))];
   if (!clean.length || clean.some(n => n.length > 100)) return "";
-  const term = n => { const parts = nameParts(n); return "(" + (parts.length > 1 ? parts.join(" AND ") : n) + ")"; }, tail = safetyOnly ? " AND " + safetyFilter : "";
+  // A brand or other added name of several words or with a hyphen (such as "Tazloc-H" or "Pioz MF") is searched as an exact phrase in title and abstract: left bare, PubMed splits it and drops the words it does not know.
+  const brandLike = x => /[\-\/0-9]/.test(x) || (/\s/.test(x) && x.split(/\s+/).some(w => w.length <= 3)), q = x => brandLike(x) ? '"' + x + '"[tiab]' : x, term = (n, i) => { const parts = nameParts(n); return "(" + (parts.length > 1 ? parts.join(" AND ") : i > 0 ? q(n) : n) + ")"; }, tail = safetyOnly ? " AND " + safetyFilter : "";
   const query = "(" + clean.slice(0, 40).map(term).join(" OR ") + ")" + tail;
   return query.length <= 1500 ? query : "(" + clean.slice(0, 12).map(term).join(" OR ") + ")" + tail;
 }

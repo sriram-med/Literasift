@@ -61,3 +61,16 @@ test("bulk molecule add never doubles an existing molecule, whatever its capital
   const s = await t.state(); assert.equal(s.watches.length, 3);
   const w = s.watches.find(x => /telmisartan/i.test(x.molecule)); assert.deepEqual(w.names.sort(), ["Tazloc-AM", "Telma-A"]); assert.equal(w.molecule, "Telmisartan & Amlodipine");
 });
+
+test("brands with a hyphen or a code word are searched as exact phrases, so PubMed cannot drop part of them", async () => {
+  const { fakeNcbi } = await import("./helpers.mjs");
+  const t = await makeEnv({ profiles: [{ email: MANAGER, name: "Boss", role: "manager", active: true }], clients: [{ id: "c1", name: "USV" }] });
+  await t.call(MANAGER, "/api/watches", { client: "c1", rows: [{ molecule: "telmisartan and hydrochlorothiazide", synonyms: ["Tazloc-H"] }, { molecule: "pioglitazone and metformin", synonyms: ["Pioz MF", "Glycomet GP"] }] });
+  const ncbi = fakeNcbi([{ pmid: "1", date: "2026-11-27" }]);
+  const day = n => new Date(Date.now() + 5.5 * 3600000 - n * 864e5).toISOString().slice(0, 10);
+  const r = await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/pull-client", { client: "c1", from: day(5), to: day(0), dateField: "crdt" }));
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const term = decodeURIComponent(ncbi.calls.filter(c => c.startsWith("esearch")).join(" ").replace(/\+/g, " "));
+  assert.ok(term.includes('"Tazloc-H"[tiab]') && term.includes('"Pioz MF"[tiab]') && term.includes('"Glycomet GP"[tiab]'), term.slice(0, 400));
+  assert.ok(!r.body.results.some(x => x.error), JSON.stringify(r.body.results.map(x => x.error)));
+});
