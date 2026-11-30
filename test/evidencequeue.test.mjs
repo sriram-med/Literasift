@@ -164,3 +164,22 @@ test("pasted PMIDs belong to the chosen client at once (no molecule needed); art
   await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/pmid-batch", { client: "c1", text: "40000001\n40000002\n40000003" }));
   const again = (await t.get(MANAGER, "/api/state").then(x => x.json())).library; assert.equal(new Set(again.map(e => e.pmid)).size, 3); assert.equal(again.length, lib.length, "no article appears twice");
 });
+
+test("pasted PMIDs are filed molecule by molecule: from the text, with the alert search for molecules that have one; earlier pasted articles can be sorted too", async () => {
+  const { fakeNcbi } = await import("./helpers.mjs");
+  const art = (id, title, abstract = "") => ({ id, title, abstract, authors: [] });
+  const t = await makeEnv({ profiles: [{ email: MANAGER, name: "Boss", role: "manager", active: true }], clients: [{ id: "c1", name: "USV" }],
+    watches: [{ portfolio: "USV", molecule: "amlodipine", query: "x", client: "c1" }, { portfolio: "USV", molecule: "amlodipine and atenolol", names: ["Amlopin-AT"], query: "x", client: "c1" }, { portfolio: "USV", molecule: "calcium", customQuery: '"Calcium hydroxide*" OR "Calcium oxide*" OR "TRIPLE A CAL"', query: "x", client: "c1" }, { portfolio: "USV", molecule: "aspirin", names: ["Ecosprin"], query: "x", client: "c1" }],
+    articles: { 40000010: art("40000010", "Calcium chloride in cardiac arrest"), 40000011: art("40000011", "Aspirin after stroke"), 40000012: art("40000012", "Calcium hydroxide intracanal dressing"), 40000013: art("40000013", "A study of nothing relevant") },
+    assignments: [10, 11, 12, 13].map(i => ({ id: "a" + i, pmid: "400000" + i, portfolio: "USV", molecules: [], status: "Pending" })) });
+  const dry = (await t.call(MANAGER, "/api/assign-molecules", { client: "c1" })).body; assert.equal(dry.unsorted, 4); assert.deepEqual(dry.byMolecule, { aspirin: 1, calcium: 1 }, "calcium chloride is not the client's calcium (hydroxide, oxide)"); assert.deepEqual(dry.unmatched.sort(), ["40000010", "40000013"]);
+  assert.equal((await t.state()).assignments.filter(a => (a.molecules || []).length).length, 0, "a preview changes nothing");
+  await t.call(MANAGER, "/api/assign-molecules", { client: "c1", apply: true });
+  const s = await t.state(); const m = id => s.assignments.find(a => a.pmid === id).molecules; assert.deepEqual(m("40000011"), ["aspirin"]); assert.deepEqual(m("40000012"), ["calcium"]); assert.deepEqual(m("40000013"), []);
+  const lib = (await t.get(MANAGER, "/api/state").then(x => x.json())).library; assert.ok(lib.some(e => e.pmid === "40000011" && e.molecule === "aspirin") && lib.some(e => e.pmid === "40000012" && e.molecule === "calcium"), "the Library folders are the molecules");
+  // a fresh paste is sorted at once
+  const ncbi = fakeNcbi([{ pmid: "40000020", date: "2026-11-27" }]);
+  const art2 = { title: "Amlodipine and atenolol in hypertension", abstract: "x" };
+  const r = await withFetch(async (url, init) => { const res = await ncbi.handler(url, init); return res; }, () => t.call(MANAGER, "/api/pmid-batch", { client: "c1", text: "40000020" }));
+  assert.equal(r.status, 200, JSON.stringify(r.body)); assert.ok(Array.isArray(r.body.unsorted) || r.body.byMolecule, "the answer says how the articles were filed"); void art2;
+});

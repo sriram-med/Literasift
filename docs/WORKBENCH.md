@@ -1027,3 +1027,10 @@ Explored with the 55 USV and 8 Square alert e-mails of the week 22 to 28 Nov (`S
 
 - The Library files an article by the client of its molecule's saved search. A pasted PMID has no molecule, so it fell to **No client**; it now uses the client whose name the group carries (a molecule whose saved search has no client still shows No client).
 - A pasted PMID list lists only what is **new to the client** (a held article keeps its place), and a repeated list no longer files the same PMIDs again under a second date folder, which is why the folder card (unique articles) and the opened client (sum of date folders) disagreed (326 and 399). Older pasted batches are tidied the same way when the Library is drawn.
+
+## Pasted PMIDs filed molecule by molecule
+
+- A pasted PMID has no molecule, so the Library put every pasted article in one folder named after the client. Each article is now filed under the **molecules it belongs to**, worked out from its title, abstract, keywords and MeSH: a molecule with a custom (alert) search is judged by that search (AND, OR, brackets, quoted phrases and truncation are understood; Calcium becomes Calcium hydroxide or oxide or Triple A Cal, so a calcium chloride paper is not filed under it); any other molecule needs every part of its name (amlodipine and atenolol) or one of its brands in the text. An article can belong to several molecules (an amlodipine and atenolol paper is under both), as with the alert e-mails. Articles that match nothing stay at client level and are listed.
+- After a paste, the result card shows **Filed by molecule** with the counts and the PMIDs that matched none.
+- **Sort unsorted articles by molecule** (Search & Pull → One-off search → PMID list; type the client first): does the same for the articles of the client that were pasted earlier and have no molecule; it shows the counts per molecule before it changes anything. Route `/api/assign-molecules`.
+- Apply the alert searches (USV) **before** sorting, so the molecules with a custom search are judged by it.
