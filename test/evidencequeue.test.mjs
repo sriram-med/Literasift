@@ -131,3 +131,19 @@ test("replace a molecule's old articles with exactly the right ones, only when t
   assert.ok(s.assignments.some(a => a.pmid === "40000009" && a.molecules.includes("aspirin")), "the other molecule of a shared article stays");
   assert.ok(!s.articles["40000003"] && s.articles["40000009"] && s.articles["40000008"], "orphan articles are deleted, shared and screened ones stay");
 });
+
+test("a PMID pull never adds an article the app already holds: no refetch, no new date, no second assignment", async () => {
+  const { fakeNcbi } = await import("./helpers.mjs");
+  const old = { id: "40000001", title: "Held article", abstract: "kept", authors: [], pullAt: "2026-11-01T00:00:00.000Z", pullRange: "2026-11-01", pullQuery: "old search", events: [{ term: "x" }] };
+  const t = await makeEnv({ profiles: [{ email: MANAGER, name: "Boss", role: "manager", active: true }], clients: [{ id: "c1", name: "USV" }], watches: [{ portfolio: "USV", molecule: "calcium", query: "x", client: "c1" }],
+    articles: { 40000001: old }, assignments: [{ id: "a1", pmid: "40000001", portfolio: "USV", molecules: ["calcium"], reviewer: SCREENER, status: "Complete", disposition: { value: "excluded", reason: "x", by: SCREENER, at: "2026-11-02T00:00:00Z" } }] });
+  const ncbi = fakeNcbi([{ pmid: "40000002", date: "2026-11-27" }]);
+  const r = await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/alert-emails-pull", { client: "c1", watch: "USV|calcium", pmids: ["40000001", "40000002", "40000002"] }));
+  assert.equal(r.status, 200, JSON.stringify(r.body)); assert.equal(r.body.added, 1, "only the new one is counted as added"); assert.equal(r.body.alreadyInApp, 0, "the held one is filtered before the import");
+  const direct = await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/pmid-batch", { client: "c1", molecule: "calcium", text: "40000001\n40000002\n40000003" }));
+  assert.equal(direct.body.existing, 2); assert.equal(direct.body.added, 0, "40000003 is unknown to the fake PubMed; the two held ones are not added again");
+  const s = await t.state();
+  assert.equal(s.assignments.filter(a => a.pmid === "40000001").length, 1, "no second assignment"); assert.equal(s.assignments.filter(a => a.pmid === "40000002").length, 1);
+  assert.deepEqual(s.articles["40000001"], old, "the held article is untouched: same date, query, events");
+  assert.ok(!ncbi.calls.some(c => /40000001/.test(decodeURIComponent(c)) && /esummary/.test(c)), "the held article is not fetched again");
+});

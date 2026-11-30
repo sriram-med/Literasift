@@ -1012,3 +1012,7 @@ Explored with the 55 USV and 8 Square alert e-mails of the week 22 to 28 Nov (`S
 
 - **PMIDs as text:** after uploading alert e-mails, every row has a PMIDs box (one per line, selectable) with **Copy PMIDs**, and the top has **Copy all PMIDs** (all e-mails, no duplicates) and **Copy per e-mail** (molecule | search | count | PMIDs, one line per e-mail).
 - The **Copy PMIDs** box is now always visible right under the upload button of the alert e-mail panel (Search & Pull → Alerts and reconciliation → Client alert emails): a text box with every PMID, grouped by e-mail, and the two copy buttons.
+
+## PMID pulls never add an article twice
+
+`importPmidList` (Pull from an alert e-mail, Add PMIDs, missed-window pulls, replace-old-with-these) now: skips repeated PMIDs in the list; does **not** fetch, rewrite or re-date an article the app already holds (its pull date, query, events and files stay exactly as they were); only links a held article to the client and molecule when it is not linked yet (never a second assignment); and reports "N new, M already in the app" instead of counting every PMID as added.
