@@ -112,3 +112,22 @@ test("make the list exactly these: the others stop being searched, articles stay
   const r = (await t.call(MANAGER, "/api/watches", { client: "c1", rows, removeOthers: true })).body; assert.deepEqual(r.removed, ["insulin glargine"]);
   const s = await t.state(); assert.deepEqual(s.watches.map(w => w.molecule).sort(), ["aspirin", "citrus bioflavonoids", "metformin"]); assert.equal(s.assignments.length, 1); assert.ok(s.articles["1"]);
 });
+
+test("replace a molecule's old articles with exactly the right ones, only when the count is the expected one", async () => {
+  const articles = {}, assignments = [];
+  for (let i = 1; i <= 9; i++) { articles[String(40000000 + i)] = { id: String(40000000 + i), title: "Calcium paper " + i, abstract: "x", authors: [] }; assignments.push({ id: "a" + i, pmid: String(40000000 + i), portfolio: "USV", molecules: i === 9 ? ["calcium", "aspirin"] : ["calcium"], status: i === 8 ? "Complete" : "Pending", ...(i === 8 ? { disposition: { value: "excluded", reason: "x", by: SCREENER, at: "2026-11-20T00:00:00Z" } } : {}) }); }
+  const t = await makeEnv({ profiles: [{ email: MANAGER, name: "Boss", role: "manager", active: true }], clients: [{ id: "c1", name: "USV" }], watches: [{ portfolio: "USV", molecule: "calcium", query: "x", client: "c1" }, { portfolio: "USV", molecule: "aspirin", query: "x", client: "c1" }], articles, assignments });
+  const watch = "USV|calcium", keepIds = [40000001, 40000002, 40000009].map(String);
+  assert.equal((await t.call(SCREENER, "/api/molecule-replace", { client: "c1", watch, pmids: keepIds })).status, 403);
+  assert.equal((await t.call(MANAGER, "/api/molecule-replace", { client: "c1", watch, pmids: keepIds, expected: 6 })).status, 409, "a wrong count changes nothing");
+  const dry = (await t.call(MANAGER, "/api/molecule-replace", { client: "c1", watch, pmids: keepIds, expected: 3 })).body;
+  assert.equal(dry.keep, 3); assert.equal(dry.remove, 5, "9 held, 3 kept, the screened one protected: 5 pending ones go"); assert.equal(dry.protectedCount, 1); assert.equal(dry.deleteArticles, 5);
+  assert.equal((await t.state()).assignments.length, 9, "a preview changes nothing");
+  const { fakeNcbi } = await import("./helpers.mjs");
+  const r = await withFetch(fakeNcbi([]).handler, () => t.call(MANAGER, "/api/molecule-replace", { client: "c1", watch, pmids: keepIds, expected: 3, apply: true, reason: "Calcium search fixed" }));
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const s = await t.state(); const left = s.assignments.filter(a => (a.molecules || []).includes("calcium")).map(a => a.pmid).sort();
+  assert.deepEqual(left, ["40000001", "40000002", "40000008", "40000009"], "the three kept and the screened one");
+  assert.ok(s.assignments.some(a => a.pmid === "40000009" && a.molecules.includes("aspirin")), "the other molecule of a shared article stays");
+  assert.ok(!s.articles["40000003"] && s.articles["40000009"] && s.articles["40000008"], "orphan articles are deleted, shared and screened ones stay");
+});
