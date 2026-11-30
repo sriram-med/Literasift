@@ -87,3 +87,17 @@ test("doubled molecules of a client are found and merged: names joined, assignme
   assert.deepEqual(s.assignments[0].molecules, ["citrus bioflavonoid"]); assert.ok(s.articles["1"]);
   const tc = s.watches.find(w => /telmisartan/.test(w.molecule)); assert.ok(tc.names.includes("Tazloc CT"), "the brand names are kept");
 });
+
+test("alert e-mails: the real total (not the 200 listed), the alert window, the right molecule for combinations and brands, and one click to run the alert's exact search", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const t = await makeEnv({ profiles: [{ email: MANAGER, name: "Boss", role: "manager", active: true }], clients: [{ id: "c1", name: "USV" }],
+    watches: [{ portfolio: "USV", molecule: "amlodipine", query: "x", client: "c1" }, { portfolio: "USV", molecule: "amlodipine and atenolol", names: ["Amlopin-AT"], query: "x", client: "c1" }, { portfolio: "USV", molecule: "calcium", query: "x", client: "c1" }, { portfolio: "USV", molecule: "calcium chloride", query: "x", client: "c1" }] });
+  const real = await readFile(new URL("./fixtures/alert-amlopin-at.eml", import.meta.url), "utf8");
+  const capped = "Subject: What's new for 'Calcium' in PubMed\nDate: Sun, 22 Nov 2026 12:51:27 +0000\nContent-Type: text/plain; charset=utf-8\n\nSender's message: weekly drug\n\nSent on Sunday, 2026 November 22\n\nSearch: Calcium\n\nView<https://pubmed.ncbi.nlm.nih.gov/searches/1?startDate=2026-11-15+05%3A39%3A00&endDate=2026-11-22+05%3A49%3A00&token=x&sort=date> complete results in PubMed.\n\nPubMed Results\n\nItems 1-200 of 426 (Display the 200 citations in PubMed<https://pubmed.ncbi.nlm.nih.gov/?term=" + Array.from({ length: 200 }, (_, i) => 40000000 + i).join(",") + "&format=abstract&sort=date>)\n";
+  const r = (await t.call(MANAGER, "/api/alert-emails", { client: "c1", files: [{ name: "a.eml", text: real }, { name: "b.eml", text: capped }] })).body.results;
+  assert.equal(r[0].molecule, "amlodipine and atenolol", "the combination, not amlodipine alone"); assert.equal(r[0].count, 2); assert.equal(r[0].same, false);
+  assert.equal(r[1].molecule, "calcium", "Calcium, not calcium chloride"); assert.equal(r[1].count, 426); assert.equal(r[1].shown, 200); assert.equal(r[1].capped, true); assert.equal(r[1].window.start, "2026-11-15 05:39:00");
+  const ad = await t.call(MANAGER, "/api/alert-emails-adopt", { client: "c1", items: [{ watch: r[0].watch, search: r[0].search }] }); assert.equal(ad.status, 200, JSON.stringify(ad.body)); assert.equal(ad.body.saved, 1);
+  const again = (await t.call(MANAGER, "/api/alert-emails", { client: "c1", files: [{ name: "a.eml", text: real }] })).body.results[0]; assert.equal(again.same, true, "the molecule now runs the alert's own search");
+  assert.equal((await t.call(SCREENER, "/api/alert-emails-adopt", { client: "c1", items: [] })).status, 403);
+});
