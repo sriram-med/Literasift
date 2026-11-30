@@ -971,3 +971,4 @@ The background full-text queue now waits while a pull is running, saves one arti
 - During a pull the results table is redrawn only when its content changes, keeps its sideways scroll position, and checks progress every 2.5 s instead of 1.5 s.
 
 - **USV list in one click:** Watchlists → Add molecules (for the USV client) has **Fill with the USV list (55)**; it fills the box with all 55 lines (molecule, then brands) and you press Add. Molecules already there are updated, not duplicated.
+- **No doubling:** the bulk add matches existing molecules by name ignoring capitals, spacing, "&", "+" and "and"; a match is updated (its own brand names kept, new ones joined), a name repeated in the pasted list is skipped, and the message says how many were added and how many were already there.

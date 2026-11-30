@@ -9391,16 +9391,22 @@ async function apiCore(request, env, path) {
     const created = [], skipped = [];
     const bulkOwner = String(body.owner || "").trim().toLowerCase();
     if (bulkOwner && !state.profiles.some(p => p.email === bulkOwner && p.active)) return json({error:"Choose an active team member."},400);
+    // A molecule that is already in this client under the same name (any capitals, spacing, "&", "+" or "and") is updated, never added twice; its own brand names are kept and the new ones joined.
+    const norm = m => String(m || "").toLowerCase().replace(/&|\+/g, " and ").replace(/[^a-z0-9]+/g, " ").trim(), have = new Map(state.watches.filter(w => w.portfolio === portfolio).map(w => [norm(w.molecule), w])), seenRows = new Set(), updated = [];
     for (const row of body.rows) {
-      const given = splitNames(Array.isArray(row?.synonyms) ? row.synonyms : []), names = [row?.molecule, ...given].filter(Boolean);
-      const molecule = String(row?.molecule || "").trim().slice(0,100);
+      const typed = String(row?.molecule || "").trim().slice(0,100), existing = have.get(norm(typed));
+      if (norm(typed) && seenRows.has(norm(typed))) { skipped.push(typed + " (listed twice)"); continue; }
+      seenRows.add(norm(typed));
+      const given0 = splitNames(Array.isArray(row?.synonyms) ? row.synonyms : []), given = existing ? [...new Set([...(existing.names || []), ...given0].map(x => String(x).trim()).filter(Boolean))] : given0, names = [existing ? existing.molecule : typed, ...given].filter(Boolean);
+      const molecule = existing ? existing.molecule : typed;
+      if (existing) updated.push(molecule);
       const query = molecule && buildQuery(names, body.safetyOnly === true);
       if (query) created.push({ portfolio, molecule, query, names:given, ...(bulkOwner ? { owner:bulkOwner } : {}), ...(g.clientId ? { client:g.clientId } : {}) }); else skipped.push(molecule || "(blank)");
     }
     await write(env, data => {
       created.forEach(w => { keepOwner(data, w); commitWatch(data, w, email); });
     });
-    return json({ created:created.length, skipped });
+    return json({ created:created.length - updated.length, updated:updated.length, skipped });
   } else if (path === "/api/pull") {
     // One step: build the query for a molecule, save it as a watchlist, and import the date range.
     const valid = value => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) &&
@@ -14158,7 +14164,7 @@ document.addEventListener("submit",async event=>{
     if(route==="pmid-batch"){pullRun=result.run.id;drawProgress();extractRun(result.run.id);form.reset();message(result.run.count+" of "+result.requested+" article"+(result.requested===1?"":"s")+" added; looking for full texts."+(result.missing.length?" Not found in PubMed: "+result.missing.slice(0,10).join(", ")+(result.missing.length>10?"…":"")+".":""),result.missing.length>0);return;}
     if(route==="/host/invite"&&result.link)showLink("Invite link for "+body.email,(result.mailError?result.mailError+" ":"Email isn't configured. ")+"Send this link to them yourself. It works once and expires in 7 days.",result.link);
     if(route==="/host/change-password")form.reset();
-    message(route==="assign-molecule"?result.moved+" article"+(result.moved===1?"":"s")+" assigned.":route==="/host/invite"?(result.existing?"Profile updated.":result.emailed?"Invite emailed to "+body.email+".":"Profile saved."):route==="/host/change-password"?"Password changed.":route==="recheck-access"?"Open-access check queued for all articles.":route==="import"?"Batch imported.":route==="pull"?result.count+" articles pulled for "+(result.molecule||result.portfolio)+".":route==="watches"?result.created+" molecule watchlists saved."+(result.skipped.length?" Skipped (invalid or too long): "+result.skipped.join(", "):""):"Saved.");}
+    message(route==="assign-molecule"?result.moved+" article"+(result.moved===1?"":"s")+" assigned.":route==="/host/invite"?(result.existing?"Profile updated.":result.emailed?"Invite emailed to "+body.email+".":"Profile saved."):route==="/host/change-password"?"Password changed.":route==="recheck-access"?"Open-access check queued for all articles.":route==="import"?"Batch imported.":route==="pull"?result.count+" articles pulled for "+(result.molecule||result.portfolio)+".":route==="watches"?result.created+" added, "+(result.updated||0)+" already there and updated (not doubled)."+(result.skipped.length?" Skipped: "+result.skipped.join(", "):""):"Saved.");}
   catch(error){message(error.message,true);if(route==="review")$("dialog").close();if(route==="import"||route==="pull")await refresh().catch(()=>{});}
   finally{button.disabled=false;}
 });
