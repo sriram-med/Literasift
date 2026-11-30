@@ -963,3 +963,9 @@ Every article-count table, copy and picture (Dashboard, This Week, Search & Pull
 ## Search & Pull protection from the evidence backlog
 
 The background full-text queue now waits while a pull is running, saves one article at a time (parallel fetching, serial writing, so pulls do not hit "Concurrent update"), uses 2 lanes by default and paces PubTator through the same NCBI gate as the pulls.
+
+## Mobile width and flicker fix
+
+- **Cause of the shrunken page on phones:** the hidden "Actions" text I added to empty table headers was absolutely positioned outside its scrolling table, so on a phone the page widened to the table's full width and everything shrank to the left. Tables are now positioned containers, so it is clipped with the table.
+- Overlapping-searches panel columns no longer force a fixed width on small screens.
+- During a pull the results table is redrawn only when its content changes, keeps its sideways scroll position, and checks progress every 2.5 s instead of 1.5 s.
