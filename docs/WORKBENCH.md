@@ -991,3 +991,5 @@ The 55 USV lines add brands such as Tazloc-H, Pioz MF and Glycomet GP. Left bare
 - Routes: `/api/doc-request`, `/api/doc-requests`, `/api/doc-request-done`; the dashboard answer carries `docReq`.
 
 - **Laurus list:** Watchlists → Add molecules (Laurus client) has **Fill with the Laurus list (23)**: the 26 products of the table reduced to molecules (tablet, capsule and strength words removed, the repeated and misspelt rows merged, salts as extra names, BETAF as a brand of bictegravir + emtricitabine + tenofovir alafenamide). Same lines in `docs/laurus-molecules.txt`. Molecules already there are updated, not doubled.
+
+- **Find doubled molecules** (Watchlists → Add molecules, per client; managers): lists molecules that are the same under two spellings (citrus bioflavonoid / bioflavonoids, chlorthalidone / chlortalidone, ivy dry / leaf extract), and on confirmation merges each group into one: the other spelling and its brands become names of the kept molecule, assignments and past pulls follow it, articles stay. Route `/api/watch-duplicates` (`apply:true` to merge).

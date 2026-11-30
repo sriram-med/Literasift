@@ -74,3 +74,16 @@ test("brands with a hyphen or a code word are searched as exact phrases, so PubM
   assert.ok(term.includes('"Tazloc-H"[tiab]') && term.includes('"Pioz MF"[tiab]') && term.includes('"Glycomet GP"[tiab]'), term.slice(0, 400));
   assert.ok(!r.body.results.some(x => x.error), JSON.stringify(r.body.results.map(x => x.error)));
 });
+
+test("doubled molecules of a client are found and merged: names joined, assignments follow, articles stay", async () => {
+  const t = await makeEnv({ profiles: [{ email: MANAGER, name: "Boss", role: "manager", active: true }, { email: SCREENER, name: "Asha", role: "reviewer", portfolio: "USV", active: true }], clients: [{ id: "c1", name: "USV" }],
+    watches: [{ portfolio: "USV", molecule: "citrus bioflavonoid", query: "x", client: "c1", names: ["CVP"] }, { portfolio: "USV", molecule: "citrus bioflavonoids", query: "x", client: "c1" }, { portfolio: "USV", molecule: "telmisartan and chlortalidone", query: "x", client: "c1" }, { portfolio: "USV", molecule: "telmisartan and chlorthalidone", query: "x", client: "c1", names: ["Tazloc CT"] }, { portfolio: "USV", molecule: "aspirin", query: "x", client: "c1" }],
+    articles: { 1: { id: "1", title: "A", abstract: "x", authors: [] } }, assignments: [{ id: "a1", pmid: "1", portfolio: "USV", molecules: ["citrus bioflavonoids"], reviewer: SCREENER, status: "Pending" }] });
+  assert.equal((await t.call(SCREENER, "/api/watch-duplicates", { client: "c1" })).status, 403);
+  const dry = (await t.call(MANAGER, "/api/watch-duplicates", { client: "c1" })).body; assert.equal(dry.groups.length, 2); assert.equal((await t.state()).watches.length, 5, "a look changes nothing");
+  const r = await t.call(MANAGER, "/api/watch-duplicates", { client: "c1", apply: true }); assert.equal(r.status, 200);
+  const s = await t.state(); assert.equal(s.watches.length, 3);
+  const cb = s.watches.find(w => /citrus/.test(w.molecule)); assert.equal(cb.molecule, "citrus bioflavonoid"); assert.ok(cb.names.includes("CVP") && cb.names.includes("citrus bioflavonoids"));
+  assert.deepEqual(s.assignments[0].molecules, ["citrus bioflavonoid"]); assert.ok(s.articles["1"]);
+  const tc = s.watches.find(w => /telmisartan/.test(w.molecule)); assert.ok(tc.names.includes("Tazloc CT"), "the brand names are kept");
+});
