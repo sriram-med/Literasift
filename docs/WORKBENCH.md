@@ -972,3 +972,7 @@ The background full-text queue now waits while a pull is running, saves one arti
 
 - **USV list in one click:** Watchlists → Add molecules (for the USV client) has **Fill with the USV list (55)**; it fills the box with all 55 lines (molecule, then brands) and you press Add. Molecules already there are updated, not duplicated.
 - **No doubling:** the bulk add matches existing molecules by name ignoring capitals, spacing, "&", "+" and "and"; a match is updated (its own brand names kept, new ones joined), a name repeated in the pasted list is skipped, and the message says how many were added and how many were already there.
+
+## DE comment wording in exports
+
+A rejection by a DE is exported (Word file, lists, CSV, client pack, portal) as one sentence: **The article discusses <topic> without safety information. Hence, the article is rejected.** The topic is what the DE typed as the note; with no note it is the start of the article title. Other reasons: no individual patient ("with aggregate or study data only, without an individual patient"), no suspect product, not a drug safety report, duplicate, outside scope. A note that is already a full sentence is kept; "Other" shows the DE's own explanation; a client's own reason wording is used as the client wrote it.

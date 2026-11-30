@@ -22,7 +22,7 @@ test("portal link: shows one client's week, Word downloads, nothing for others; 
   assert.equal((await (await t.get(MANAGER, "/api/state")).json()).clients[0].portal.hash, undefined, "the hash is not sent to the browser");
   const open = (p) => worker.fetch(new Request("http://localhost" + p), t.env);
   const r = await open(made.path); assert.equal(r.status, 200); const html = await r.text();
-  assert.match(html, /Navinta/); assert.match(html, /Carmustine PK study/); assert.match(html, /Carmustine wafer infections/); assert.match(html, /No adverse event - PK only/);
+  assert.match(html, /Navinta/); assert.match(html, /Carmustine PK study/); assert.match(html, /Carmustine wafer infections/); assert.match(html, /The article discusses PK only without safety information\. Hence, the article is rejected\./);
   assert.doesNotMatch(html, /Secret Laurus article/); assert.doesNotMatch(html, /@example\.org/, "no email addresses");
   assert.match(r.headers.get("content-security-policy"), /default-src 'none'/); assert.equal(r.headers.get("cache-control"), "no-store");
   const w = await open(made.path + "/word?k=rejected"); assert.equal(w.status, 200);

@@ -2049,7 +2049,7 @@ function archivedList(state, viewer) {
   const me = viewer?.email, name = e => state.profiles.find(p => p.email === e)?.name || e || "";
   return (state.assignments || []).filter(a => a.archived && (mayAccess(state, viewer, a) || rolesIn(state, me, a.portfolio).has("qc"))).map(a => { const cid = clientIdFor(state, a);
     return { id:a.id, pmid:a.pmid, title:state.articles?.[a.pmid]?.title || "", client:(state.clients || []).find(c => c.id === cid)?.name || "No client", drug:(a.molecules || [])[0] || "", ird:irdOf(state, a),
-      de:deCommentText(a.disposition, (state.clients || []).find(c => c.id === cid)), deName:name(a.disposition?.by || a.reviewer), qcName:name(a.qc?.decidedBy), qcNote:a.qcComment?.note || a.qc?.note || "", at:a.archived.at, reason:a.archived.reason || "" }; })
+      de:deCommentText(a.disposition, (state.clients || []).find(c => c.id === cid), state.articles[a.pmid]), deName:name(a.disposition?.by || a.reviewer), qcName:name(a.qc?.decidedBy), qcNote:a.qcComment?.note || a.qc?.note || "", at:a.archived.at, reason:a.archived.reason || "" }; })
     .sort((p, q) => String(q.at).localeCompare(String(p.at))).slice(0, 2000);
 }
 // Overlapping searches: one article can be found by two searches of a client (Calcium and Calcium chloride). It is screened once either way.
@@ -4743,9 +4743,26 @@ const QC_LABEL = { pending:"Waiting for QC", approved:"QC agreed", returned:"Sen
 // Why QC sent an article back (or medical review disagreed): a short code, so disagreements can be counted and trained on.
 const QC_CODES = ["Missed adverse event", "Missed single patient (ICSR)", "Wrong rejection reason", "Wrong or missing suspect product", "Not a safety article", "Duplicate missed", "Other"];
 const EXCLUSION_REASONS_ALL = ["No individual patient (aggregate or study data only)", "No adverse event", "No suspect product", "Not a drug safety report (review, background, or editorial)", "Duplicate of another record", "Outside the client scope", "Other (explain in the note)"];
-// The DE comment as people read it: the reason and the note, or only the note when the reason is "Other".
-const deCommentText = (d, client) => { if (!d) return ""; const note = String(d.note || "").trim(), lab = { potential_icsr:"Potential ICSR", aggregate_safety:"Aggregate safety", full_text_needed:"Full text needed" }[d.value];
-  if (lab) return lab + (note ? ": " + note : ""); const reason = String(client?.reasonWords?.[d.reason] || d.reason || ""); return /^other/i.test(reason) ? (note ? "Other: " + note : "Other") : reason + (note ? " - " + note : ""); };
+// The DE comment as people read it. A rejection is written as one sentence: "The article discusses <topic> <what is missing>. Hence, the article is rejected."
+// The topic is what the DE typed as the note (a short phrase), else the start of the article title; a note that is already a full sentence is used as written.
+const REJECT_PHRASE = [[/no adverse event/i, "without safety information"], [/no individual patient/i, "with aggregate or study data only, without an individual patient"], [/no suspect product/i, "without a suspect product"],
+  [/not a drug safety report/i, "as a review, background or editorial, not as a drug safety report"], [/duplicate/i, "that is a duplicate of another record"], [/outside the client scope/i, "that is outside the client scope"]];
+function deTopic(note, article) {
+  const n = String(note || "").trim().replace(/\s+/g, " ").replace(/[.;]+$/, "");
+  if (n && n.length <= 160 && !/^other/i.test(n)) return /^[A-Z][a-z]/.test(n) ? n.charAt(0).toLowerCase() + n.slice(1) : n;
+  const t = String(article?.title || "").replace(/\s+/g, " ").replace(/^\[|\]\.?$/g, "").split(/[:?]\s/)[0].replace(/[.]+$/, "").trim().slice(0, 140);
+  return /^[A-Z][a-z]/.test(t) ? t.charAt(0).toLowerCase() + t.slice(1) : t;
+}
+const deCommentText = (d, client, article) => { if (!d) return ""; const note = String(d.note || "").trim(), lab = { potential_icsr:"Potential ICSR", aggregate_safety:"Aggregate safety", full_text_needed:"Full text needed" }[d.value];
+  if (lab) return lab + (note ? ": " + note : "");
+  const reason = String(client?.reasonWords?.[d.reason] || d.reason || "");
+  if (client?.reasonWords?.[d.reason]) return reason + (note ? " - " + note : ""); // a client's own wording is used as the client wrote it
+  if (/^the article\b/i.test(note) || /\bhence\b/i.test(note)) return /\bhence\b/i.test(note) ? note : note.replace(/[.]*$/, ".") + " Hence, the article is rejected.";
+  if (/^other/i.test(reason)) return note ? "Other: " + note : "Other";
+  const phrase = REJECT_PHRASE.find(([re]) => re.test(d.reason || ""))?.[1];
+  if (!phrase) return reason + (note ? " - " + note : ""); // a reason of the client's own keeps its own wording
+  const topic = deTopic(note, article);
+  return topic ? "The article discusses " + topic + " " + phrase + ". Hence, the article is rejected." : "The article does not report an individual case " + phrase + ". Hence, the article is rejected."; };
 // A citation for the article lists (no DOI and no link): authors, title, journal, date. The country is the one the article belongs to: the patient's country when the abstract states it, else the first author's affiliation, else the journal's.
 function articleCitation(a) { const au = (a?.authors || []).filter(Boolean), names = au.slice(0, 6).join(", ") + (au.length > 6 ? ", et al" : ""), t = String(a?.title || "").replace(/\.+$/, "");
   return [names, t, a?.journal, a?.date || a?.pubDate].filter(Boolean).map(x => String(x).trim()).join(". ") + "."; }
@@ -4790,7 +4807,7 @@ function screenedRows(state, viewer, opts = {}) {
     const canQc = qs === "pending" && a.reviewer !== me && (roles.has("qc") || a.qc.reviewer === me || pm) && (!a.qc.reviewer || a.qc.reviewer === me || pm);
     const mainMol = (a.molecules || []).length > 1 && overlapOf(state, clientIdFor(state, a)) === "once" ? primaryMolecule(a.molecules) : (a.molecules || [])[0] || "";
     rows.push({ id:a.id, pmid:a.pmid, client, molecule:mainMol, others:sameArticleElsewhere(state, a), also:(a.molecules || []).filter(m => m !== mainMol), ird, country:articleCountry(state.articles?.[a.pmid]).name, countryBasis:articleCountry(state.articles?.[a.pmid]).basis, title:state.articles?.[a.pmid]?.title || "PMID " + a.pmid, value:a.disposition.value,
-      reason:a.disposition.reason || "", note:a.disposition.note || "", deText:deCommentText(a.disposition, (state.clients || []).find(c => c.id === clientIdFor(state, a))), deBy:a.disposition.by || a.reviewer || "", deName:name(a.disposition.by || a.reviewer), deAt:a.disposition.at || "",
+      reason:a.disposition.reason || "", note:a.disposition.note || "", deText:deCommentText(a.disposition, (state.clients || []).find(c => c.id === clientIdFor(state, a)), state.articles[a.pmid]), deBy:a.disposition.by || a.reviewer || "", deName:name(a.disposition.by || a.reviewer), deAt:a.disposition.at || "",
       qc:qs, qcCode:a.qc?.code || "", qcLabel:QC_LABEL[qs] || "No QC", qcNote:a.qcComment?.note || a.qc?.note || "", qcBy:a.qcComment?.by || a.qc?.decidedBy || "", qcName:name(a.qcComment?.by || a.qc?.decidedBy), qcReviewer:a.qc?.reviewer || "", canQc,
       canDeComment:pm || a.reviewer === me || a.disposition.by === me, canQcComment:pm || ((isQc || a.qc?.reviewer === me) && a.reviewer !== me && a.disposition.by !== me),
       canMrComment:kind === "safety" && (pm || (isMr && a.reviewer !== me && a.disposition.by !== me)), mrNote:a.mrComment?.note || "", mrName:name(a.mrComment?.by), mrAt:a.mrComment?.at || "", status:a.status });
@@ -10209,7 +10226,7 @@ function fcDraw(){const d=$("fcdlg");if(!d)return;const L=fcState.list,a=L[fcSta
     (art.smpc&&art.smpc.checks&&art.smpc.checks.length?'<div class="fcsg" style="display:grid"><span style=\"font-weight:700;color:var(--fg)\">Label check (SmPC)</span>'+art.smpc.checks.slice(0,5).map(c=>'<span class="sub"><b>'+esc(c.term)+'</b>: '+esc(c.listedness==='listed'?'listed':c.listedness==='similar'?'similar wording':'not found')+(c.section?' · '+esc(c.section):'')+'</span>').join('')+'<span class="sub">'+esc(art.smpc.note||'')+'</span></div>':'')+
     (a.others&&a.others.length?'<div class="fcsg" style="background:color-mix(in srgb,var(--blue) 10%,var(--card))"><b>Same article for other clients:</b> '+a.others.map(x=>esc(x.client)+": <b>"+esc(x.decision)+"</b>"+(x.reason?" ("+esc(x.reason.split(" (")[0])+")":"")).join(" · ")+'</div>':"")+
     '<label class="sub" for="fcreason">Reason, if rejecting</label><select id="fcreason">'+reasonsFor(a.client).map(r=>'<option value="'+esc(r)+'"'+(r===reason?" selected":"")+'>'+esc(reasonLabel(a.client,r))+'</option>').join("")+'</select>'+
-    '<label class="sub" for="fcnote">Comment</label><input type="text" id="fcnote" placeholder="Optional; needed for Other">'+
+    '<label class="sub" for="fcnote">Comment</label><input type="text" id="fcnote" placeholder="Topic, e.g. postoperative mortality after sugammadex versus neostigmine (exported as: The article discusses … Hence, the article is rejected)">'+
     '<div class="fcacts"><button type="button" class="btn" data-fcact="potential_icsr">Potential ICSR <kbd>I</kbd></button><button type="button" class="btn outline" data-fcact="aggregate_safety">Safety (aggregate) <kbd>S</kbd></button><button type="button" class="btn outline" data-fcact="full_text_needed">Full text needed <kbd>F</kbd></button><button type="button" class="btn outline" data-fcact="excluded">Reject <kbd>R</kbd></button></div>'+
     '<div class="fcnav sub"><button type="button" class="linkbtn" data-fcmove="-1">&larr; Previous <kbd>K</kbd></button><button type="button" class="linkbtn" data-fcmove="1">Next <kbd>J</kbd> &rarr;</button></div><div class="sub">O open PubMed · Esc close</div></aside></div>';
 }

@@ -63,7 +63,7 @@ test("Word document: title, IRD and the DE comment highlighted yellow, with the 
     const files = readZip(await r.arrayBuffer()), doc = files.get("word/document.xml").toString("utf8");
     assert.ok(files.has("[Content_Types].xml") && files.has("_rels/.rels"));
     assert.match(doc, /Aciclovir &amp; renal &lt;failure&gt;/, "titles are escaped");
-    assert.match(doc, /IRD 2026-11-22/); assert.match(doc, /<w:highlight w:val="yellow"\/><\/w:rPr><w:t xml:space="preserve">No adverse event - Only pharmacokinetics/);
+    assert.match(doc, /IRD 2026-11-22/); assert.match(doc, /<w:highlight w:val="yellow"\/><\/w:rPr><w:t xml:space="preserve">The article discusses only pharmacokinetics without safety information. Hence, the article is rejected./);
     assert.match(doc, /Renal failure is an adverse event, please recheck/);
     if (who === MANAGER) { assert.ok(doc.indexOf("Laurus") < doc.indexOf("Navinta"), "client sections"); assert.match(doc, /Levetiracetam review/); }
     else assert.doesNotMatch(doc, /Levetiracetam review/, "other clients' articles stay out");
@@ -113,7 +113,7 @@ test("DE sends the rejected list to QC as a Word document; QC comments under eac
   const r = await t.raw(SCREENER, "/api/screened-docx", { doc: sent.doc.id });
   const doc = readZip(await r.arrayBuffer()).get("word/document.xml").toString("utf8");
   assert.match(doc, /Sent to QC by Asha/); assert.match(doc, /QC done by Quinn/);
-  const de = doc.indexOf("No adverse event - PK only"), qc = doc.indexOf("Agree, PK study with no AE");
+  const de = doc.indexOf("The article discusses PK only without safety information. Hence, the article is rejected."), qc = doc.indexOf("Agree, PK study with no AE");
   assert.ok(de > 0 && qc > de, "QC comment comes right after the DE comment"); assert.doesNotMatch(doc, /Levetiracetam review/);
   assert.equal((await t.call(SCREENER, "/api/screened-docs", {})).body.docs[0].status, "reviewed");
 });
@@ -257,6 +257,13 @@ test("client pack: one ZIP with both Word files, the article list, the counts pi
   assert.match(summary, /1 rejected, 1 safety present, 0 need full text, 0 without a screening decision/);
   assert.match(summary, /Rejected articles: 1 \(QC agreed: 0, waiting for QC: 1/); assert.match(summary, /Safety present articles: 1/);
   const rej = readZip(z.get(names.find(n => n.endsWith("_rejected.docx")))).get("word/document.xml").toString("utf8");
-  assert.match(rej, /No adverse event - PK only/); assert.doesNotMatch(rej, /Levetiracetam/, "only this client");
+  assert.match(rej, /The article discusses PK only without safety information\. Hence, the article is rejected\./); assert.doesNotMatch(rej, /Levetiracetam/, "only this client");
   assert.equal((await t.call(MANAGER, "/api/client-pack", { client: "nope", from: "2026-11-15", to: "2026-11-28" })).status, 400);
+});
+
+test("DE comment export reads as one sentence: the article discusses the topic without safety information, hence rejected", async () => {
+  const t = await makeEnv(team());
+  await t.call(SCREENER, "/api/disposition", { id: "a1", value: "excluded", reason: "No adverse event", note: "postoperative mortality after sugammadex versus neostigmine" });
+  const row = (await t.call(MANAGER, "/api/screened", { kind: "rejected" })).body.rows.find(r => r.reason === "No adverse event");
+  assert.equal(row.deText, "The article discusses postoperative mortality after sugammadex versus neostigmine without safety information. Hence, the article is rejected.");
 });
