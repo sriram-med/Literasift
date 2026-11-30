@@ -1034,3 +1034,7 @@ Explored with the 55 USV and 8 Square alert e-mails of the week 22 to 28 Nov (`S
 - After a paste, the result card shows **Filed by molecule** with the counts and the PMIDs that matched none.
 - **Sort unsorted articles by molecule** (Search & Pull → One-off search → PMID list; type the client first): does the same for the articles of the client that were pasted earlier and have no molecule; it shows the counts per molecule before it changes anything. Route `/api/assign-molecules`.
 - Apply the alert searches (USV) **before** sorting, so the molecules with a custom search are judged by it.
+
+## A partial window (Invengene sugammadex)
+
+A window stays **partial** when PubMed's count is higher than what could be stored. One cause: a record whose summary has **no title** (a reply, correction or an ahead-of-print item) was counted as "missing" on every retry. Such a PMID is now read from its full EFetch record (title, journal, year; the XML is kept as evidence; the article is marked `titleFromRecord`), so the window reconciles. A PMID that has no record anywhere is still missing and stays visible as a gap, listed in the row under **Missing**. After updating, press **Retry missing PMIDs** on the row.

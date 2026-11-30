@@ -537,6 +537,22 @@ async function fetchCitations(env, ids) {
       if (raw[id]) xml[id] = raw[id]; else articles[id].citationXmlStatus = details.__error ? "Failed: " + details.__error.slice(0, 120) : "Missing from the EFetch response";
     }
   }
+  // A PMID the summary service does not describe (it answers without a title, or leaves it out) is read from the full record instead: its title, journal and date come from the
+  // EFetch XML, which is stored as evidence as usual. A PMID with no record anywhere stays missing and visible as a gap.
+  for (let off = 0; off < missing.length;) {
+    const group = missing.slice(off, off + 50), raw = {};
+    let details = {};
+    try { details = await withRetry(env, () => fetchPubmedDetails(env, group, raw), { tries:3 }); } catch { off += 50; continue; }
+    for (const id of group) {
+      const x = raw[id]; if (!x) continue;
+      const tag = name => (new RegExp("<" + name + "[^>]*>([\\s\\S]*?)</" + name + ">").exec(x) || [])[1]?.replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim() || "";
+      const year = tag("Year"), title = tag("ArticleTitle") || tag("BookTitle") || tag("VernacularTitle") || "(no title in PubMed)";
+      articles[id] = { id, source:"PubMed", title, journal:tag("Title"), date:year, doi:"", pmcid:"", url:"https://pubmed.ncbi.nlm.nih.gov/" + id + "/", titleFromRecord:true, ...(details[id] || {}), abstractSource:details[id]?.abstract ? "PubMed" : "", abstractCheckedAt:new Date().toISOString() };
+      xml[id] = x;
+    }
+    for (const id of group.filter(id => articles[id])) missing.splice(missing.indexOf(id), 1);
+    off += group.filter(id => !articles[id]).length; // a PMID with no record anywhere stays missing, so the gap stays visible
+  }
   return { articles, missing, xml, unavailable };
 }
 // One-off, idempotent: gives legacy citation XML a hash and a proper evidence record without moving the file.

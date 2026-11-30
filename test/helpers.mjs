@@ -12,7 +12,7 @@ export const pubmedXml = (pmid, { title = "Case " + pmid, abstract = "A case.", 
 // records: [{ pmid, date: "YYYY-MM-DD", title?, abstract?, authors? }]. Options inject failures by window start date.
 export function fakeNcbi(records, options = {}) {
   const calls = [], fails = new Map(Object.entries(options.failWindows || {}));   // "from" -> remaining failures
-  const dropDetails = new Set(options.dropDetails || []), dropSummary = new Set(options.dropSummary || []), cap = options.cap || 9999;
+  const dropDetails = new Set(options.dropDetails || []), dropSummary = new Set(options.dropSummary || []), noTitle = new Set(options.noTitle || []), cap = options.cap || 9999;
   const handler = async url => {
     const u = new URL(String(url)); calls.push(u.pathname.split("/").pop() + " " + (u.searchParams.get("term") || u.searchParams.get("id") || ""));
     const op = u.pathname.split("/").pop();
@@ -25,11 +25,11 @@ export function fakeNcbi(records, options = {}) {
     }
     if (op === "esummary.fcgi") {
       const result = { uids: [] };
-      for (const id of (u.searchParams.get("id") || "").split(",")) { const r = records.find(x => x.pmid === id); if (r && !dropSummary.has(id)) result[id] = { title: r.title || "Case " + id, fulljournalname: "J Test", pubdate: r.date, articleids: [{ idtype: "doi", value: "10.1234/" + id }], pubtype: [] }; }
+      for (const id of (u.searchParams.get("id") || "").split(",")) { const r = records.find(x => x.pmid === id); if (r && !dropSummary.has(id)) result[id] = { title: noTitle.has(id) ? "" : r.title || "Case " + id, fulljournalname: "J Test", pubdate: r.date, articleids: [{ idtype: "doi", value: "10.1234/" + id }], pubtype: [] }; }
       return new Response(JSON.stringify({ result }), { status: 200 });
     }
     if (op === "efetch.fcgi") {
-      const ids = (u.searchParams.get("id") || "").split(",").filter(id => !dropDetails.has(id));
+      const ids = (u.searchParams.get("id") || "").split(",").filter(id => !dropDetails.has(id) && !dropSummary.has(id));
       return new Response("<?xml version=\"1.0\"?><PubmedArticleSet>" + ids.map(id => { const r = records.find(x => x.pmid === id); return r ? pubmedXml(id, r) : ""; }).join("") + "</PubmedArticleSet>", { status: 200 });
     }
     return new Response("", { status: 404 });

@@ -183,3 +183,13 @@ test("pasted PMIDs are filed molecule by molecule: from the text, with the alert
   const r = await withFetch(async (url, init) => { const res = await ncbi.handler(url, init); return res; }, () => t.call(MANAGER, "/api/pmid-batch", { client: "c1", text: "40000020" }));
   assert.equal(r.status, 200, JSON.stringify(r.body)); assert.ok(Array.isArray(r.body.unsorted) || r.body.byMolecule, "the answer says how the articles were filed"); void art2;
 });
+
+test("a PMID whose summary has no title is stored from its full record, so the window reconciles instead of staying partial", async () => {
+  const { fakeNcbi } = await import("./helpers.mjs");
+  const day = n => new Date(Date.now() + 5.5 * 3600000 - n * 864e5).toISOString().slice(0, 10);
+  const t = await makeEnv({ profiles: [{ email: MANAGER, name: "Boss", role: "manager", active: true }], clients: [{ id: "c2", name: "Invengene" }], watches: [{ portfolio: "Invengene", molecule: "sugammadex", query: "x", client: "c2" }] });
+  const ncbi = fakeNcbi([{ pmid: "40000201", date: day(2), title: "Sugammadex with a normal summary" }, { pmid: "40000202", date: day(3), title: "Reply to the editor" }, { pmid: "40000203", date: day(4), title: "Sugammadex and neostigmine" }], { noTitle: ["40000202"] });
+  const r = await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/pull-client", { client: "c2", from: day(8), to: day(0), dateField: "crdt" }));
+  assert.equal(r.status, 200, JSON.stringify(r.body)); const row = r.body.results[0]; assert.equal(row.complete, true, JSON.stringify(row)); assert.equal(row.retrieved, 3);
+  const s = await t.state(); assert.equal(s.assignments.filter(a => a.portfolio === "Invengene").length, 3); assert.ok(s.articles["40000202"].title, "stored with the title of its full record"); assert.equal(s.articles["40000202"].titleFromRecord, true);
+});
