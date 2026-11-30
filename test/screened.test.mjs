@@ -267,3 +267,28 @@ test("DE comment export reads as one sentence: the article discusses the topic w
   const row = (await t.call(MANAGER, "/api/screened", { kind: "rejected" })).body.rows.find(r => r.reason === "No adverse event");
   assert.equal(row.deText, "The article discusses postoperative mortality after sugammadex versus neostigmine without safety information. Hence, the article is rejected.");
 });
+
+test("full text and translation requests: all three workflows, notification, dashboard count, list, Word file", async () => {
+  const t = await makeEnv(team());
+  await t.call(MANAGER, "/api/membership-save", { email: QC, portfolio: "Navinta", role: "qc" });
+  // screening: the DE marks Full text needed (a request is raised by itself) and asks for a translation
+  assert.equal((await t.call(SCREENER, "/api/disposition", { id: "a2", value: "full_text_needed", note: "abstract is not enough" })).status, 200);
+  assert.equal((await t.call(SCREENER, "/api/doc-request", { assignmentId: "a1", kind: "translation", note: "Chinese article" })).status, 200);
+  assert.equal((await t.call(SCREENER, "/api/doc-request", { assignmentId: "a1", kind: "translation" })).body.existing, true, "no duplicate open request");
+  // QC and medical review: put the third article in each stage in turn
+  await t.call(SCREENER, "/api/disposition", { id: "a1", value: "excluded", reason: "No adverse event" });
+  assert.equal((await t.call(QC, "/api/doc-request", { assignmentId: "a1", kind: "fulltext", note: "check the full text" })).status, 200);
+  const s = await t.state(); s.assignments.find(x => x.id === "a3").stage = "medical_review"; await t.BUCKET.put("bench.json", JSON.stringify(s));
+  assert.equal((await t.call(MANAGER, "/api/doc-request", { assignmentId: "a3", kind: "translation", note: "German" })).status, 200);
+  assert.equal((await t.call(SCREENER2, "/api/doc-request", { assignmentId: "a1", kind: "fulltext" })).status, 403, "someone with no access cannot request");
+  const dash = async wf => (await t.call(MANAGER, "/api/dashboard", { workflow: wf })).body.docReq;
+  assert.deepEqual(await dash("screening"), { fulltext: 1, translation: 1 }); assert.deepEqual(await dash("qc"), { fulltext: 1, translation: 0 }); assert.deepEqual(await dash("medical"), { fulltext: 0, translation: 1 });
+  const list = (await t.call(MANAGER, "/api/doc-requests", { workflow: "screening" })).body;
+  assert.equal(list.rows.length, 2); const tr = list.rows.find(r => r.kind === "translation"); assert.equal(tr.byName, "Asha"); assert.equal(tr.ird, "2026-11-22"); assert.equal(tr.note, "Chinese article"); assert.equal(list.counts.fulltext, 1);
+  const notes = (await t.call(MANAGER, "/api/notifications", {})).body; assert.ok(JSON.stringify(notes).includes("Translation requested by Asha"), "the manager is notified");
+  const wr = await t.raw(MANAGER, "/api/screened-docx", { kind: "rejected" }), doc = readZip(await wr.arrayBuffer()).get("word/document.xml").toString("utf8");
+  assert.match(doc, /Full texts required:[\s\S]*Translations required:/); assert.match(doc, /Translation required/); assert.match(doc, /requested by Asha, IRD 2026-11-22 - Chinese article/);
+  await t.call(MANAGER, "/api/doc-request-done", { id: tr.id });
+  assert.deepEqual(await dash("screening"), { fulltext: 1, translation: 0 }, "closed requests leave the count");
+  assert.equal((await t.call(SCREENER2, "/api/doc-request-done", { id: list.rows[0].id })).status, 403);
+});

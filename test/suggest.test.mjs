@@ -22,7 +22,7 @@ test("reject the ticked with their suggested reasons; others are skipped; the no
   const r = (await t.call(SCREENER, "/api/disposition-bulk", { ids: ["a1", "a2"], useSuggested: true })).body;
   assert.equal(r.done, 1); assert.equal(r.skipped[0].why, "no suggested rejection");
   const a1 = (await t.state()).assignments.find(a => a.id === "a1");
-  assert.equal(a1.disposition.reason, "No individual patient (aggregate or study data only)"); assert.match(a1.disposition.note, /suggested: Animal or laboratory study; confirmed by the DE/);
+  assert.equal(a1.disposition.reason, "No individual patient (aggregate or study data only)"); assert.match(a1.disposition.note, /suggested: Animal or laboratory study/); assert.doesNotMatch(a1.disposition.note, /confirmed by the DE/);
   assert.equal((await t.state()).assignments.find(a => a.id === "a2").disposition, undefined, "the ICSR suggestion is never applied in bulk");
 });
 

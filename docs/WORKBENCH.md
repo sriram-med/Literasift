@@ -980,3 +980,12 @@ A rejection by a DE is exported (Word file, lists, CSV, client pack, portal) as 
 ## Brand names no longer make pulls fail
 
 The 55 USV lines add brands such as Tazloc-H, Pioz MF and Glycomet GP. Left bare, PubMed split them and dropped words, so the safety check refused the whole molecule ("PubMed could not read part of ..."). Brand-like added names (a hyphen, a digit or a short code word) are now searched as exact phrases in title and abstract; the molecule's own name and ordinary salt names (atorvastatin calcium) are still given to PubMed unquoted for its term mapping.
+
+## Requests for full texts and translations (all three workflows)
+
+- **Ask:** in the screening card and in the article dialog of every workflow (screening, QC, medical review) there are **Request full text** and **Request translation** buttons with an optional reason (for example the language). Choosing "Full text needed" as the screening decision raises the full-text request by itself.
+- **Recorded:** who asked, which workflow, the article, client and molecule, the **IRD**, the reason and the time. A second open request for the same article and kind is not added.
+- **Notification:** every manager gets a bell notification ("Translation requested by Asha").
+- **Dashboard:** each workflow's dashboard shows **Full texts required** and **Translations required** with counts; clicking opens the list (article, client and molecule, requested by with workflow and time, IRD, why) with **Mark done** (manager or the person who asked). A full-text request closes by itself once the full text is stored.
+- **Word export:** a line "Full texts required: n   Translations required: m" at the top, and under an article's DE comment "Full text required / Translation required: requested by X, IRD ... - reason". The phrase "confirmed by the DE" is no longer written (old saved notes are cleaned at export).
+- Routes: `/api/doc-request`, `/api/doc-requests`, `/api/doc-request-done`; the dashboard answer carries `docReq`.
