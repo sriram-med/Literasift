@@ -2210,8 +2210,9 @@ async function enrichMetadata(env, article, coreOnce) {
   return fields;
 }
 // PubTator3 (NCBI): text-mined diseases and chemicals per article, used for highlighting and screening context.
-async function fetchEntities(article) {
+async function fetchEntities(article, env = {}) {
   const url = "https://www.ncbi.nlm.nih.gov/research/pubtator3-api/publications/export/biocjson?pmids=" + encodeURIComponent(article.id);
+  await ncbiThrottle(env); // PubTator is NCBI too: it shares the pacing gate with the pulls
   const response = await fetch(url, { signal:AbortSignal.timeout(20000) });
   if (response.status === 404) return { entitiesCheckedAt:new Date().toISOString() };
   if (!response.ok) throw new Error("PubTator returned HTTP " + response.status);
@@ -4898,11 +4899,16 @@ async function captureScreenshot(env, article) {
   return { status:{ screenshotKey:key, screenshotStatus:"Captured", screenshotKind:"pubmed_page", screenshotAt:at }, evidence:{ status:"captured", kind:"pubmed_page", key, sha256:await sha256Hex(image), bytes:image.byteLength, at, verified:true } };
 }
 // Full texts and screenshots take far longer than the citations themselves. On the host (DEFER_EVIDENCE=1) a pull returns as soon as every citation is in and the evidence is gathered right behind it, and again on every scheduler tick, so nothing is lost; elsewhere it is awaited.
+// Evidence lanes fetch in parallel but save one at a time, so they never pile up conflicting writes of the data file.
+let evidenceChain = Promise.resolve();
+const evidenceWriteLock = fn => { const run = evidenceChain.then(fn, fn); evidenceChain = run.catch(() => {}); return run; };
 function settleEvidence(env, ids) {
   if (env.DEFER_EVIDENCE === "1") { Promise.resolve().then(() => collectEvidence(env, ids)).catch(() => {}); return Promise.resolve(null); }
   return collectEvidence(env, ids);
 }
 async function collectEvidence(baseEnv, ids) {
+  // The background backlog never competes with a pull for NCBI's rate limit or for the data file: while a pull runs, it waits (a named batch still runs).
+  if (!ids && [...pullJobs.values()].some(j => j.state === "running")) return { processed:0, queued:1, paused:true };
   const {state} = await load(baseEnv);
   const env = withSettings(baseEnv, state);
   const ime = await loadIme(baseEnv), promotions = state.settings?.imePromotions || [];
@@ -4957,7 +4963,7 @@ async function collectEvidence(baseEnv, ids) {
       catch (error) { status.linksError = error.message; }
     }
     if (needsEntities(article)) {
-      try { Object.assign(status,await fetchEntities(article)); }
+      try { Object.assign(status,await fetchEntities(article,env)); }
       catch (error) { status.entitiesError = error.message; }
     }
     if (needsFullText(article)) {
@@ -5016,9 +5022,9 @@ async function collectEvidence(baseEnv, ids) {
     delete status._text;
     Object.assign(status, applyDetection({ ...article, ...status }, moleculesOf(article.id), ime, promotions, capturedText));
     const evidencePatch = status.evidencePatch; delete status.evidencePatch;
-    await write(env, data => { const target = data.articles[article.id]; if (!target) return; Object.assign(target, status); if (evidencePatch) target.evidence = { ...(target.evidence || {}), ...evidencePatch }; });
+    await evidenceWriteLock(() => write(env, data => { const target = data.articles[article.id]; if (!target) return; Object.assign(target, status); if (evidencePatch) target.evidence = { ...(target.evidence || {}), ...evidencePatch }; }));
   };
-  { const queue = pending.slice(), lanes = Math.max(1, Math.min(6, Number(env.EVIDENCE_LANES || 4)));
+  { const queue = pending.slice(), lanes = Math.max(1, Math.min(6, Number(env.EVIDENCE_LANES || 2)));
     await Promise.all(Array.from({ length:Math.min(lanes, queue.length) }, async () => { while (queue.length) { const next = queue.shift(); try { await processOne(next); } catch { /* the article stays queued for the next pass */ } } })); }
   if (state.assignments.some(a => !a.reviewer)) await write(env, data => data.assignments.filter(a => !a.reviewer).forEach(a => allocate(data, a)));
   if (state.settings?.autoIcsr !== false) {

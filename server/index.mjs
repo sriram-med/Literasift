@@ -354,6 +354,7 @@ async function drainEvidence() {
       const response = await worker.fetch(new Request("http://localhost/api/evidence", { method: "POST", headers: { Authorization: "Bearer " + runToken }, body: "{}" }), env);
       if (!response.ok) break;
       const r = await response.json();
+      if (r.paused) break;
       if (!r.queued || r.queued >= previous && !r.processed) break;
       previous = r.queued;
     }

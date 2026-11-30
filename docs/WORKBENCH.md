@@ -959,3 +959,7 @@ Every article-count table, copy and picture (Dashboard, This Week, Search & Pull
 - **Automatic SmPC check:** for every article the system thinks is a valid case (suggested potential ICSR with a detected event) the background queue looks the product up (FDA label through openFDA, cached 30 days; the EU SmPC section 4.8 must still be confirmed) and records, per event, listed / similar wording / not found, with the section and the quoted sentence. `SMPC_AUTO=0` turns it off.
 - **Library counts** (articles, full texts) now come from the library entries themselves, so they no longer depend on which articles an account happens to have loaded.
 - **Slow full text:** the background pass now handles 12 articles at a time (see the earlier note); the actual ceiling is open access: most paywalled articles cannot be fetched and need the full text attached by hand.
+
+## Search & Pull protection from the evidence backlog
+
+The background full-text queue now waits while a pull is running, saves one article at a time (parallel fetching, serial writing, so pulls do not hit "Concurrent update"), uses 2 lanes by default and paces PubTator through the same NCBI gate as the pulls.
