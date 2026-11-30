@@ -1016,3 +1016,9 @@ Explored with the 55 USV and 8 Square alert e-mails of the week 22 to 28 Nov (`S
 ## PMID pulls never add an article twice
 
 `importPmidList` (Pull from an alert e-mail, Add PMIDs, missed-window pulls, replace-old-with-these) now: skips repeated PMIDs in the list; does **not** fetch, rewrite or re-date an article the app already holds (its pull date, query, events and files stay exactly as they were); only links a held article to the client and molecule when it is not linked yet (never a second assignment); and reports "N new, M already in the app" instead of counting every PMID as added.
+
+## Pasted PMIDs go to the chosen client
+
+- **Cause of "No client":** an article's client was worked out from a saved molecule, and PMIDs pasted without a molecule had none. The client is now also stored on the article's assignment and, failing that, read from the client whose name the assignment's group carries.
+- An article already waiting under **No client** (not yet worked on) is **moved** to the client, not added a second time.
+- **326 of 350:** a PMID PubMed's batch answer did not describe is now asked for again in groups of 10 before it is called "not found". After a paste a card lists the counts (new, moved from No client, already in the client, not found of N pasted) and the actual PMIDs of each group in copyable boxes, so the difference can be checked against the list.

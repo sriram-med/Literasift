@@ -147,3 +147,16 @@ test("a PMID pull never adds an article the app already holds: no refetch, no ne
   assert.deepEqual(s.articles["40000001"], old, "the held article is untouched: same date, query, events");
   assert.ok(!ncbi.calls.some(c => /40000001/.test(decodeURIComponent(c)) && /esummary/.test(c)), "the held article is not fetched again");
 });
+
+test("pasted PMIDs belong to the chosen client at once (no molecule needed); articles waiting under No client are moved, not doubled", async () => {
+  const { fakeNcbi } = await import("./helpers.mjs");
+  const t = await makeEnv({ profiles: [{ email: MANAGER, name: "Boss", role: "manager", active: true }], clients: [{ id: "c1", name: "USV" }], watches: [{ portfolio: "USV", molecule: "calcium", query: "x", client: "c1" }],
+    articles: { 40000001: { id: "40000001", title: "Waiting", abstract: "x", authors: [] } }, assignments: [{ id: "a1", pmid: "40000001", portfolio: "No client", molecules: [], status: "Pending" }] });
+  const ncbi = fakeNcbi([{ pmid: "40000002", date: "2026-11-27" }, { pmid: "40000003", date: "2026-11-27" }]);
+  const r = await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/pmid-batch", { client: "c1", text: "40000001\n40000002\n40000003\n40000099" }));
+  assert.equal(r.status, 200, JSON.stringify(r.body)); assert.equal(r.body.added, 2); assert.equal(r.body.moved, 1); assert.deepEqual(r.body.missing, ["40000099"]);
+  const s = await t.state(); assert.equal(s.assignments.length, 3, "three articles, one assignment each");
+  const state = (await t.get(MANAGER, "/api/state").then(x => x.json()));
+  for (const a of state.assignments) assert.equal(a.client, "c1", "every pasted article is under the client: " + a.pmid);
+  assert.ok(s.assignments.every(a => a.portfolio === "USV"));
+});

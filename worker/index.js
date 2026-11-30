@@ -352,7 +352,7 @@ function parsePmidList(text) {
   }
   return out;
 }
-async function importPmidList(env, list, portfolio, molecule, windowTo = "") {
+async function importPmidList(env, list, portfolio, molecule, windowTo = "", clientId = "") {
   env = withSettings(env, (await load(env)).state);
   // An article the app already holds is never fetched, rewritten or re-dated: it is only linked to this client (and molecule) when it is not yet. Only the PMIDs the app has never seen are new.
   const have = new Set(Object.keys((await load(env)).state.articles)), seen = new Set(), unique = [];
@@ -370,26 +370,39 @@ async function importPmidList(env, list, portfolio, molecule, windowTo = "") {
       articles[pmid] = { id:pmid, source:"PubMed", title:citation.title, journal:citation.fulljournalname, date:citation.pubdate, doi:citation.articleids?.find(a => a.idtype === "doi")?.value || "",
         pmcid:citation.articleids?.find(a => a.idtype === "pmc")?.value || "", pubmedRetracted:(citation.pubtype || []).includes("Retracted Publication"), url:"https://pubmed.ncbi.nlm.nih.gov/" + pmid + "/", ...(name ? { batchName:name } : {}) };
     }
+    // A PMID the batch answer did not describe is asked for again in small groups, so a busy moment does not drop it.
+    const retry = chunk.filter(x => !found.includes(x.pmid));
+    for (let r0 = 0; r0 < retry.length; r0 += 10) {
+      const part = retry.slice(r0, r0 + 10);
+      try { const { result: again } = await pubmed(env, "esummary", { id:part.map(x => x.pmid).join(","), retmode:"json" });
+        for (const { pmid, name } of part) { const citation = again?.[pmid]; if (!citation?.title) continue; const i = missing.indexOf(pmid); if (i >= 0) missing.splice(i, 1); found.push(pmid);
+          articles[pmid] = { id:pmid, source:"PubMed", title:citation.title, journal:citation.fulljournalname, date:citation.pubdate, doi:citation.articleids?.find(a => a.idtype === "doi")?.value || "", pmcid:citation.articleids?.find(a => a.idtype === "pmc")?.value || "", pubmedRetracted:(citation.pubtype || []).includes("Retracted Publication"), url:"https://pubmed.ncbi.nlm.nih.gov/" + pmid + "/", ...(name ? { batchName:name } : {}) }; }
+      } catch { /* stays missing */ }
+    }
     const details = found.length ? await fetchPubmedDetails(env, found).catch(() => ({})) : {};
     for (const id of found) if (details[id]) Object.assign(articles[id], details[id], { abstractSource:details[id].abstract ? "PubMed" : "", abstractCheckedAt:new Date().toISOString() });
   }
-  const today = day(), newIds = Object.keys(articles), ids = [...heldIds, ...newIds];
+  const today = day(), newIds = Object.keys(articles), ids = [...heldIds, ...newIds], moved = [];
   const run = await write(env, state => {
+    moved.length = 0;
     for (const [id, article] of Object.entries(articles)) if (!state.articles[id]) state.articles[id] = { ...article, pullQuery:"PMID list (" + list.length + ")", pullRange:today, pullAt:new Date().toISOString() };
     const made = { id:crypto.randomUUID(), source:"PubMed", portfolio, molecule, from:today, to:today, count:ids.length, ids, newCount:newIds.length, heldCount:heldIds.length, time:new Date().toISOString(), query:"PMID list (" + list.length + " requested)", status:"Imported" };
     state.runs.unshift(made);
     for (const id of ids) {
       if (!state.articles[id]) continue;
       const existing = state.assignments.find(a => a.pmid === id && a.portfolio === portfolio);
-      if (existing) { if (molecule && !(existing.molecules || []).includes(molecule)) (existing.molecules ||= []).push(molecule); continue; }
-      const item = { id:crypto.randomUUID(), pmid:id, portfolio, molecules:molecule ? [molecule] : [], reviewer:"", status:"Pending" };
+      if (existing) { if (molecule && !(existing.molecules || []).includes(molecule)) (existing.molecules ||= []).push(molecule); if (clientId && !existing.client) existing.client = clientId; continue; }
+      // An article that sits under "No client" and has not been worked on is moved to the client instead of being added a second time.
+      const orphan = portfolio !== NO_CLIENT && state.assignments.find(a => a.pmid === id && a.portfolio === NO_CLIENT && !a.disposition && !a.qc);
+      if (orphan) { orphan.portfolio = portfolio; if (clientId) orphan.client = clientId; if (molecule && !(orphan.molecules || []).includes(molecule)) (orphan.molecules ||= []).push(molecule); moved.push(id); continue; }
+      const item = { id:crypto.randomUUID(), pmid:id, portfolio, ...(clientId ? { client:clientId } : {}), molecules:molecule ? [molecule] : [], reviewer:"", status:"Pending" };
       const rIrd = receiptIrd(state, portfolio, molecule || "", windowTo); if (rIrd) item.ird = rIrd;
       allocate(state, item);
       state.assignments.push(item);
     }
     return made;
   });
-  return { run, missing, added:newIds, existing:heldIds };
+  return { run, missing, added:newIds, existing:heldIds, moved };
 }
 // ---- Roles and access. Roles are scoped to a portfolio: manager, screener, medical reviewer and QC. A profile with the old "reviewer" role is a screener (for its portfolio, or all).
 // The same checks apply to the interface, the API, evidence downloads and exports. ----
@@ -2048,7 +2061,7 @@ function buildQuery(names, safetyOnly) {
 }
 const keepOwner = (data, watch) => { const old = data.watches.find(w => watchKey(w) === watchKey(watch)); if (old?.owner && !watch.owner) watch.owner = old.owner; if (old?.client && !watch.client) watch.client = old.client; };
 // A client groups molecules. The link lives on the watchlist, so every article pulled for the molecule inherits it.
-const clientIdFor = (state, a) => { const mol = (a.molecules || [])[0] || ""; const w = state.watches.find(x => x.portfolio === a.portfolio && (x.molecule || "") === mol) || state.watches.find(x => x.portfolio === a.portfolio && x.molecule && (a.molecules || []).includes(x.molecule)) || state.watches.find(x => x.portfolio === a.portfolio && !x.molecule); return w?.client || ""; };
+const clientIdFor = (state, a) => { const mol = (a.molecules || [])[0] || ""; const w = state.watches.find(x => x.portfolio === a.portfolio && (x.molecule || "") === mol) || state.watches.find(x => x.portfolio === a.portfolio && x.molecule && (a.molecules || []).includes(x.molecule)) || state.watches.find(x => x.portfolio === a.portfolio && !x.molecule); if (w?.client) return w.client; const byId = a.client && (state.clients || []).some(c => c.id === a.client) ? a.client : ""; return byId || (state.clients || []).find(c => c.name === a.portfolio)?.id || state.watches.find(x => x.portfolio === a.portfolio && x.client)?.client || ""; };
 // The same article pulled for several clients: what the other clients' copies were decided as, so the decisions can stay consistent.
 const DECISION_WORD = { excluded:"Rejected", potential_icsr:"Potential ICSR", aggregate_safety:"Safety (aggregate)", full_text_needed:"Full text needed" };
 function sameArticleElsewhere(state, a, byPmid) {
@@ -6640,7 +6653,7 @@ async function apiCore(request, env, path) {
       const ids = uniq((Array.isArray(body.pmids) ? body.pmids : []).map(String).filter(x => /^\d{5,9}$/.test(x))).slice(0, 1000);
       const have = new Set(state.assignments.filter(a => samePf(w, a.portfolio) && (a.molecules || []).includes(w.molecule)).map(a => a.pmid)), fresh = ids.filter(id => !have.has(id));
       if (!fresh.length) return json({ ok:true, added:0, note:"The app already holds all of them." });
-      const got = await importPmidList(env, fresh.map(pmid => ({ pmid })), w.portfolio, w.molecule, isDate(body.sent) ? addDays(body.sent, -1) : "");
+      const got = await importPmidList(env, fresh.map(pmid => ({ pmid })), w.portfolio, w.molecule, isDate(body.sent) ? addDays(body.sent, -1) : "", w.client || "");
       if (viewer.role !== "manager") await write(env, d => { for (const a of d.assignments) if (a.portfolio === w.portfolio && fresh.includes(a.pmid) && !a.reviewer) { a.reviewer = email; a.pulledBy = email; } });
       await audit(env, { by:email, action:"alert_email.pull", target:w.portfolio + " · " + w.molecule, detail:{ asked:fresh.length, added:got.added.length, alreadyInApp:got.existing.length } });
       return json({ ok:true, added:got.added.length, asked:fresh.length, alreadyInApp:got.existing.length });
@@ -6672,7 +6685,7 @@ async function apiCore(request, env, path) {
         for (const run of data.runs || []) if (run.portfolio === w.portfolio && run.molecule === w.molecule) { run.ids = (run.ids || []).filter(id => keepSet.has(id) && !gone.has(id)); run.count = run.ids.length; }
       });
       let added = 0;
-      if (toAdd.length) { const got = await importPmidList(env, toAdd.map(pmid => ({ pmid })), w.portfolio, w.molecule, ""); added = got.added.length; }
+      if (toAdd.length) { const got = await importPmidList(env, toAdd.map(pmid => ({ pmid })), w.portfolio, w.molecule, "", w.client || ""); added = got.added.length; }
       await audit(env, { by:email, action:"molecule.replace", target:w.portfolio + " · " + w.molecule, detail:{ reason, kept:heldKeep.size, removed:removable.length, articlesDeleted:doomedArticles.length, added, protected:protectedIds.length, files:files.size } });
       return json({ ok:true, ...preview, added });
     }
@@ -6750,7 +6763,7 @@ async function apiCore(request, env, path) {
     if (path === "/api/missed-dismiss") { await write(env, d => { d.missedAlerts = (d.missedAlerts || []).filter(a => a.id !== x.id); }); await audit(env, { by:email, action:"missed.dismiss", target:x.molecule, detail:{ pmids:x.pmids.length, reason:String(body.reason || "").slice(0, 200) } }); return json({ ok:true }); }
     const [pf, mol] = x.watch.split("|").map(decodeURIComponent), w = state.watches.find(y => y.portfolio === pf && y.molecule === mol);
     if (!w) return json({ error:"The molecule no longer exists." }, 404);
-    const got = await importPmidList(env, x.pmids.map(pmid => ({ pmid })), w.portfolio, w.molecule, x.to);
+    const got = await importPmidList(env, x.pmids.map(pmid => ({ pmid })), w.portfolio, w.molecule, x.to, w.client || "");
     await write(env, d => { d.missedAlerts = (d.missedAlerts || []).filter(a => a.id !== x.id); if (!mgr) for (const a of d.assignments) if (a.portfolio === w.portfolio && x.pmids.includes(a.pmid) && !a.reviewer) { a.reviewer = email; a.pulledBy = email; } });
     await audit(env, { by:email, action:"missed.pull", target:w.portfolio + " · " + w.molecule, detail:{ asked:x.pmids.length, added:got.added.length } });
     return json({ ok:true, added:got.added.length, alreadyThere:got.existing.length });
@@ -7519,12 +7532,12 @@ async function apiCore(request, env, path) {
             const cur = (await load(env)).state, have = new Set([...(run.ids || []), ...cur.assignments.filter(a => samePf(w, a.portfolio) && (a.molecules || []).includes(w.molecule) && cur.articles[a.pmid]).map(a => a.pmid)]);
             const extra = uniq((ar?.idlist || []).map(String)).filter(id => /^\d+$/.test(id) && !(run.ids || []).includes(id));
             const fresh = extra.filter(id => !have.has(id)).slice(0, 500); let added = 0;
-            if (fresh.length) { const got = await importPmidList(env, fresh.map(pmid => ({ pmid })), w.portfolio, w.molecule, body.to); added = got.added.length; }
+            if (fresh.length) { const got = await importPmidList(env, fresh.map(pmid => ({ pmid })), w.portfolio, w.molecule, body.to, w.client || ""); added = got.added.length; }
             alertExtra = { found:extra.length, added, already:extra.length - fresh.length, sample:extra.slice(0, 6) }; }
           catch (error) { alertExtra = { error:String(error.message || error).slice(0, 120) }; }
         }
         if (body.includePmc === true) { try { const hit = await pmcSearch(cfg, names, body.from, body.to, basis), have = new Set([...(run.ids || []), ...Object.keys(state.articles)]), fresh = hit.pmids.filter(id => !have.has(id)).slice(0, 400);
-          let imported = 0; if (fresh.length) { const got = await importPmidList(env, fresh.map(pmid => ({ pmid })), w.portfolio, w.molecule, body.to); imported = got.added.length; run.ids = [...new Set([...(run.ids || []), ...(got.run?.ids || [])])]; }
+          let imported = 0; if (fresh.length) { const got = await importPmidList(env, fresh.map(pmid => ({ pmid })), w.portfolio, w.molecule, body.to, w.client || ""); imported = got.added.length; run.ids = [...new Set([...(run.ids || []), ...(got.run?.ids || [])])]; }
           pmc = { found:hit.count, withPmid:hit.pmids.length, added:imported }; } catch (error) { pmc = { error:String(error.message || error).slice(0, 120) }; } }
         const site = broadQuery ? await countAny(cfg, termOf(broadQuery)) : null;
         results[slot] = { alertExtra, molecule:w.molecule, portfolio:w.portfolio, runId:run.id, watchId:spec.watchId, saved:!body.searchMode && !filters, mode:spec.mode, modeLabel:spec.modeLabel, dateBasis:basis, dateBasisLabel:DATE_BASIS_LABEL[basis], from:allDates ? "" : body.from, to:allDates ? "" : body.to, queryVersion:spec.queryVersion, translation:info?.translation || "", warnings:info?.warnings || [], recon:run.recon || null, pmc, siteCount:site, missing:wins.reduce((n, x) => n + ((x.missing || []).length), 0), failedWindows:wins.filter(x => x.state === "failed").length, names:full.added.length, count:run.count ?? 0, added:(run.ids || []).filter(id => !before.has(id)).length, expected, retrieved:got, coverage:run.coverage || run.status,
@@ -8986,7 +8999,7 @@ async function apiCore(request, env, path) {
           if (spec.mode === "pubmed" && looseNames(spec, warnList(r)).length) { done[watchKey(w)] = today; continue; }
           const cur = (await load(env)).state, held = new Set(cur.assignments.filter(a => samePf(w, a.portfolio) && (a.molecules || []).includes(w.molecule) && cur.articles[a.pmid]).map(a => a.pmid));
           const fresh = uniq((r?.idlist || []).map(String)).filter(id => /^\d+$/.test(id) && !held.has(id)).slice(0, 500);
-          let added = 0; if (fresh.length) { const got = await importPmidList(env, fresh.map(pmid => ({ pmid })), w.portfolio, w.molecule); added = got.added.length; }
+          let added = 0; if (fresh.length) { const got = await importPmidList(env, fresh.map(pmid => ({ pmid })), w.portfolio, w.molecule, "", w.client || ""); added = got.added.length; }
           done[watchKey(w)] = today; swept.push({ molecule:w.molecule, portfolio:w.portfolio, found:fresh.length, added });
         } catch (error) { swept.push({ molecule:w.molecule, portfolio:w.portfolio, error:String(error.message || error).slice(0, 120) }); }
       }
@@ -9602,10 +9615,10 @@ async function apiCore(request, env, path) {
     const list = parsePmidList(body.text), molecule = String(body.molecule || "").trim().slice(0, 100);
     if (!list.length) return json({ error:"Paste at least one PMID (digits), one per line, or comma separated." }, 400);
     if (!body.client && !String(body.portfolio || body.clientName || "").trim()) return json({ error:"Choose or type a client for these articles." }, 400);
-    const portfolio = (await resolveGroup(env, state, body)).name;
-    const { run, missing, added, existing } = await importPmidList(env, list, portfolio, molecule);
-    await audit(env, { by:email, action:"import.pmids", target:portfolio + (molecule ? " · " + molecule : ""), detail:{ requested:list.length, found:run.count, new:added.length, already_in_app:existing.length, not_found:missing.length } });
-    return json({ run, requested:list.length, missing, added:added.length, existing:existing.length });
+    const group = await resolveGroup(env, state, body), portfolio = group.name;
+    const { run, missing, added, existing, moved } = await importPmidList(env, list, portfolio, molecule, "", group.clientId);
+    await audit(env, { by:email, action:"import.pmids", target:portfolio + (molecule ? " · " + molecule : ""), detail:{ requested:list.length, found:run.count, new:added.length, moved_from_no_client:moved.length, already_in_app:existing.length, not_found:missing.length } });
+    return json({ run, requested:list.length, missing, added:added.length, existing:existing.length, moved:moved.length, existingIds:existing, movedIds:moved });
   } else if (path === "/api/import") {
     const [portfolio, molecule = ""] = String(body.watch || "").split("|").map(decodeURIComponent);
     const watch = state.watches.find(w => samePf(w, portfolio) && (w.molecule || "") === molecule);
@@ -14369,7 +14382,10 @@ document.addEventListener("submit",async event=>{
     if(route==="pull-mine"){message(result.mine+" new article"+(result.mine===1?"":"s")+" added to your queue ("+(result.count||0)+" found in PubMed).");tab="My Queue";render();return;}
     if(form.dataset.aiconnect!==undefined){const r=await api("ai-smoke",{}).catch(e=>({ok:false,reason:e.message}));message(r.ok?"Connected: the key works ("+r.tokens+" tokens used for the test).":"Saved. The test did not pass: "+(r.reason||"no reply from OpenAI"),!r.ok);render();return;}
     if(route==="social-add"){form.reset();message(result.added+" post"+(result.added===1?"":"s")+" added; personal data masked.");return;}
-    if(route==="pmid-batch"){pullRun=result.run.id;drawProgress();extractRun(result.run.id);form.reset();message(result.run.count+" of "+result.requested+" article"+(result.requested===1?"":"s")+" added; looking for full texts."+(result.missing.length?" Not found in PubMed: "+result.missing.slice(0,10).join(", ")+(result.missing.length>10?"…":"")+".":""),result.missing.length>0);return;}
+    if(route==="pmid-batch"){pullRun=result.run.id;drawProgress();extractRun(result.run.id);form.reset();
+      const nl=String.fromCharCode(10),box=(t,ids)=>ids&&ids.length?'<div class="sub" style="margin-top:8px"><b>'+t+' ('+ids.length+')</b></div><textarea readonly rows="3" style="width:100%;font-family:var(--mono);font-size:12px" aria-label="'+t+'">'+esc(ids.join(nl))+'</textarea>':"";
+      message(result.added+" new, "+(result.moved||0)+" moved from No client, "+result.existing+" already in the client, "+result.missing.length+" not found, of "+result.requested+" pasted.",result.missing.length>0);
+      const old=$("pmres");if(old)old.remove();form.insertAdjacentHTML("afterend",'<div id="pmres" class="card" style="padding:12px;margin-top:10px"><b>'+result.requested+' PMIDs pasted</b><div class="sub">'+result.added+' new · '+(result.moved||0)+' moved from No client · '+result.existing+' already in the client (not added again) · '+result.missing.length+' not found in PubMed</div>'+box("Not found in PubMed",result.missing)+box("Already in the client",result.existingIds)+box("Moved from No client",result.movedIds)+'</div>');return;}
     if(route==="/host/invite"&&result.link)showLink("Invite link for "+body.email,(result.mailError?result.mailError+" ":"Email isn't configured. ")+"Send this link to them yourself. It works once and expires in 7 days.",result.link);
     if(route==="/host/change-password")form.reset();
     message(route==="assign-molecule"?result.moved+" article"+(result.moved===1?"":"s")+" assigned.":route==="/host/invite"?(result.existing?"Profile updated.":result.emailed?"Invite emailed to "+body.email+".":"Profile saved."):route==="/host/change-password"?"Password changed.":route==="recheck-access"?"Open-access check queued for all articles.":route==="import"?"Batch imported.":route==="pull"?result.count+" articles pulled for "+(result.molecule||result.portfolio)+".":route==="watches"?result.created+" added, "+(result.updated||0)+" already there and updated (not doubled)."+(result.skipped.length?" Skipped: "+result.skipped.join(", "):""):"Saved.");}
