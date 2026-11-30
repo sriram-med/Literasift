@@ -969,3 +969,5 @@ The background full-text queue now waits while a pull is running, saves one arti
 - **Cause of the shrunken page on phones:** the hidden "Actions" text I added to empty table headers was absolutely positioned outside its scrolling table, so on a phone the page widened to the table's full width and everything shrank to the left. Tables are now positioned containers, so it is clipped with the table.
 - Overlapping-searches panel columns no longer force a fixed width on small screens.
 - During a pull the results table is redrawn only when its content changes, keeps its sideways scroll position, and checks progress every 2.5 s instead of 1.5 s.
+
+- **USV list in one click:** Watchlists → Add molecules (for the USV client) has **Fill with the USV list (55)**; it fills the box with all 55 lines (molecule, then brands) and you press Add. Molecules already there are updated, not duplicated.
