@@ -9410,7 +9410,7 @@ async function apiCore(request, env, path) {
     const bulkOwner = String(body.owner || "").trim().toLowerCase();
     if (bulkOwner && !state.profiles.some(p => p.email === bulkOwner && p.active)) return json({error:"Choose an active team member."},400);
     // A molecule that is already in this client under the same name (any capitals, spacing, "&", "+" or "and") is updated, never added twice; its own brand names are kept and the new ones joined.
-    const norm = m => String(m || "").toLowerCase().replace(/&|\+/g, " and ").replace(/[^a-z0-9]+/g, " ").trim(), have = new Map(state.watches.filter(w => w.portfolio === portfolio).map(w => [norm(w.molecule), w])), seenRows = new Set(), updated = [];
+    const norm = m => String(m || "").toLowerCase().replace(/&|\+/g, " and ").replace(/[^a-z0-9]+/g, " ").replace(/sulph/g, "sulf").replace(/chlorthal/g, "chlortal").replace(/acyclovir/g, "aciclovir").replace(/aluminium/g, "aluminum").replace(/\b([a-z]{5,})s\b/g, "$1").trim(), have = new Map(state.watches.filter(w => w.portfolio === portfolio).map(w => [norm(w.molecule), w])), seenRows = new Set(), updated = [];
     for (const row of body.rows) {
       const typed = String(row?.molecule || "").trim().slice(0,100), existing = have.get(norm(typed));
       if (norm(typed) && seenRows.has(norm(typed))) { skipped.push(typed + " (listed twice)"); continue; }

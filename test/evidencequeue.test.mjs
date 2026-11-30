@@ -55,10 +55,10 @@ test("screening rows carry serious / non-serious tags and the built-in IME list 
 
 test("bulk molecule add never doubles an existing molecule, whatever its capitals or spelling of 'and'", async () => {
   const t = await makeEnv({ profiles: [{ email: MANAGER, name: "Boss", role: "manager", active: true }], clients: [{ id: "c1", name: "USV" }],
-    watches: [{ portfolio: "USV", molecule: "Telmisartan & Amlodipine", query: "x", client: "c1", names: ["Telma-A"] }, { portfolio: "USV", molecule: "Aspirin", query: "x", client: "c1" }] });
-  const r = (await t.call(MANAGER, "/api/watches", { client: "c1", rows: [{ molecule: "telmisartan and amlodipine", synonyms: ["Tazloc-AM"] }, { molecule: "aspirin", synonyms: ["Ecosprin"] }, { molecule: "metformin", synonyms: ["Glycomet"] }, { molecule: "Metformin", synonyms: [] }] })).body;
-  assert.equal(r.created, 1); assert.equal(r.updated, 2); assert.equal(r.skipped.length, 1);
-  const s = await t.state(); assert.equal(s.watches.length, 3);
+    watches: [{ portfolio: "USV", molecule: "Telmisartan & Amlodipine", query: "x", client: "c1", names: ["Telma-A"] }, { portfolio: "USV", molecule: "Aspirin", query: "x", client: "c1" }, { portfolio: "USV", molecule: "telmisartan and chlortalidone", query: "x", client: "c1" }, { portfolio: "USV", molecule: "citrus bioflavonoid", query: "x", client: "c1" }] });
+  const r = (await t.call(MANAGER, "/api/watches", { client: "c1", rows: [{ molecule: "telmisartan and amlodipine", synonyms: ["Tazloc-AM"] }, { molecule: "aspirin", synonyms: ["Ecosprin"] }, { molecule: "metformin", synonyms: ["Glycomet"] }, { molecule: "Metformin", synonyms: [] }, { molecule: "telmisartan and chlorthalidone", synonyms: [] }, { molecule: "citrus bioflavonoids", synonyms: [] }] })).body;
+  assert.equal(r.created, 1); assert.equal(r.updated, 4); assert.equal(r.skipped.length, 1);
+  const s = await t.state(); assert.equal(s.watches.length, 5);
   const w = s.watches.find(x => /telmisartan/i.test(x.molecule)); assert.deepEqual(w.names.sort(), ["Tazloc-AM", "Telma-A"]); assert.equal(w.molecule, "Telmisartan & Amlodipine");
 });
 
