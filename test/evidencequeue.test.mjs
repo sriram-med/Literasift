@@ -159,4 +159,8 @@ test("pasted PMIDs belong to the chosen client at once (no molecule needed); art
   const state = (await t.get(MANAGER, "/api/state").then(x => x.json()));
   for (const a of state.assignments) assert.equal(a.client, "c1", "every pasted article is under the client: " + a.pmid);
   assert.ok(s.assignments.every(a => a.portfolio === "USV"));
+  const lib = state.library; assert.ok(lib.length >= 3 && lib.every(e => e.client === "USV"), "the Library files them under the client, not No client: " + JSON.stringify([...new Set(lib.map(e => e.client))]));
+  // pasting the same list again changes no count: the folder holds each article once
+  await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/pmid-batch", { client: "c1", text: "40000001\n40000002\n40000003" }));
+  const again = (await t.get(MANAGER, "/api/state").then(x => x.json())).library; assert.equal(new Set(again.map(e => e.pmid)).size, 3); assert.equal(again.length, lib.length, "no article appears twice");
 });

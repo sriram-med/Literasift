@@ -1022,3 +1022,8 @@ Explored with the 55 USV and 8 Square alert e-mails of the week 22 to 28 Nov (`S
 - **Cause of "No client":** an article's client was worked out from a saved molecule, and PMIDs pasted without a molecule had none. The client is now also stored on the article's assignment and, failing that, read from the client whose name the assignment's group carries.
 - An article already waiting under **No client** (not yet worked on) is **moved** to the client, not added a second time.
 - **326 of 350:** a PMID PubMed's batch answer did not describe is now asked for again in groups of 10 before it is called "not found". After a paste a card lists the counts (new, moved from No client, already in the client, not found of N pasted) and the actual PMIDs of each group in copyable boxes, so the difference can be checked against the list.
+
+## Library: pasted PMIDs under the client, counts that agree
+
+- The Library files an article by the client of its molecule's saved search. A pasted PMID has no molecule, so it fell to **No client**; it now uses the client whose name the group carries (a molecule whose saved search has no client still shows No client).
+- A pasted PMID list lists only what is **new to the client** (a held article keeps its place), and a repeated list no longer files the same PMIDs again under a second date folder, which is why the folder card (unique articles) and the opened client (sum of date folders) disagreed (326 and 399). Older pasted batches are tidied the same way when the Library is drawn.

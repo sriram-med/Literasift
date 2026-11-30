@@ -47,7 +47,7 @@ function migrateToClients(state) {
   for (const r of state.runs) { const name = to(r.portfolio, r.molecule); if (r.portfolio !== name) { r.formerPortfolio = r.portfolio; r.portfolio = name; } }
   for (const t of state.deletedCases || []) t.portfolio = to(t.portfolio, t.molecule);
   // roles per client
-  if (state.memberships) { const seen = new Set(), out = []; for (const m of state.memberships) for (const name of toAll(m.portfolio)) { const k = m.email + "|" + m.role + "|" + name; if (!seen.has(k)) { seen.add(k); out.push({ ...m, portfolio:name }); } } state.memberships = out; }
+  if (state.memberships) { const seen = new Set(), pastedSeen = new Set(), out = []; for (const m of state.memberships) for (const name of toAll(m.portfolio)) { const k = m.email + "|" + m.role + "|" + name; if (!seen.has(k)) { seen.add(k); out.push({ ...m, portfolio:name }); } } state.memberships = out; }
   for (const p of state.profiles || []) if (p.portfolio && p.portfolio !== "*") p.portfolio = toAll(p.portfolio)[0];
   if (state.dictionaries) { const out = {}; for (const [pf, d] of Object.entries(state.dictionaries)) for (const name of toAll(pf)) { const cur = out[name]; out[name] = cur ? { ...cur, products:[...(cur.products || []), ...(d.products || []).filter(p => !(cur.products || []).some(q => q.name === p.name))] } : d; } state.dictionaries = out; }
   for (const k of ["syncActivePortfolios", "syncAiPortfolios"]) if (Array.isArray(state.settings?.[k])) state.settings[k] = uniq(state.settings[k].flatMap(toAll));
@@ -386,20 +386,22 @@ async function importPmidList(env, list, portfolio, molecule, windowTo = "", cli
   const run = await write(env, state => {
     moved.length = 0;
     for (const [id, article] of Object.entries(articles)) if (!state.articles[id]) state.articles[id] = { ...article, pullQuery:"PMID list (" + list.length + ")", pullRange:today, pullAt:new Date().toISOString() };
-    const made = { id:crypto.randomUUID(), source:"PubMed", portfolio, molecule, from:today, to:today, count:ids.length, ids, newCount:newIds.length, heldCount:heldIds.length, time:new Date().toISOString(), query:"PMID list (" + list.length + " requested)", status:"Imported" };
-    state.runs.unshift(made);
+    const placedIds = [];
     for (const id of ids) {
       if (!state.articles[id]) continue;
       const existing = state.assignments.find(a => a.pmid === id && a.portfolio === portfolio);
       if (existing) { if (molecule && !(existing.molecules || []).includes(molecule)) (existing.molecules ||= []).push(molecule); if (clientId && !existing.client) existing.client = clientId; continue; }
       // An article that sits under "No client" and has not been worked on is moved to the client instead of being added a second time.
       const orphan = portfolio !== NO_CLIENT && state.assignments.find(a => a.pmid === id && a.portfolio === NO_CLIENT && !a.disposition && !a.qc);
-      if (orphan) { orphan.portfolio = portfolio; if (clientId) orphan.client = clientId; if (molecule && !(orphan.molecules || []).includes(molecule)) (orphan.molecules ||= []).push(molecule); moved.push(id); continue; }
+      if (orphan) { orphan.portfolio = portfolio; if (clientId) orphan.client = clientId; if (molecule && !(orphan.molecules || []).includes(molecule)) (orphan.molecules ||= []).push(molecule); moved.push(id); placedIds.push(id); continue; }
       const item = { id:crypto.randomUUID(), pmid:id, portfolio, ...(clientId ? { client:clientId } : {}), molecules:molecule ? [molecule] : [], reviewer:"", status:"Pending" };
       const rIrd = receiptIrd(state, portfolio, molecule || "", windowTo); if (rIrd) item.ird = rIrd;
       allocate(state, item);
-      state.assignments.push(item);
+      state.assignments.push(item); placedIds.push(id);
     }
+    // The batch lists only what is new to this client: an article it already held keeps its place in its folder instead of appearing again under today's range.
+    const made = { id:crypto.randomUUID(), source:"PubMed", portfolio, molecule, from:today, to:today, count:placedIds.length, ids:placedIds, requested:list.length, newCount:newIds.length, heldCount:heldIds.length, time:new Date().toISOString(), query:"PMID list (" + list.length + " requested)", status:"Imported" };
+    state.runs.unshift(made);
     return made;
   });
   return { run, missing, added:newIds, existing:heldIds, moved };
@@ -4573,7 +4575,7 @@ function libraryLayout(state, by = "range") {
     const membership = JSON.stringify([key,pmid]);
     if (fallback && assigned.has(membership)) return;
     const source = safeName(sourceName), molecule = safeName(name || portfolio);
-    const client = safeName(clients.get(watches.get(key)?.client) || "No client");
+    const client = safeName(watches.has(key) ? (clients.get(watches.get(key).client) || "No client") : ([...clients.values()].find(n => n === portfolio) || clients.get(state.watches.find(x => x.portfolio === portfolio && x.client)?.client) || "No client"));
     const c = articleCountry(state.articles[pmid]), country = safeName(c.name);
     const folder = by === "country" ? source + "/" + country + "/" + molecule : by === "client" ? client + "/" + molecule + "/" + range : source + "/" + molecule + "/" + range;
     const entryKey = JSON.stringify([client,source,molecule,by === "country" ? country : range,pmid]);
@@ -4584,7 +4586,10 @@ function libraryLayout(state, by = "range") {
   };
   for (const run of [...state.runs].reverse()) {
     if (!["Imported","Running"].includes(run.status)) continue;
+    const pasted = String(run.query || "").startsWith("PMID list");
     for (const pmid of run.ids || []) {
+      // A pasted PMID list that repeats earlier pasted PMIDs of the same molecule does not file them again under a new date folder.
+      if (pasted) { const k = JSON.stringify([run.portfolio, run.molecule || "", pmid]); if (pastedSeen.has(k)) continue; pastedSeen.add(k); }
       add(pmid,run.portfolio,run.molecule || "",run.source || "PubMed",run.from + "_to_" + run.to);
     }
   }
