@@ -47,7 +47,7 @@ function migrateToClients(state) {
   for (const r of state.runs) { const name = to(r.portfolio, r.molecule); if (r.portfolio !== name) { r.formerPortfolio = r.portfolio; r.portfolio = name; } }
   for (const t of state.deletedCases || []) t.portfolio = to(t.portfolio, t.molecule);
   // roles per client
-  if (state.memberships) { const seen = new Set(), pastedSeen = new Set(), out = []; for (const m of state.memberships) for (const name of toAll(m.portfolio)) { const k = m.email + "|" + m.role + "|" + name; if (!seen.has(k)) { seen.add(k); out.push({ ...m, portfolio:name }); } } state.memberships = out; }
+  if (state.memberships) { const seen = new Set(), out = []; for (const m of state.memberships) for (const name of toAll(m.portfolio)) { const k = m.email + "|" + m.role + "|" + name; if (!seen.has(k)) { seen.add(k); out.push({ ...m, portfolio:name }); } } state.memberships = out; }
   for (const p of state.profiles || []) if (p.portfolio && p.portfolio !== "*") p.portfolio = toAll(p.portfolio)[0];
   if (state.dictionaries) { const out = {}; for (const [pf, d] of Object.entries(state.dictionaries)) for (const name of toAll(pf)) { const cur = out[name]; out[name] = cur ? { ...cur, products:[...(cur.products || []), ...(d.products || []).filter(p => !(cur.products || []).some(q => q.name === p.name))] } : d; } state.dictionaries = out; }
   for (const k of ["syncActivePortfolios", "syncAiPortfolios"]) if (Array.isArray(state.settings?.[k])) state.settings[k] = uniq(state.settings[k].flatMap(toAll));
@@ -4566,7 +4566,7 @@ const articleSource = a => a?.source || "PubMed";
 const safeName = value => String(value || "").replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_").replace(/\s+/g, " ").trim().replace(/^\.+/, "").slice(0, 80) || "unnamed";
 // Folders are Source / Molecule / Date range. Each article sits in the first (oldest) date range that imported it, once per source and molecule.
 function libraryLayout(state, by = "range") {
-  const seen = new Set(), out = [];
+  const seen = new Set(), pastedSeen = new Set(), out = [];
   const watches = new Map(state.watches.map(w => [watchKey(w),w]));
   const clients = new Map((state.clients || []).map(c => [c.id,c.name]));
   const assigned = new Set();
