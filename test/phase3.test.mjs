@@ -113,7 +113,7 @@ test("duplicate and follow-up review: matches are explained, linking needs a per
   const original = (await t.cases())[0]; const originalData = JSON.stringify(original.data);
   // a follow-up case for the same patient, later: more outcome information
   const f = data => ({ ...data, patient: { ...data.patient }, products: data.products.map(p => ({ ...p })), events: data.events.map(e => ({ ...e })) });
-  const follow = JSON.parse(JSON.stringify(original)); follow.id = "follow-1"; follow.number = "LS-2026-0900"; follow.pmid = "2"; follow.createdAt = "2026-12-01T00:00:00Z"; follow.provenance = { patientId: "P1", idempotencyKey: "draft|2|P1|Antivirals" }; follow.versions = []; follow.links = []; void f;
+  const follow = JSON.parse(JSON.stringify(original)); follow.id = "follow-1"; follow.number = "LS-2026-0900"; follow.pmid = "2"; follow.createdAt = "2099-12-01T00:00:00Z"; follow.provenance = { patientId: "P1", idempotencyKey: "draft|2|P1|Antivirals" }; follow.versions = []; follow.links = []; void f;
   follow.data.events.forEach(e => { if (e.verbatim.value === "status epilepticus") { e.outcome = fld("Recovered with sequelae"); } });
   const different = JSON.parse(JSON.stringify(original)); different.id = "other-1"; different.number = "LS-2026-0901"; different.pmid = "3"; different.createdAt = "2026-12-02T00:00:00Z"; different.provenance = { patientId: "P1" }; different.data.patient.age = fld("29"); different.data.patient.sex = fld("Female"); different.versions = []; different.links = [];
   const s = await t.state(); s.cases.push(follow, different); await t.BUCKET.put("bench.json", JSON.stringify(s));

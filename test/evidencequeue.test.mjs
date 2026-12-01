@@ -203,3 +203,17 @@ test("counts per molecule are not zero for articles pasted without a molecule; a
   assert.deepEqual(r.rows.map(x => x.drug).sort(), ["decitabine", "sugammadex"]); assert.equal(r.total, 2);
   const none = (await t.call(MANAGER, "/api/pulled-articles", { from: day(-7), to: day(-1), client: "all" })).body; assert.equal(none.total, 0); assert.equal(none.latestIrd, day(2), "the newest IRD with articles is named");
 });
+
+test("watchlist defaults: start time for every client without its own, new molecules off by default, apply to every client; managers only", async () => {
+  const t = await makeEnv({ profiles: [{ email: MANAGER, name: "Boss", role: "manager", active: true }], clients: [{ id: "c1", name: "USV", schedule: { every: "weekly", weekday: 3, time: "09:30" } }, { id: "c2", name: "Laurus" }] });
+  assert.equal((await t.call(SCREENER, "/api/watch-defaults", {})).status, 403);
+  const first = (await t.call(MANAGER, "/api/watch-defaults", {})).body.defaults; assert.deepEqual(first.schedule, { every: "daily", weekday: 1, time: "06:00" }); assert.equal(first.newMoleculeAuto, true);
+  assert.equal((await t.call(MANAGER, "/api/watch-defaults", { save: true, time: "25:99" })).status, 400);
+  const saved = await t.call(MANAGER, "/api/watch-defaults", { save: true, time: "07:15", every: "daily", startFrom: "2026-11-01", newMoleculeAuto: false, countDefault: "alerts", overlapDefault: "once", searchMode: "precise" });
+  assert.equal(saved.status, 200, JSON.stringify(saved.body)); assert.equal(saved.body.defaults.schedule.time, "07:15");
+  let st = await t.state(); assert.equal(st.clients.find(c => c.id === "c1").schedule.time, "09:30", "a client's own start time is kept"); assert.equal(st.settings.autoPullFrom, "2026-11-01");
+  const state = (await t.get(MANAGER, "/api/state").then(r => r.json())); assert.equal(state.config.defaultSchedule.time, "07:15", "the page shows the default clock for clients without their own");
+  await t.call(MANAGER, "/api/watches", { client: "c2", rows: [{ molecule: "calcium", synonyms: [] }] }); st = await t.state(); assert.equal(st.watches.find(w => w.molecule === "calcium").auto, false, "new molecules start paused when the default says so");
+  await t.call(MANAGER, "/api/watch-defaults", { save: true, applyAll: true, time: "07:15" }); st = await t.state();
+  assert.deepEqual(st.clients.map(c => c.schedule.time), ["07:15", "07:15"]); assert.ok(st.clients.every(c => c.overlap === undefined && c.searchMode === undefined && c.autoPull === undefined));
+});

@@ -338,7 +338,8 @@ async function runScheduled() {
     const queued = last.evidence?.queued ?? 0;
     stalled = queued >= (previousQueued ?? Infinity) && !last.results.some(r => !r.error) ? stalled + 1 : 0;
     previousQueued = queued;
-    if ((!last.remaining && !queued) || stalled >= 3) break;
+    // Only the watchlist work keeps this loop going: the evidence backlog (full texts, snapshots) is worked by its own queue, so a large backlog cannot hold up the next scheduled pull.
+    if (!last.remaining || stalled >= 3) break;
   }
   console.log(JSON.stringify({ time: new Date().toISOString(), batches: results.length, failed: results.filter(r => r.error).length, remaining: last?.remaining || 0, evidence: last?.evidence }));
 }

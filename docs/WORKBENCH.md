@@ -1042,3 +1042,9 @@ A window stays **partial** when PubMed's count is higher than what could be stor
 ## Counts per client showing zero
 
 Two causes were found. (1) Articles pasted without a molecule were counted under "-", so every molecule row read 0; the counts (table, image, ZIP, copy) now attribute such an article to the molecules its text and their searches point to. (2) When the chosen IRD dates hold no article, every count is 0 and nothing said why; the image and ZIP buttons now say "No article has an IRD from X to Y" and name the newest IRD that has articles (`latestIrd` in the answer).
+
+## Watchlist auto pull held up, and Defaults
+
+- **Why the automatic pull could stall:** every scheduled call also worked the full-text/snapshot backlog, and the host kept calling until that backlog was empty. With a large backlog one scheduled run lasted hours and the next hourly pull was skipped as "already running". The scheduled call now takes at most 4 backlog items and the host stops when no watchlist work remains; the backlog has its own queue (every 2 minutes) that waits while a pull runs.
+- **Watchlists → Defaults** (managers; top of the Watchlists page): start time (India time) and rhythm for every client that has none of its own, the first day to pull from, whether new molecules pull by themselves, how articles are counted (either date / added to PubMed / publication date), how overlapping searches are counted and the search style. A client or molecule with its own setting keeps it; **Save and use for every client** also sets every client to the defaults. Route `/api/watch-defaults`.
+- A date-dependent test (a case dated the day the tests ran) was moved to a fixed future date.
