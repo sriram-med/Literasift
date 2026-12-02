@@ -14,6 +14,7 @@ import { makePdfTextFn } from "./pdftext.mjs";
 import { makeOcrFn, looksScanned } from "./ocr.mjs";
 import { makeXsdValidator } from "./xsd.mjs";
 import { mirrorLibrary } from "./library.mjs";
+import { rankEvidence } from "./evidence-search.mjs";
 
 const e = process.env;
 const port = Number(e.PORT || 8787), dataDir = e.DATA_DIR || "/var/lib/literasift";
@@ -31,6 +32,7 @@ const env = { BUCKET: bucket, RUN_TOKEN: runToken, SEND_MAIL: mailConfigured(e) 
   SCREENSHOT_ENDPOINT: e.SCREENSHOT_ENDPOINT, SCREENSHOT_TOKEN: e.SCREENSHOT_TOKEN, HOST_ACCOUNTS: true, DEFER_EVIDENCE: e.DEFER_EVIDENCE ?? "1", AUDIT_ANCHOR_KEY: e.AUDIT_ANCHOR_KEY || createHmac("sha256", secret).update("literasift-audit-anchor").digest("hex"), LIBRARY_PATH: dataDir + "/library" };
 
 env.PUBMED_TRANSPORT = await makeBioEntrez(e.BIOPYTHON_BIN);
+env.RANK_EVIDENCE = rankEvidence;
 console.log("NCBI transport: " + (env.PUBMED_TRANSPORT ? "Biopython Bio.Entrez" : "native HTTP"));
 
 const pdfTextFn = await makePdfTextFn(), ocrFn = await makeOcrFn();

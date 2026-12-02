@@ -5601,14 +5601,18 @@ async function syncPrepareAi(env, state, assignment, article, extraction, patien
   if (!/^\d+$/.test(article.id) || !article.abstract) return { status:"no_public_abstract", proposals:[] };
   const fields = aiFillFields({ data }).slice(0, 14);
   if (!fields.length) return { status:"complete", proposals:[] };
-  const units = [];
+  const eligibleUnits = [];
   for (const id of patient.units) {
     const u = extraction.unitIndex[id];
     if (u?.section !== "Abstract" || !u.text || !article.abstract.includes(u.text) || u.text.length > 340) continue;
     const { text:masked, removed } = redactPhi(u.text);
-    if (masked && !phiLeaks(masked, removed).length) units.push({ id, text:masked });
-    if (units.length === 8) break;
+    if (masked && !phiLeaks(masked, removed).length) eligibleUnits.push({ id, text:masked });
   }
+  const ranked = eligibleUnits.length > 8 && env.RANK_EVIDENCE && evidenceGateOn(state)
+    ? env.RANK_EVIDENCE(eligibleUnits, fields)
+    : eligibleUnits;
+  const selected = new Set(ranked.slice(0, 8));
+  const units = eligibleUnits.filter(unit => selected.has(unit));
   if (!units.length) return { status:"no_patient_abstract", proposals:[] };
   const gate = evidenceGate(fields, units, u => u.text, evidenceGateOn(state));
   if (!gate.ask.length) { await recordAiEvent(env, state, "synchrony.ai.prepare", { portfolio:assignment.portfolio, assignmentId:assignment.id }, { outcome:"skipped_no_evidence", gated:gate.gated.length }); return { status:"no_candidate_in_text", proposals:[], gated:gate.gated }; }

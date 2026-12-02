@@ -17,6 +17,19 @@ Use synthetic data for evaluation and UI previews. Keep research checkouts outsi
 | [OpenTelemetry JS](https://github.com/open-telemetry/opentelemetry-js) | `13443f6cb3a8`, Apache-2.0 | Operation spans and counters | Usage and reliability metrics without storing evidence or identifiers in telemetry |
 | [Ajv](https://github.com/ajv-validator/ajv) | `f177fe323420`, MIT | JSON Schema validation and machine-readable error paths | Validate intake and AI proposal payloads. E2B XML still needs its own validation. |
 
+## Automation integration candidates
+
+| Repository | Integration point | Acceptance check |
+|---|---|---|
+| [MiniSearch](https://github.com/lucaong/minisearch) | Rank existing evidence passages in Node after restricting the corpus to the selected case and patient. Return existing evidence IDs for review and send the highest-ranked passages for each unresolved field. | Compare input tokens and supporting-passage recall against the current pipeline on the same synthetic cases. Include cases with similar patient descriptions and evidence split across sections. |
+| [Docling](https://github.com/docling-project/docling) | Add a local Python extraction adapter for complex PDFs. Map extracted sections, tables and available page locations into the existing evidence model. | Check two-column, scanned and tabular fixtures against the current extraction path. Preserve source locations and route unreadable sections to intake exceptions. Measure peak memory on a VPS-sized environment. |
+| [Mammoth](https://github.com/mwilliamson/mammoth.js) | Process DOCX intake in Node and map headings, paragraphs and tables into evidence passages. Store the source document and render imported content through the existing text display. | Verify heading order, table cell contents and evidence links on fixture documents. Exercise malformed files and documents containing external links. |
+| [Sidequest.js](https://github.com/sidequestjs/sidequest) | Pilot SQLite-backed jobs for extraction and export validation on the single-server deployment. Use case, evidence version and operation IDs to make retries safe and guard against writing stale results. | Stop the worker mid-job and verify recovery without duplicate case writes. Confirm that queue storage survives deployment and that restore preserves queued work. |
+| [RapidFuzz](https://github.com/rapidfuzz/RapidFuzz) | Add a local Python matching adapter after exact DOI and PMID matching. Score title and author similarities within the permitted client scope and present candidates for reviewer confirmation. | Measure duplicate recall and false matches on citation variants, corrections and unrelated papers with similar titles. Verify that suggestions leave case links pending reviewer action. |
+| [Temporal TypeScript SDK](https://github.com/temporalio/sdk-typescript) | Evaluate a dedicated worker and Temporal service for standalone follow-up and delivery workflows that wait on human actions or external acknowledgements. Keep the case store authoritative and pass record IDs to workflow activities. | In a synthetic deployment, restart workers during an approval wait, correlate duplicate acknowledgements and verify idempotent delivery recording. Assign each workflow type to a single scheduler and test migration of in-progress cases. |
+
+Start with MiniSearch and Docling to measure evidence quality and token use. Add Mammoth and RapidFuzz to the intake pilot, then use Sidequest.js for restart-safe background processing. Evaluate Temporal when a standalone deployment has workflows spanning multiple services. Before installing each dependency, check its release license, runtime requirements and support for the target deployment.
+
 ## 36 feature proposals
 
 ### A. AI efficiency and evidence quality
