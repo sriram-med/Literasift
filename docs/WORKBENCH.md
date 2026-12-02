@@ -1069,3 +1069,19 @@ See `docs/RELEASE-ROADMAP.md` for the full plan. Rehearsed with a synthetic clie
 - **Use the email search:** the confirmation lists, per molecule, the current search and the e-mail search; molecules that already match are left out. `/api/alert-emails-adopt` with `dry:true`.
 - **Paste settings for several molecules:** the first Apply shows a Now / After table per line (and the schedule line) without saving; the second Apply saves. `/api/saved-search-bulk` with `dry:true` (no PubMed calls, no remembered block, no schedule change).
 - A preview is never written to the audit trail as a change; the apply is. Review decisions are never touched by these actions (rehearsal #8).
+
+## Phase 3: review workflow (2026-12)
+
+- **Field states in the case form.** Each field shows a dot:
+  - amber: proposed
+  - green: confirmed
+  - red: disputed (open QC flag)
+  - hollow: missing (key fields only)
+
+  A proposed value carries its source passage on a line under the field. The line shows "Source" at rest and the full quote while you are in the field; clicking it highlights the passage in the article.
+- **Confirm or reject.** Each proposed value has Confirm (✓) and Reject (✕). Saving records who did it, when, and the article evidence revision that was on screen (`evidence[0].reviewed`). A rejected value is kept as `rejectedValue`.
+- **Review bar.** Above the form it counts what is left to decide (flagged by QC, proposed, missing), with a Next button for each. "Confirm all with a source" confirms only proposed values that have a source passage.
+- **QC returns.** A screener opening a case returned by QC lands on the first flagged field.
+- **Follow-ups.** Owners and due dates were already on My Desk; the owner must be someone who can edit the case.
+- **Approved releases.** Every issued release is recorded on the case (`releases`). When the source evidence changes after approval, the package download serves the release as approved, byte for byte, with the header `X-LiteraSift-Release: as-approved …; source evidence changed since approval`. `{action:"releases"}` lists them.
+- **Exit-gate test.** `test/phase3-review.test.mjs` takes one case and one follow-up through confirmation, QC return, approval, signature and export, then checks the package is reproduced after new evidence arrives.

@@ -1531,6 +1531,25 @@ function diffCase(base, mine, path = [], ops = []) {
   if (mine === true && !base) ops.push({ path, kind:"flag" });
   return ops;
 }
+// When a reviewer confirms (accepted) or rejects a proposed value, the field records who did it, when, and which evidence revision of the article was
+// on screen, so every value taken from a proposal points to the evidence the reviewer saw. Runs on save; a value already stamped keeps its stamp.
+function stampReviewedFields(before, after, by, at, evidence) {
+  let n = 0;
+  const walk = (b, a) => {
+    if (isIcsrField(a)) {
+      if ((a.state === "accepted" || a.state === "rejected") && (!isIcsrField(b) || b.state !== a.state || String(b.value ?? "") !== String(a.value ?? ""))) {
+        const ev = Array.isArray(a.evidence) && a.evidence.length ? a.evidence : (isIcsrField(b) && Array.isArray(b.evidence) ? b.evidence : []);
+        a.evidence = (ev.length ? ev : [{ excerpt:"", source:"No source passage was attached to this proposal" }]).slice(0, 5).map((e, i) => i ? e : { ...e, reviewed:{ by, at, decision:a.state === "accepted" ? "confirmed" : "rejected", value:a.state === "rejected" && isIcsrField(b) ? String(b.value ?? "") : String(a.value ?? ""), evidence } });
+        n++;
+      }
+      return;
+    }
+    if (Array.isArray(a)) { a.forEach((x, i) => walk(Array.isArray(b) ? b[i] : undefined, x)); return; }
+    if (a && typeof a === "object") for (const k of Object.keys(a)) walk(b?.[k], a[k]);
+  };
+  walk(before, after);
+  return n;
+}
 function applyCaseOps(fresh, ops) {
   for (const op of ops) {
     if (op.kind === "narrative") { if (!fresh.narrative?.text) fresh.narrative = op.value; continue; }
@@ -6119,7 +6138,8 @@ async function prepareSynchronyExports(env) {
       const row = d.cases.find(x=>x.id===c.id);
       if(!row || row.approval?.hash!==c.approval.hash || activeSignature(row)?.id!==activeSignature(c)?.id) return;
       row.releaseAttemptAt = new Date().toISOString();
-      if (pack) row.preparedRelease = { identity:pack.hash+"|"+activeSignature(c).id, hash:pack.hash, profile:pack.profile, at:row.releaseAttemptAt };
+      if (pack) { row.preparedRelease = { identity:pack.hash+"|"+activeSignature(c).id, hash:pack.hash, profile:pack.profile, at:row.releaseAttemptAt };
+        const releases = row.releases ||= []; if (!releases.some(r => r.hash === pack.hash && r.signature === activeSignature(c).id)) releases.push({ hash:pack.hash, signature:activeSignature(c).id, profile:pack.profile, key:"synchrony-packs/"+c.id+"/"+pack.hash+"-"+activeSignature(c).id+".zip", at:row.releaseAttemptAt, evidence:c.approval.evidence || null }); }
     });
     if (pack) ready++;
   }
@@ -6408,8 +6428,16 @@ async function synchronyApi(env, state, viewer, body) {
       handoffs:c.handoffs || [], release:c.preparedRelease || null, agreement, matrix:assessmentMatrix(state,c), deadline:deadlineBasis(state,c), referenceChange:c.referenceChange || null, referenceBasis:c.referenceBasis || null,
       canEdit:edit && !c.locked && !c.archived, assignment:a?.synchrony ? { status:a.synchrony.status, issues:a.synchrony.issues || [], mode:a.synchrony.mode } : null });
   }
+  if (action === "releases") return json({ releases:(c.releases || []).map(({ hash, signature, profile, at, evidence }) => ({ hash, signature, profile, at, evidence })), current:c.preparedRelease?.hash || null, evidenceChanged:caseEvidenceDelta(state,c).changes.length > 0 });
   if (action === "package") {
-    const pack = await synchronyPackage(env,state,c);
+    // A named release, or the current one; when the evidence has changed since approval, the release exactly as approved is still served, byte for byte, and says so.
+    const wanted = (c.releases || []).find(r => body.release && r.hash === String(body.release));
+    const pack = wanted ? null : await synchronyPackage(env,state,c);
+    const issued = wanted || (!pack ? (c.releases || []).slice(-1)[0] : null), stored = issued ? await env.BUCKET.get(issued.key) : null;
+    if (!pack && stored) {
+      await audit(env,{by:email,action:"synchrony.package_downloaded",entityType:"Case",entityId:c.number,detail:{approvalHash:issued.hash,asApproved:true}});
+      return new Response(await stored.arrayBuffer(),{headers:{"Content-Type":"application/zip","Cache-Control":"private, no-store","X-LiteraSift-Release":"as-approved "+issued.hash.slice(0,16)+(caseEvidenceDelta(state,c).changes.length?"; source evidence changed since approval":""),"Content-Disposition":'attachment; filename="'+safeName(c.number)+'-release-'+issued.hash.slice(0,8)+'.zip"'}});
+    }
     if (!pack) return json({error:"A current approval, signature, and passing export validation are required."},409);
     await audit(env,{by:email,action:"synchrony.package_downloaded",entityType:"Case",entityId:c.number,detail:{approvalHash:pack.hash}});
     return new Response(await pack.file.arrayBuffer(),{headers:{"Content-Type":"application/zip","Cache-Control":"private, no-store","Content-Disposition":'attachment; filename="'+safeName(c.number)+'-release.zip"'}});
@@ -9331,8 +9359,9 @@ async function apiCore(request, env, path) {
         c.editRevision = crypto.randomUUID();
         c.provenance ||= {};
         if (!c.provenance.sourceSnapshot && !c.provenance.evidence) c.provenance.sourceSnapshot = caseEvidenceSnapshot(d, c);
+        const reviewed = stampReviewedFields(normalizeCase(c.data), data, email, at, evidenceRef(d.articles[c.pmid] || {}));
         c.data = data; c.notes = notes; c.updatedAt = at; refreshDue(d, c);
-        (c.history ||= []).push({ at, by:email, action:changed ? "status " + c.status + " → " + status : "saved" });
+        (c.history ||= []).push({ at, by:email, action:(changed ? "status " + c.status + " → " + status : "saved") + (reviewed ? "; " + reviewed + " proposed value" + (reviewed === 1 ? "" : "s") + " confirmed or rejected against the evidence on screen" : "") });
         c.status = status;
         return c;
       });
@@ -10574,6 +10603,13 @@ html,body{max-width:100%;overflow-x:clip}main{min-width:0}
 .cw-body.hasart{grid-template-columns:176px minmax(320px,1fr) minmax(460px,1.15fr) 320px}
 .cw-body.hasart.noassist{grid-template-columns:176px minmax(340px,1fr) minmax(480px,1.2fr)}
 @media(max-width:1250px){.cw-body.noassist{grid-template-columns:minmax(0,1fr)}}
+.fst{display:inline-block;width:8px;height:8px;border-radius:50%;margin-left:6px;vertical-align:middle;flex:none}.fst-proposed{background:#d9822b}.fst-confirmed{background:#2fa58f}.fst-disputed{background:#c0392b}.fst-missing{border:1.5px solid #8a948f;background:transparent}
+.fact{display:inline-flex;gap:4px;flex:none}.fbtn{display:inline-grid;place-items:center;width:28px;height:24px;border:1px solid var(--border);background:var(--card);color:var(--muted);border-radius:7px;padding:0;cursor:pointer}.fbtn:hover{background:var(--accent);color:var(--fg)}.fbtn.ok{border-color:#2fa58f;color:#1d7a66}.fbtn.ok:hover{background:#2fa58f;color:#fff}.fbtn.no:hover{border-color:#c0392b;color:#c0392b}
+.fsrow{display:flex;gap:6px;align-items:center;margin-top:4px;min-width:0}
+.fsrow{flex-wrap:nowrap}label:focus-within>.fsrow{flex-wrap:wrap}.fsrc{flex:1 1 auto;min-width:0;font-size:12px;line-height:1.5;color:var(--muted);background:var(--accent);border-radius:6px;padding:2px 8px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fsrc .fs-l{display:none}label:focus-within>.fsrow{flex-direction:column;align-items:stretch}label:focus-within>.fsrow .fsrc{white-space:normal;max-height:none}label:focus-within>.fsrow .fs-s{display:none}label:focus-within>.fsrow .fs-l{display:inline}label:focus-within>.fsrow .fact{align-self:flex-end}.fsrc:hover{color:var(--fg)}.fsrc.none{cursor:default;font-style:italic}
+.rvbar{position:sticky;top:-18px;z-index:3;display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:0 0 14px;padding:10px 12px;background:var(--card);border:1px solid var(--border);border-radius:12px;box-shadow:0 6px 16px -12px #0d151266}
+.rvbar b{font-size:13px;margin-right:4px}.rvchip{display:inline-flex;gap:6px;align-items:center;border:1px solid var(--border);background:var(--bg);border-radius:99px;padding:4px 10px;font-size:13px;font-weight:600;cursor:pointer;color:var(--fg)}.rvchip .fst{margin:0}.rvchip .sub{font-weight:500;font-size:12px}.rvchip:hover{background:var(--accent)}.rvok{color:var(--green);font-weight:600;font-size:13px}
 @media(max-width:900px){#cwpanelbtn{display:none!important}}
 @media(max-width:700px){#casedlg .cw-top{padding:12px 56px 8px 14px}#casedlg .cw-head{grid-template-columns:1fr}#casedlg .cw-actions{flex-direction:column;align-items:stretch}#casedlg .cw-go{justify-content:flex-end}}
 </style>
@@ -10737,8 +10773,17 @@ const flagBtn=path=>{
   if(fl)return ' <span class="qcflag" title="'+esc(fl.reason||"")+'">⚑ '+esc(fl.status||"to flag")+'</span>'+(qcMode&&!fl.status?'<button type="button" class="qcflagbtn" data-qcunflag="'+esc(path)+'" title="Remove the flag">×</button>':"");
   return qcMode?' <button type="button" class="qcflagbtn" data-qcflag="'+esc(path)+'" title="Flag this field for the screener">⚑</button>':"";
 };
-const caseInput=(label,path,type)=>{const f=gp(curCase.data,path)||{};return '<label'+(flagInfo(path)?' class="flagged"':"")+'><span class="lbl">'+label+flagBtn(path)+(f.state==="proposed"&&f.value?' <span class="pdot" title="Proposed from the article: confirm or correct">proposed</span>':"")+'</span><input data-kind="field" data-path="'+path+'" value="'+esc(f.value||"")+'" title="'+esc(caseTitleTip(f))+'"'+(type?' type="'+type+'"':"")+'></label>';};
-const caseSelect=(label,path,options)=>{const f=gp(curCase.data,path)||{};return '<label'+(flagInfo(path)?' class="flagged"':"")+'><span class="lbl">'+label+flagBtn(path)+(f.state==="proposed"&&f.value?' <span class="pdot" title="Proposed from the article: confirm or correct">proposed</span>':"")+'</span><select data-kind="field" data-path="'+path+'">'+options.map(o=>'<option'+(o===(f.value||"")?" selected":"")+'>'+esc(o)+'</option>').join("")+'</select></label>';};
+// Field state for the reviewer: proposed (confirm or reject, with the source passage beside it), confirmed, disputed (an open QC flag) or missing.
+const REVIEW_KEY=/^(?:patient\.(?:age|sex)|reporter\.(?:identifier|qualification|country)|products\.\d+\.(?:name|dose|route|frequency|indication)|events\.\d+\.(?:verbatim|outcome))$/;
+const fieldStateOf=(path,f)=>{const fl=flagInfo(path);if(fl&&(fl.status==="open"||!fl.status))return "disputed";if(f.value&&f.state==="proposed")return "proposed";if(f.value)return "confirmed";return REVIEW_KEY.test(path)?"missing":"";};
+const fieldMark=(path,f)=>{const st=fieldStateOf(path,f),ev=((f.evidence||[]).find(x=>x&&x.excerpt)||{}),rv=((f.evidence||[])[0]||{}).reviewed,ro=curCase.canEdit===false;
+  const tip=st==="proposed"?"Proposed from the article: confirm or reject":st==="confirmed"?(rv?"Confirmed by "+rv.by+" on "+String(rv.at||"").slice(0,10)+(ev.excerpt?" against: "+ev.excerpt:""):"Entered or confirmed by a person"):st==="disputed"?"QC flagged this field":st==="missing"?"Still to fill, or mark as not reported":"";
+  return st?' <i class="fst fst-'+st+'" title="'+esc(tip)+'" aria-label="'+st+'"></i>'+(st==="proposed"?'<span class="pdot">proposed</span>':""):"";};
+const fieldSrc=(path,f)=>{if(f.state!=="proposed"||!f.value)return "";const ev=(f.evidence||[]).find(x=>x&&x.excerpt),ro=curCase.canEdit===false;
+  return '<span class="fsrow">'+(ev?'<span class="fsrc" data-fsrc="'+esc(path)+'" title="'+esc(ev.excerpt)+' (show in the article)"><span class="fs-s">Source</span><span class="fs-l">&ldquo;'+esc(String(ev.excerpt).slice(0,300))+'&rdquo;</span></span>':'<span class="fsrc none">No source</span>')+
+    (ro?"":'<span class="fact"><button type="button" class="fbtn ok" data-fconfirm="'+esc(path)+'" aria-label="Confirm this value against the source" title="Confirm"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3 8.5l3.2 3L13 4.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button><button type="button" class="fbtn no" data-freject="'+esc(path)+'" aria-label="Reject this proposal" title="Reject"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button></span>')+'</span>';};
+const caseInput=(label,path,type)=>{const f=gp(curCase.data,path)||{};return '<label'+(flagInfo(path)?' class="flagged"':"")+'><span class="lbl">'+label+flagBtn(path)+fieldMark(path,f)+'</span><input data-kind="field" data-path="'+path+'" value="'+esc(f.value||"")+'" title="'+esc(caseTitleTip(f))+'"'+(type?' type="'+type+'"':"")+'>'+fieldSrc(path,f)+'</label>';};
+const caseSelect=(label,path,options)=>{const f=gp(curCase.data,path)||{};return '<label'+(flagInfo(path)?' class="flagged"':"")+'><span class="lbl">'+label+flagBtn(path)+fieldMark(path,f)+'</span><select data-kind="field" data-path="'+path+'">'+options.map(o=>'<option'+(o===(f.value||"")?" selected":"")+'>'+esc(o)+'</option>').join("")+'</select>'+fieldSrc(path,f)+'</label>';};
 const blankField=()=>({value:null,normalized_value:null,state:"edited",evidence:[]});
 const blankProduct=()=>({pair_id:crypto.randomUUID(),role:"concomitant",start_not_reported:false,name:blankField(),dose:blankField(),frequency:blankField(),route:blankField(),indication:blankField(),start_date:blankField(),stop_date:blankField(),action_taken:blankField(),dechallenge:blankField(),rechallenge:blankField()});
 const blankEvent=()=>({verbatim:blankField(),llt_code:blankField(),onset_date:blankField(),stop_date:blankField(),outcome:blankField(),expectedness:blankField(),coded_term:blankField(),time_to_onset:blankField(),causality_reporter:blankField(),causality_reviewer:blankField(),causality_method:blankField(),temporal_relationship:blankField(),alternative_causes:blankField(),concomitant_factors:blankField(),objective_evidence:blankField(),listedness:blankField(),assessed_term:blankField(),rsi:blankField(),causality_rationale:blankField(),reviewer_comment:blankField(),llt:blankField(),pt:blankField(),pt_code:blankField(),hlt:blankField(),hlgt:blankField(),soc:blankField(),meddra_version:blankField(),coding_status:blankField(),onset_not_reported:false,seriousness:{serious:false,death:false,life_threatening:false,hospitalization:false,disability:false,congenital_anomaly:false,other_medically_important:false}});
@@ -11425,6 +11470,17 @@ function assistListed(i){
   renderCase();message("Listedness set to "+val+" as a proposal. Confirm it before saving.");
 }
 function assistSer(i){collectCase();const a=assistData.events.find(x=>x.index===i),e=curCase.data.events[i];if(!a||!e)return;putSeriousness(e,a.seriousness.flags);renderCase();message("Seriousness applied as a proposal.");}
+// What the reviewer has left to decide on this case, with a button to the next one of each kind.
+function reviewItems(){const out={proposed:[],disputed:[],missing:[]};document.querySelectorAll("#casebody [data-kind=field][data-path]").forEach(el=>{const f=gp(curCase.data,el.dataset.path)||{},st=fieldStateOf(el.dataset.path,f);if(out[st])out[st].push(el);});return out;}
+function reviewBar(){return '<div class="rvbar" id="rvbar" role="region" aria-label="Review"></div>';}
+function reviewBarDraw(){const box=$("rvbar");if(!box)return;const r=reviewItems(),n=k=>r[k].length,ro=curCase.canEdit===false;
+  if(!n("proposed")&&!n("disputed")&&!n("missing")){box.innerHTML='<span class="rvok">Every value is confirmed or entered.</span>';return;}
+  box.innerHTML='<b>To decide</b>'+[["disputed","flagged by QC"],["proposed","proposed"],["missing","missing"]].filter(([k])=>n(k)).map(([k,l])=>'<button type="button" class="rvchip rv-'+k+'" data-rvnext="'+k+'"><i class="fst fst-'+k+'"></i>'+n(k)+" "+l+'<span class="sub">Next</span></button>').join("")+
+    (n("proposed")&&!ro?'<button type="button" class="btn outline sm" data-rvconfirmall="1" title="Confirm every proposed value you can see the source for">Confirm all with a source</button>':"");}
+let rvPos={};
+function reviewNext(kind){const list=reviewItems()[kind]||[];if(!list.length)return;rvPos[kind]=((rvPos[kind]??-1)+1)%list.length;const el=list[rvPos[kind]];el.scrollIntoView({block:"center",behavior:"smooth"});setTimeout(()=>el.focus({preventScroll:true}),250);}
+function reviewSet(path,decision){collectCase();const parts=path.split("."),last=parts.pop(),t=parts.reduce((x,k)=>x&&x[k],curCase.data),f=t&&t[last];if(!f)return;
+  if(decision==="confirm")f.state="accepted";else{f.evidence=[{...((f.evidence||[])[0]||{}),rejectedValue:f.value}].concat((f.evidence||[]).slice(1));f.value=null;f.state="rejected";}}
 function renderCase(){
   setTimeout(cwArtDraw,0);
   curCase.data.events.forEach(e=>{const b=blankEvent();Object.keys(b).forEach(k=>{if(!(k in e))e[k]=b[k];});});
@@ -11432,7 +11488,7 @@ function renderCase(){
   const art=data.articles[curCase.pmid]||{};
   $("casehead").innerHTML='<div style="min-width:0"><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><b style="font-size:20px;letter-spacing:-.02em">'+esc(curCase.number)+'</b>'+stageBadge(caseStage(curCase))+triageBadge(curCase)+(curCase.evidenceReviewPending?'<button type="button" class="btn outline sm" data-assisttab="source">Evidence needs re-review</button>':"")+'<span class="sub">PMID '+esc(curCase.pmid)+'</span><button type="button" class="btn outline sm" data-backtolit="1" title="Open the article in LiteraSift">Open article</button></div><div class="cw-title" title="'+esc(art.title||"")+'">'+esc(art.title||"")+'</div></div><label class="cw-status">Status<select id="casestatus">'+data.config.caseStatuses.map(s=>'<option'+(s===curCase.status?" selected":"")+'>'+esc(s)+'</option>').join("")+'</select></label>';
   curCase.data.products.forEach((p,i)=>{p.pair_id ||= "legacy-"+(i+1);});
-  $("casebody").innerHTML=serBar()+caseForm()+pairEditor();
+  $("casebody").innerHTML=reviewBar()+serBar()+caseForm()+pairEditor();setTimeout(reviewBarDraw,0);
   $("casebody").oninput=()=>{queueCaseDraft();caseNavSoon();};
   $("casedlg").onclose=flushCaseDraft;
   $("casebody").onchange=e=>{
@@ -13026,7 +13082,7 @@ function autoOnOpen(){
   if(!curCase||curCase.intake==="synchrony-automation"||curCase.automation||curCase.canEdit===false||caseStage(curCase)!=="screening"||curCase.autoTried)return;
   curCase.autoTried=true;caseFlowAct("automate");
 }
-function openCaseData(c,a){setSaved("","No changes yet");const reopened=!$("casedlg").open||curCase?.id!==c.id;if(!curCase||curCase.id!==c.id){assistData=null;smpcRes={};smpcInfo=null;assistTab="flow";aiFillRes=null;assistCase="";qcPending=[];}curCase=JSON.parse(JSON.stringify(c));curAssess=a;renderCase();if(!$("casedlg").open)$("casedlg").showModal();if(reopened)offerCaseDraft(c);autoOnOpen();}
+function openCaseData(c,a){setSaved("","No changes yet");const reopened=!$("casedlg").open||curCase?.id!==c.id;if(!curCase||curCase.id!==c.id){assistData=null;smpcRes={};smpcInfo=null;assistTab="flow";aiFillRes=null;assistCase="";qcPending=[];}curCase=JSON.parse(JSON.stringify(c));curAssess=a;renderCase();if(!$("casedlg").open)$("casedlg").showModal();if(reopened)offerCaseDraft(c);autoOnOpen();if(reopened&&curCase.canEdit!==false&&((curCase.qc&&curCase.qc.flags)||[]).some(f=>f.status==="open"))setTimeout(()=>{reviewNext("disputed");const n=curCase.qc.flags.filter(f=>f.status==="open").length;message("QC returned "+n+" field"+(n===1?"":"s")+". You are on the first one; the review bar takes you to the next.");},450);}
 async function downloadCase(format){
   collectCase();
   const res=await fetch("/api/case-export",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:curCase.id,format})});
@@ -14067,6 +14123,14 @@ function cwArtDraw(){cwPanelDraw();const body=document.querySelector("#casedlg .
     ((a.keyPassages||[]).length?'<div class="sub" style="margin:10px 0 4px">Key passages from the full text</div>'+a.keyPassages.slice(0,4).map(t=>'<div style="font-size:12.5px;margin-bottom:6px">&ldquo;'+esc(t)+'&rdquo;</div>').join(""):"")+
     '<div class="sub" style="margin-top:10px"><mark class="mol">product</mark> <mark class="ae">event</mark> <mark class="srcmark">passage of the field you are in</mark></div>';
   const m=pane.querySelector(".srcmark");if(m&&m.scrollIntoView)m.scrollIntoView({block:"center",behavior:"smooth"});}
+document.addEventListener("click",e=>{const t=e.target.closest&&e.target.closest("[data-fconfirm],[data-freject],[data-rvnext],[data-rvconfirmall],[data-fsrc]");if(!t||!curCase)return;
+  if(t.dataset.rvnext){reviewNext(t.dataset.rvnext);return;}
+  if(t.dataset.fsrc!==undefined){const f=gp(curCase.data,t.dataset.fsrc)||{},ev=(f.evidence||[]).find(x=>x&&x.excerpt);if(ev){cwArt.hl=ev.excerpt;if(!cwArt.on)cwArtToggle(true);else cwArtDraw();}return;}
+  if(curCase.canEdit===false)return;
+  if(t.dataset.rvconfirmall){const paths=reviewItems().proposed.map(el=>el.dataset.path).filter(p=>((gp(curCase.data,p)||{}).evidence||[]).some(x=>x&&x.excerpt));if(!paths.length){message("No proposed value has a source passage to confirm against.",true);return;}if(!confirm("Confirm "+paths.length+" proposed value"+(paths.length===1?"":"s")+" against their source passages? Values without a source stay for you to check."))return;collectCase();paths.forEach(p=>reviewSet(p,"confirm"));renderCase();queueCaseDraft();message(paths.length+" value"+(paths.length===1?"":"s")+" confirmed. Save to record them.");return;}
+  const path=t.dataset.fconfirm||t.dataset.freject;reviewSet(path,t.dataset.fconfirm?"confirm":"reject");renderCase();queueCaseDraft();
+  setTimeout(()=>{const next=reviewItems().proposed[0];if(next){next.scrollIntoView({block:"center",behavior:"smooth"});}},50);});
+document.addEventListener("change",e=>{if(e.target.closest&&e.target.closest("#casebody"))reviewBarDraw();});
 function cwPanelDraw(){const body=document.querySelector("#casedlg .cw-body"),btn=$("cwpanelbtn");if(!body)return;let hidden=false;try{hidden=localStorage.getItem("literasift-cwpanel")==="0";}catch(e){}body.classList.toggle("noassist",hidden);if(btn){btn.setAttribute("aria-pressed",hidden?"false":"true");btn.title=hidden?"Show the workflow panel":"Hide the workflow panel";}}
 function cwPanelToggle(){let hidden=false;try{hidden=localStorage.getItem("literasift-cwpanel")==="0";localStorage.setItem("literasift-cwpanel",hidden?"1":"0");}catch(e){}cwPanelDraw();}
 function cwArtToggle(v){cwArt.on=v===undefined?!cwArt.on:!!v;try{localStorage.setItem("literasift-cwart",cwArt.on?"1":"0");}catch(e){}cwArtDraw();}
