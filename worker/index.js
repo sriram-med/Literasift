@@ -1468,6 +1468,8 @@ function evidenceGate(fields, sentences, textOf = x => x.text, enabled = true) {
 const evidenceGateOn = state => state.settings?.ai?.evidenceGate !== "off";
 const aiPathOf = id => { const m = /^p\.(\w+)$/.exec(id) || null; if (m) return "patient." + m[1]; const r = /^r(\d+)\.(\w+)$/.exec(id); if (r) return "products." + r[1] + "." + r[2]; const e = /^e(\d+)\.(\w+)$/.exec(id); return e ? "events." + e[1] + "." + e[2] : ""; };
 // AI proposals for the fields still empty on a case. Used by the button and by the automation. Returns { error, status } or the result; never changes the case itself except to remember the answer.
+// Reuse identical case-fill work in this worker process, scoped to its storage binding.
+const aiFillInFlight = new WeakMap();
 async function aiFillCase(env, state, c, by, at = new Date().toISOString(), opts = {}) {
   const missing = aiFillFields(c);
   if (!missing.length) return { proposals:[], tokens:0, message:"Every field the AI could help with is already filled. No tokens were used." };
@@ -1484,20 +1486,38 @@ async function aiFillCase(env, state, c, by, at = new Date().toISOString(), opts
   missing.splice(0, missing.length, ...gate.ask); picked.splice(0, picked.length, ...gate.sentences);
   const redacted = picked.map((u, i) => redactPhi((i + 1) + ". " + u.text).text);
   const hash = await sha256Hex(JSON.stringify([c.id, redacted, missing.map(m => m.id), aiConfig(env, state).model, AI_PROMPT_VERSION]));
-  if (c.aiFill?.hash === hash) { await recordAiEvent(env, state, "ai.fill", { portfolio:c.portfolio, caseId:c.id }); return { proposals:c.aiFill.proposals, tokens:0, cached:true, message:"Same text and same gaps as the last request, so the earlier answer is shown and no tokens were used." }; }
-  const maxOut = Math.min(420, 28 * missing.length + 60), system = "Fill case-report fields from numbered sentences. Reply JSON {\"f\":[{\"i\":id,\"v\":value copied from the sentence,\"s\":sentence number}]}. Omit anything not stated.";
-  const user = "Sentences:\n" + redacted.join("\n") + "\nFields:\n" + missing.map(m => m.id + " " + m.label).join("\n");
-  const r = await aiChat(env, state, [{ role:"system", content:system }, { role:"user", content:user }], maxOut, system.length + user.length, by, "ai.fill", c.number, c.number, { portfolio:c.portfolio, caseId:c.id });
-  if (r.error) return { error:r.error, status:r.status };
-  const proposals = [], dropped = [], byId = new Map(missing.map(m => [m.id, m]));
-  for (const x of Array.isArray(r.json.f) ? r.json.f.slice(0, 40) : []) {
-    const id = String(x?.i || ""), value = String(x?.v ?? "").trim().slice(0, 120), sentence = picked[Number(x?.s) - 1], path2 = aiPathOf(id);
-    if (!byId.has(id) || !path2 || !value || !sentence) { dropped.push(id || "?"); continue; }
-    if (!sentence.text.toLowerCase().includes(value.toLowerCase())) { dropped.push(id); continue; }   // every value must appear in the sentence it cites
-    if (!proposals.some(p => p.id === id)) proposals.push({ id, path:path2, label:byId.get(id).label, value, sentence:sentence.text.slice(0, 400) });
+  const reuse = async proposals => {
+    await recordAiEvent(env,state,"ai.fill",{portfolio:c.portfolio,caseId:c.id});
+    return {proposals,tokens:0,cached:true,message:"The same case-fill result was reused without a second AI request."};
+  };
+  if (c.aiFill?.hash === hash) return reuse(c.aiFill.proposals);
+  let flights = aiFillInFlight.get(env.BUCKET);
+  if (!flights) { flights = new Map(); aiFillInFlight.set(env.BUCKET,flights); }
+  const running = flights.get(hash);
+  if (running) {
+    const result = await running;
+    return result.error ? result : reuse(result.proposals);
   }
-  await write(env, data => { const x = data.cases.find(y => y.id === c.id); if (x) x.aiFill = { hash, at, tokens:r.tokens, proposals }; });
-  return { proposals, dropped, tokens:r.tokens, estimate:r.estimate, used:r.used, limit:r.limit, asked:missing.length, sentences:picked.length };
+  const job = (async()=>{
+    const fresh = (await load(env)).state.cases.find(row=>row.id===c.id);
+    if(fresh?.aiFill?.hash===hash) return reuse(fresh.aiFill.proposals);
+    const maxOut = Math.min(420, 28 * missing.length + 60), system = "Fill case-report fields from numbered sentences. Reply JSON {\"f\":[{\"i\":id,\"v\":value copied from the sentence,\"s\":sentence number}]}. Omit anything not stated.";
+    const user = "Sentences:\n" + redacted.join("\n") + "\nFields:\n" + missing.map(m => m.id + " " + m.label).join("\n");
+    const r = await aiChat(env, state, [{ role:"system", content:system }, { role:"user", content:user }], maxOut, system.length + user.length, by, "ai.fill", c.number, c.number, { portfolio:c.portfolio, caseId:c.id });
+    if (r.error) return { error:r.error, status:r.status };
+    const proposals = [], dropped = [], byId = new Map(missing.map(m => [m.id, m]));
+    for (const x of Array.isArray(r.json.f) ? r.json.f.slice(0, 40) : []) {
+      const id = String(x?.i || ""), value = String(x?.v ?? "").trim().slice(0, 120), sentence = picked[Number(x?.s) - 1], path2 = aiPathOf(id);
+      if (!byId.has(id) || !path2 || !value || !sentence) { dropped.push(id || "?"); continue; }
+      if (!sentence.text.toLowerCase().includes(value.toLowerCase())) { dropped.push(id); continue; }   // every value must appear in the sentence it cites
+      if (!proposals.some(p => p.id === id)) proposals.push({ id, path:path2, label:byId.get(id).label, value, sentence:sentence.text.slice(0, 400) });
+    }
+    await write(env, data => { const x = data.cases.find(y => y.id === c.id); if (x) x.aiFill = { hash, at, tokens:r.tokens, proposals }; });
+    return { proposals, dropped, tokens:r.tokens, estimate:r.estimate, used:r.used, limit:r.limit, asked:missing.length, sentences:picked.length };
+  })();
+  flights.set(hash,job);
+  try { return await job; }
+  finally { flights.delete(hash); }
 }
 // ---- Automation. Runs the free steps for a case (event detection, IME, MedDRA, seriousness, online SmPC listedness, narrative) and, only if a manager allowed it, the capped AI step.
 // Everything is written as a proposal with its evidence; a human confirms. Safe to run again: it never overwrites a value a person entered.

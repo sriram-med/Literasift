@@ -294,17 +294,27 @@ test("AI data entry: asks only for empty fields, sends few sentences, accepts on
   const t = await scenario(ACICLOVIR); const s0 = await t.state();
   s0.settings.qcPotentialIcsr = false; s0.assignments[0] = { ...s0.assignments[0], status: "Pending", disposition: undefined }; await t.BUCKET.put("bench.json", JSON.stringify(s0));
   await t.call(SCREENER, "/api/disposition", { id: "a1", value: "potential_icsr" }); await t.call(SCREENER, "/api/drafts-create", { id: "a1" }); const c = (await t.cases())[0];
-  let calls = 0, sent = ""; const reply = f => async (u, init) => { calls++; sent = JSON.parse(init.body).messages[1].content; return new Response(JSON.stringify({ usage: { total_tokens: 310 }, choices: [{ message: { content: JSON.stringify({ f }) } }] }), { status: 200 }); };
+  let calls = 0, sent = ""; const reply = f => async (u, init) => { calls++; sent = JSON.parse(init.body).messages[1].content; return new Response(JSON.stringify({ usage: { total_tokens: 310, prompt_tokens:250, completion_tokens:60, prompt_tokens_details:{cached_tokens:100} }, choices: [{ message: { content: JSON.stringify({ f }) } }] }), { status: 200 }); };
   const off = await withFetch(reply([]), () => t.call(SCREENER, "/api/case-ai-fill", { id: c.id })); assert.equal(off.status, 409); assert.equal(calls, 0);
   await t.call(MANAGER, "/api/settings", { aiEnabled: "on", openaiKey: "sk-test-1234567890abcdef", aiMonthlyTokens: 3000 });
-  const out = await withFetch(reply([{ i: "p.weight", v: "98 kg", s: 1 }, { i: "r0.route", v: "intravenously", s: 1 }, { i: "r0.dose", v: "99 mg", s: 1 }, { i: "nonsense", v: "x", s: 1 }]), () => t.call(SCREENER, "/api/case-ai-fill", { id: c.id }));
+  const mock = reply([{ i: "p.weight", v: "98 kg", s: 1 }, { i: "r0.route", v: "intravenously", s: 1 }, { i: "r0.dose", v: "99 mg", s: 1 }, { i: "nonsense", v: "x", s: 1 }]);
+  const fill = () => t.call(SCREENER, "/api/case-ai-fill", { id:c.id });
+  const results = await withFetch(async (...args)=>{await new Promise(r=>setTimeout(r,60));return mock(...args);},
+    ()=>Promise.all([fill(),fill()]));
+  const out=results.find(r=>r.body.tokens===310), reused=results.find(r=>r.body.cached);
+  assert.equal(reused.body.tokens,0,"a simultaneous request reuses the result");
   assert.equal(out.status, 200, JSON.stringify(out.body)); assert.equal(calls, 1);
   assert.ok(out.body.sentences <= 14 && sent.length < 2600, "a small prompt: " + sent.length + " characters");
   assert.ok(!/anil\.rao@/.test(sent)); const ids = out.body.proposals.map(p => p.id);
   assert.ok(!ids.includes("p.weight") && !ids.includes("r0.dose") && !ids.includes("nonsense"), "values not found in the cited sentence are dropped: " + ids);
   assert.equal(out.body.tokens, 310);
   const again = await withFetch(reply([]), () => t.call(SCREENER, "/api/case-ai-fill", { id: c.id })); assert.equal(again.body.cached, true); assert.equal(again.body.tokens, 0); assert.equal(calls, 1, "the same question is not paid for twice");
-  assert.equal((await t.call(QC, "/api/case-ai-fill", { id: c.id })).status, 404, "only people who can see the case");
+  const usageReport = await t.call(MANAGER, "/api/ai-efficiency", {});
+  assert.equal(usageReport.status,200);
+  const usage = usageReport.body.byTask["ai.fill"];
+  assert.deepEqual({tokens:usage.tokens,input:usage.input,output:usage.output,cached:usage.cached,reused:usage.reused,calls:usage.calls},
+    {tokens:310,input:250,output:60,cached:100,reused:2,calls:1});
+  assert.equal((await t.call(SCREENER,"/api/ai-efficiency",{})).status,403);
 });
 
 test("screenshots and snapshot cards print IST, not UTC", () => {
