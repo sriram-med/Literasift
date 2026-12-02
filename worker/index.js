@@ -4786,6 +4786,28 @@ function libraryLayout(state, by = "range") {
   }
   return out.sort((a, b) => a.folder.localeCompare(b.folder) || a.n - b.n);
 }
+// Why a molecule of a client has (or has no) folder in the Library: its pulls, its articles, where they are filed, and the reason when nothing shows.
+function libraryTrace(state, clientId) {
+  const client = (state.clients || []).find(c => c.id === clientId); if (!client) return null;
+  const layout = libraryLayout(state, "client"), cname = safeName(client.name), low = x => String(x || "").toLowerCase();
+  return state.watches.filter(w => w.client === clientId && w.molecule).sort((a, b) => a.molecule.localeCompare(b.molecule)).map(w => {
+    const mol = safeName(w.molecule), runs = (state.runs || []).filter(r => samePf(w, r.portfolio) && r.molecule === w.molecule);
+    const filedRuns = runs.filter(r => ["Imported", "Running"].includes(r.status)), runIds = new Set(filedRuns.flatMap(r => r.ids || []));
+    const items = state.assignments.filter(a => samePf(w, a.portfolio) && (a.molecules || []).includes(w.molecule));
+    const here = layout.filter(e => e.client === cname && e.molecule === mol), pmids = new Set([...runIds, ...items.map(a => a.pmid)]);
+    const elsewhere = uniq(layout.filter(e => pmids.has(e.pmid) && !(e.client === cname && e.molecule === mol) && low(e.molecule) === low(mol)).map(e => e.client + " / " + e.molecule));
+    const missingArticles = [...pmids].filter(id => !state.articles[id]).length, last = runs.slice().sort((a, b) => String(b.time || "").localeCompare(String(a.time || "")))[0];
+    const reason = here.length ? "" : !runs.length && !items.length ? "No pull has stored an article for this molecule yet."
+      : missingArticles === pmids.size && pmids.size ? "Its " + pmids.size + " article(s) were deleted from the library; pulls and assignments still name them."
+      : !pmids.size && runs.some(r => (r.windows || []).some(x => Number(x.retrieved) > 0) || Number(r.newCount) > 0) ? "Its pulls found articles, but they were removed afterwards (Library delete or Replace with the alert's articles). The audit trail (library.deleted, molecule.replace) shows who and when."
+      : elsewhere.length ? "Its articles are filed under " + elsewhere.join(", ") + ": the molecule's client link does not match the pulls."
+      : !filedRuns.length && runs.length ? "Every pull for it ended without storing articles (" + uniq(runs.map(r => r.status)).join(", ") + ")."
+      : "Its articles are not linked to this molecule (no assignment names it).";
+    return { molecule:w.molecule, portfolio:w.portfolio, formerPortfolio:w.formerPortfolio || "", folderArticles:uniq(here.map(e => e.pmid)).length, pulls:runs.length, pullsWithArticles:filedRuns.length,
+      articlesFromPulls:runIds.size, assignments:items.length, archived:items.filter(a => a.archived).length, deletedArticles:missingArticles, filedElsewhere:elsewhere,
+      lastPull:last ? { at:last.time || "", status:last.status || "", count:last.count || 0 } : null, reason };
+  });
+}
 const libTag = e => String(e.n).padStart(e.width, "0");
 // ---- ZIP (stored, no compression) for bulk full-text download ----
 const crcTable = (() => { const table = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; table[n] = c >>> 0; } return table; })();
@@ -7707,6 +7729,11 @@ async function apiCore(request, env, path) {
     if (viewer.role !== "manager") return json({ error:"Manager access required." }, 403);
     const d = x => /^\d{4}-\d{2}-\d{2}$/.test(String(x || "")) ? String(x) : "";
     return json(aiEfficiency(state, d(body.from) || aiMonth() + "-01", d(body.to) || "9999-12-31"));
+  }
+  if (path === "/api/library-trace" && viewer) {
+    if (viewer.role !== "manager") return json({ error:"Manager access required." }, 403);
+    const rows = libraryTrace(state, String(body.client || "")); if (!rows) return json({ error:"Choose a client." }, 400);
+    return json({ client:(state.clients || []).find(c => c.id === body.client).name, molecules:rows });
   }
   if (path === "/api/run-summary" && viewer) {
     // One run explained: the exact search of every window, the date basis and dates, what PubMed expected, what was retrieved, what was new and what the app already
@@ -13148,6 +13175,7 @@ async function loadAudit(){
   drawAudit();
 }
 let libMode="", libModeSet=false;
+let libTraceOut="",libTraceClient="";
 const libKeys=()=>libMode==="country"?["source","country","molecule"]:libMode==="client"?["client","molecule","range"]:["source","molecule","range"];
 const libIds=path=>{const parts=path==="/"?[]:path.split("/"),keys=libKeys();return [...new Set((data.library||[]).filter(e=>parts.every((p,i)=>e[keys[i]]===p)).map(e=>e.pmid))];};
 function drawProgress(){
@@ -14173,6 +14201,11 @@ document.addEventListener("click",e=>{const t=e.target.closest&&e.target.closest
   const path=t.dataset.fconfirm||t.dataset.freject;reviewSet(path,t.dataset.fconfirm?"confirm":"reject");renderCase();queueCaseDraft();
   setTimeout(()=>{const next=reviewItems().proposed[0];if(next){next.scrollIntoView({block:"center",behavior:"smooth"});}},50);});
 document.addEventListener("change",e=>{if(e.target.closest&&e.target.closest("#casebody"))reviewBarDraw();});
+document.addEventListener("click",e=>{const t=e.target.closest&&e.target.closest("[data-libtrace]");if(!t)return;const id=($("libtraceclient")||{}).value;if(!id)return;libTraceClient=id;t.disabled=true;
+  api("library-trace",{client:id}).then(r=>{const rows=r.molecules,miss=rows.filter(x=>!x.folderArticles);
+    libTraceOut='<p class="sub">'+esc(r.client)+': '+rows.length+' molecule'+(rows.length===1?"":"s")+', '+miss.length+' without a folder.</p><div class="tablewrap"><table><thead><tr><th>Molecule</th><th>In its folder</th><th>Pulls (with articles)</th><th>Articles linked</th><th>Last pull</th><th>Why no folder</th></tr></thead><tbody>'+
+      rows.map(x=>'<tr'+(x.folderArticles?"":' style="background:var(--amber-soft,#fbecd0)"')+'><td><b>'+esc(x.molecule)+'</b>'+(x.formerPortfolio?'<div class="sub">formerly '+esc(x.formerPortfolio)+'</div>':"")+'</td><td>'+x.folderArticles+'</td><td>'+x.pulls+' ('+x.pullsWithArticles+')</td><td>'+x.assignments+(x.archived?' <span class="sub">('+x.archived+' archived)</span>':"")+(x.deletedArticles?' <span class="sub">('+x.deletedArticles+' deleted)</span>':"")+'</td><td>'+(x.lastPull?esc(String(x.lastPull.at).slice(0,16).replace("T"," "))+' · '+esc(x.lastPull.status)+' · '+x.lastPull.count:"-")+'</td><td>'+esc(x.reason||"")+'</td></tr>').join("")+'</tbody></table></div>';
+    const box=$("libtraceout");if(box)box.innerHTML=libTraceOut;}).catch(err=>message(err.message,true)).finally(()=>{t.disabled=false;});});
 function cwPanelPref(){try{return localStorage.getItem("literasift-cwpanel");}catch(e){return null;}}
 function cwPanelDraw(){const body=document.querySelector("#casedlg .cw-body"),btn=$("cwpanelbtn");if(!body)return;const pref=cwPanelPref();let hidden=pref==="0"||(pref===null&&cwArt.on&&innerWidth<1700&&innerWidth>1250);body.classList.toggle("noassist",hidden);if(btn){btn.setAttribute("aria-pressed",hidden?"false":"true");btn.title=hidden?"Show the workflow panel":"Hide the workflow panel";}}
 function cwPanelToggle(){const body=document.querySelector("#casedlg .cw-body"),hidden=body&&body.classList.contains("noassist");try{localStorage.setItem("literasift-cwpanel",hidden?"1":"0");}catch(e){}cwPanelDraw();}
@@ -14332,7 +14365,9 @@ function render() {
     else if(p2&&!tree[p0][p1][p2]){libPath=p0+"/"+p1;p2=undefined;}
     const byCountry=libMode==="country", lvl1=byCountry?"country":"molecule";
     const modeBar='<div class="sub" style="margin-bottom:10px">Browse by <button class="btn sm'+(libMode==="client"?"":" outline")+'" data-libmode="client">Client</button> <button class="btn sm'+(libMode==="range"?"":" outline")+'" data-libmode="range">Date range</button> <button class="btn sm'+(byCountry?"":" outline")+'" data-libmode="country">Country</button> '+(libMode==="client"?"Client, then molecule, then date range. Assign molecules to clients on the Clients tab; new clients and molecules appear here automatically. ":"")+(byCountry?"Country is the patient's (from case reports), otherwise the first author's, otherwise the journal's. It decides the regulator and marketing authorisation.":"")+'</div>';
-    const crumbs='<div class="sub" style="margin-bottom:12px"><button class="btn outline sm" data-libopen="/">Library</button>'+(p0?' / <button class="btn outline sm" data-libopen="'+esc(p0)+'">'+esc(p0)+'</button>':"")+(p1?' / <button class="btn outline sm" data-libopen="'+esc(p0+"/"+p1)+'">'+esc(p1)+'</button>':"")+(p2?' / <b>'+esc(p2)+'</b>':"")+'</div>';
+    const curClient=(data.clients||[]).find(c=>c.name===p0);
+    const traceBar=data.viewer.role==="manager"&&(data.clients||[]).length?'<details class="libtrace"'+(libTraceOut?" open":"")+'><summary>A molecule is missing from a client folder?</summary><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0"><select id="libtraceclient" aria-label="Client">'+(data.clients||[]).slice().sort((a,b)=>a.name.localeCompare(b.name)).map(c=>'<option value="'+esc(c.id)+'"'+((libTraceClient||(curClient&&curClient.id))===c.id?" selected":"")+'>'+esc(c.name)+'</option>').join("")+'</select><button type="button" class="btn sm" data-libtrace="1">Check its molecules</button><span class="sub">Shows, for each molecule, its pulls, its articles and where they are filed, and why a folder is missing.</span></div><div id="libtraceout">'+(libTraceOut||"")+'</div></details>':"";
+    const crumbs=traceBar+'<div class="sub" style="margin-bottom:12px"><button class="btn outline sm" data-libopen="/">Library</button>'+(p0?' / <button class="btn outline sm" data-libopen="'+esc(p0)+'">'+esc(p0)+'</button>':"")+(p1?' / <button class="btn outline sm" data-libopen="'+esc(p0+"/"+p1)+'">'+esc(p1)+'</button>':"")+(p2?' / <b>'+esc(p2)+'</b>':"")+'</div>';
     const actions=path=>'<button class="btn outline sm" data-libzip="'+esc(path)+'">ZIP</button> <button class="btn outline sm" data-libpdf="'+esc(path)+'">PDF</button> <button class="btn outline sm" data-libris="'+esc(path)+'">RIS</button>'+(data.viewer.role==="manager"?' <button class="btn outline sm" data-libdel="'+esc(path)+'" style="color:var(--red)">Delete</button>':"");
     const idsOf=obj=>new Set(Object.values(obj).flatMap(x=>x instanceof Set?[...x]:[...idsOf(x)]));
     const reg=id=>(data.config.sources||[]).find(x=>x.id===id)||{label:id,note:""};
