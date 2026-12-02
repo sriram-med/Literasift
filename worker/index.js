@@ -6107,9 +6107,17 @@ async function renderFormats(env, state, c) {
 }
 // Work waiting for one person, in five queues. Each item names an owner, the reason and the single next action.
 function deskQueues(state, viewer) {
-  const me = viewer.email, mgr = viewer.role === "manager", today = day(), soon = new Date(Date.now() + 7 * 864e5 + 19800000).toISOString().slice(0, 10), q = { dueSoon:[], missingEvidence:[], failedJobs:[], qcReturns:[], evidenceChanges:[] };
+  const me = viewer.email, mgr = viewer.role === "manager", today = day(), soon = new Date(Date.now() + 7 * 864e5 + 19800000).toISOString().slice(0, 10), q = { dueSoon:[], missingEvidence:[], failedJobs:[], qcReturns:[], evidenceChanges:[], followups:[] };
   const nameOf = e => state.profiles.find(p => p.email === e)?.name || e || "Unassigned";
   for (const c of state.cases || []) {
+    if (!c.archived && caseVisible(state,viewer,c)) {
+      for (const task of c.followups || []) {
+        const owner = task.owner || c.assignee;
+        if (task.status !== "open" || (!mgr && owner !== me)) continue;
+        q.followups.push({id:c.id,number:c.number,pmid:c.pmid,owner:nameOf(owner),stage:"follow-up",
+          reason:task.question,action:task.due ? (task.due < today ? "Overdue since " : "Due ")+task.due : "No due date",dueAt:task.due || ""});
+      }
+    }
     if (c.archived || c.locked || !caseVisible(state, viewer, c) || (!mgr && c.assignee !== me) || ["Sent to PV Nexus", "Closed: not a valid ICSR"].includes(c.status)) continue;
     const base = { id:c.id, number:c.number, pmid:c.pmid, owner:nameOf(c.assignee), stage:stageOf(c) }, dl = deadlineBasis(state, c);
     if (c.dueAt && c.dueAt <= soon) q.dueSoon.push({ ...base, reason:(c.escalation?.level === 2 ? "ESCALATED. " : "") + (c.dueAt < today ? "Overdue since " : "Due ") + c.dueAt + ", counted from " + dl.basis + (dl.awarenessConfirmed ? "" : ". The awareness date is not confirmed."), action:"Open the case and finish the next step", dueAt:c.dueAt });
@@ -6128,6 +6136,7 @@ function deskQueues(state, viewer) {
     if (j.status === "failed" || j.status === "retry") q.failedJobs.push({ ...base, reason:"Preparation " + (j.status === "failed" ? "failed after " + (j.attempts || 0) + " attempts" : "will retry") + ": " + (j.error || "no detail"), action:"Run it again from Synchrony" });
     for (const i of j.issues || []) if (["full_text", "text_quality"].includes(i.code)) q.missingEvidence.push({ ...base, reason:i.text, action:i.action || "Attach the authorised PDF on the case Source tab" });
   }
+  q.followups.sort((a,b)=>(a.dueAt || "9999").localeCompare(b.dueAt || "9999"));
   return q;
 }
 // A manager's view of the preparation pipeline: counts, failures, retries, tokens and the cost of preparing a case.
@@ -6307,20 +6316,31 @@ async function synchronyApi(env, state, viewer, body) {
     await audit(env, { by:email, action:"reference.acknowledged", entityType:"Case", entityId:c.number });
     return json({ ok:true });
   }
-  if (!["followup_add","followup_resolve","handoff","acknowledge","reject"].includes(action)) return json({error:"Unknown Synchrony action."},400);
+  if (!["followup_add","followup_assign","followup_resolve","handoff","acknowledge","reject"].includes(action)) return json({error:"Unknown Synchrony action."},400);
   const note = String(body.note || "").trim().slice(0,1200), recipient = String(body.recipient || "").trim().slice(0,160);
-  if (note.length<5 || (action==="handoff" && !recipient)) return json({error:"Enter a note and include a recipient for handoffs."},400);
+  if ((action!=="followup_assign" && note.length<5) || (action==="handoff" && !recipient)) return json({error:"Enter a note and include a recipient for handoffs."},400);
+  const taskOwner = String(body.owner || "").trim().toLowerCase(), taskDue = String(body.due || "");
+  if ((action==="followup_add" || action==="followup_assign") && taskDue && !isDate(taskDue)) return json({error:"Choose a due date in YYYY-MM-DD format."},400);
   const pack = action==="handoff" ? await synchronyPackage(env,state,c) : null;
   if (action==="handoff" && !pack) return json({error:"Prepare an approved, signed package before logging a handoff."},409);
   const saved = await write(env,d=>{
     const x = d.cases.find(r=>r.id===c.id), at = new Date().toISOString();
     if (!x || !canEditCase(d,viewer,x) || x.archived) return null;
-    if (action==="followup_add") {
+    if (action==="followup_add" || action==="followup_assign") {
+      const owner = taskOwner || x.assignee || email;
+      const profile = d.profiles.find(p=>p.active && p.email===owner);
+      if (!profile || !caseVisible(d,profile,x) || !canEditCase(d,profile,x)) return null;
+      if (action==="followup_assign") {
+        const f=(x.followups || []).find(f=>f.id===body.taskId && f.status==="open");
+        if(!f)return null;
+        Object.assign(f,{owner,due:taskDue});
+        return f;
+      }
       const rows = x.followups ||= [];
       const old = rows.find(f=>f.question===note && f.status==="open");
       if(old)return {id:old.id,replayed:true};
       if(rows.length>=150)return null;
-      const f={id:crypto.randomUUID(),question:note,by:email,at,status:"open"};
+      const f={id:crypto.randomUUID(),question:note,by:email,at,status:"open",owner,due:taskDue};
       rows.push(f);
       return f;
     }
@@ -6350,7 +6370,7 @@ async function synchronyApi(env, state, viewer, body) {
     return h;
   });
   if (!saved) return json({error:"The task changed or cannot be recorded for this version."},409);
-  if(!saved.replayed) await audit(env,{by:email,action:"synchrony."+action,entityType:"Case",entityId:c.number,detail:{task:saved.id}});
+  if(!saved.replayed) await audit(env,{by:email,action:"synchrony."+action,entityType:"Case",entityId:c.number,detail:{task:saved.id,...(saved.owner?{owner:saved.owner,due:saved.due||""}:{})}});
   return json({ok:true,id:saved.id});
 }
 
@@ -10780,7 +10800,7 @@ async function loadDeskDash(){
 async function loadDeskQueues(){
   const box=$("deskq"); if(!box)return;
   try{
-    const r=await api("synchrony",{action:"desk"}), q=r.queues, L=[["dueSoon","Due soon"],["missingEvidence","Missing evidence"],["failedJobs","Failed jobs"],["qcReturns","QC returns"],["evidenceChanges","Evidence changes"]];
+    const r=await api("synchrony",{action:"desk"}), q=r.queues, L=[["dueSoon","Due soon"],["missingEvidence","Missing evidence"],["failedJobs","Failed jobs"],["qcReturns","QC returns"],["evidenceChanges","Evidence changes"],["followups","Follow-up tasks"]];
     if(!$("deskq"))return;
     const total=L.reduce((n,x)=>n+q[x[0]].length,0);
     if(!total){box.innerHTML="";return;}
@@ -10819,7 +10839,10 @@ async function renderSynchronyPanel(){
     const check=r.checks.map(i=>'<div class="row"><span>'+badge(i.severity,i.severity==="major"||i.severity==="critical"?"red":"amber")+' '+esc(i.text)+'</span></div>').join("");
     const proposals=(r.ai?.proposals||[]).map(p=>'<label class="check"><input type="checkbox" data-sync-proposal="'+esc(p.path)+'"> <span><b>'+esc(p.path)+'</b> '+esc(p.value)+'<br><small>'+esc(p.unit+' · '+p.excerpt)+'</small></span></label>').join("");
     const button=(action,label,id="")=>'<button type="button" class="btn outline sm" data-sync-act="'+action+'" data-sync-id="'+esc(id)+'">'+label+'</button>';
-    const follow=r.followups.map(x=>'<div class="row"><span><b>'+esc(x.question)+'</b> '+badge(x.status,x.status==="open"?"amber":"green")+(x.resolution?'<br><small>'+esc(x.resolution)+'</small>':"")+'</span>'+(x.status==="open"?button("followup_resolve","Resolve",x.id):"")+'</div>').join("");
+    const follow=r.followups.map(x=>'<div class="row"><span><b>'+esc(x.question)+'</b> '+badge(x.status,x.status==="open"?"amber":"green")+
+      '<br><small>'+esc(((data.people||[]).find(p=>p.email===x.owner)||{}).name||x.owner||"Case assignee")+' · '+(x.due?"Due "+esc(x.due):"No due date")+'</small>'+
+      (x.resolution?'<br><small>'+esc(x.resolution)+'</small>':"")+'</span>'+
+      (x.status==="open"&&r.canEdit?'<span>'+button("followup_assign","Owner and due date",x.id)+' '+button("followup_resolve","Resolve",x.id)+'</span>':"")+'</div>').join("");
     const suggested=r.suggestedFollowups.map(x=>'<div class="row"><span>'+esc(x.question)+'</span>'+button("suggested","Track",x.question)+'</div>').join("");
     const handoffs=r.handoffs.map(x=>'<div class="row"><span>'+esc(x.recipient+" · "+x.reference)+' '+(x.acknowledgement?badge("Acknowledged","green"):x.rejection?badge(x.correctedBy?"Rejected, corrected":"Rejected","red"):badge("Awaiting receipt","amber"))+(x.correctsId?' <small>corrected delivery</small>':"")+(x.acknowledgement?'<br><small>'+esc(x.acknowledgement.note)+'</small>':"")+(x.rejection?'<br><small>'+esc(x.rejection.note)+'</small>':"")+'</span>'+(x.acknowledgement||x.rejection?(x.rejection&&!x.correctedBy&&r.canEdit?button("correct","Send corrected delivery",x.id):""):button("acknowledge","Acknowledge",x.id)+button("reject","Rejected",x.id))+'</div>').join("");
     const kindBadge=k=>k?' <small class="sub">('+esc(k)+')</small>':"";
@@ -10871,6 +10894,24 @@ async function synchronyAction(action, taskId){
     await api("synchrony",{id:curCase.id,action,paths,expectedRevision:revision});
     await refreshCase();
     return;
+  }
+  if(action==="followup_assign"){
+    const form=document.createElement("dialog");
+    const info=await api("synchrony",{id:curCase.id,action:"view"}), task=info.followups.find(x=>x.id===taskId);
+    if(!task)return;
+    const caseId=curCase.id, owner=task.owner||curCase.assignee||data.viewer.email;
+    form.innerHTML='<h2>Follow-up owner and due date</h2><form><label>Owner<select name="owner">'+
+      (data.people||[]).filter(p=>p.email===owner||p.email===curCase.assignee||p.role==="manager").map(p=>'<option value="'+esc(p.email)+'"'+(p.email===owner?" selected":"")+'>'+esc(p.name||p.email)+'</option>').join("")+
+      '</select></label><label>Due date<input name="due" type="date" value="'+esc(task.due||"")+'"></label><p role="alert" class="sub"></p><button class="btn">Save</button> <button type="button" class="btn outline">Cancel</button></form>';
+    form.addEventListener("close",()=>form.remove(),{once:true});
+    form.querySelector('[type="button"]').onclick=()=>form.close();
+    form.querySelector("form").onsubmit=async e=>{
+      e.preventDefault();
+      const fields=e.currentTarget.elements, submit=fields[2];submit.disabled=true;
+      try{await api("synchrony",{id:caseId,action,taskId,owner:fields.owner.value,due:fields.due.value});form.close();if(curCase?.id===caseId)await renderSynchronyPanel();}
+      catch(err){form.querySelector('[role="alert"]').textContent=err.message;submit.disabled=false;}
+    };
+    document.body.append(form);form.showModal();return;
   }
   const corrected=action==="correct", recipient=action==="handoff"||corrected?prompt("Who received the package?",""):"";
   if((action==="handoff"||corrected)&&!recipient)return;

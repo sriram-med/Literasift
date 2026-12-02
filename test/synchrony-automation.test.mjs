@@ -35,6 +35,12 @@ test("the bounded scheduler prepares patient-specific drafts once, while shadow 
   assert.equal(first.status,200);
   const second = await t.call(SCREENER,"/api/synchrony",{action:"followup_add",id:cases[0].id,note:"Confirm whether the rash resolved."});
   assert.equal(first.body.id,second.body.id);
+  const editTask = {action:"followup_assign",id:cases[0].id,taskId:first.body.id};
+  assert.equal((await t.call(MANAGER,"/api/synchrony",{...editTask,owner:"outside@example.org",due:"2026-01-15"})).status,409);
+  assert.equal((await t.call(MANAGER,"/api/synchrony",{...editTask,owner:SCREENER,due:"not a date"})).status,400);
+  assert.equal((await t.call(MANAGER,"/api/synchrony",{...editTask,owner:SCREENER,due:"2026-01-15"})).status,200);
+  const desk = (await t.call(SCREENER,"/api/synchrony",{action:"desk"})).body.queues.followups;
+  assert.ok(desk.some(f=>f.id===cases[0].id && f.action==="Overdue since 2026-01-15"));
   assert.equal((await t.call(SCREENER,"/api/synchrony",{action:"followup_resolve",id:cases[0].id,taskId:first.body.id,note:"The author supplied an outcome."})).status,200);
   assert.equal((await t.call(SCREENER,"/api/synchrony",{action:"package",id:cases[0].id})).status,409);
 });
