@@ -27,6 +27,19 @@ Keep the website and storage on Sites while running the scheduler on your VPS. C
 
 - Retraction checks need no setup. Each article's DOI is checked against [Crossref](https://www.crossref.org/documentation/retrieve-metadata/retraction-watch/) update notices (publisher and Retraction Watch sources) and PubMed's own "Retracted Publication" flag, then re-checked every 30 days. Retracted items and expressions of concern get a red badge in the review table and a CSV column. Set `CROSSREF_EMAIL` (falls back to `UNPAYWALL_EMAIL`) to use Crossref's polite pool.
 
+## Optional Bio.Entrez transport for literature pulls
+
+The Node host can send NCBI ESearch, ESummary and EFetch through Biopython. Search & Pull, scheduled pulls and reconciliation use the same transport. The app keeps its exact queries, shared rate limiter, window retries and raw PubMed XML. Credentials configured for NCBI are sent to the bridge over standard input.
+
+On the Node host, create a virtual environment accessible to the service account and install the pinned package:
+
+```sh
+python3 -m venv /opt/literasift-entrez
+/opt/literasift-entrez/bin/python -m pip install -r server/requirements-biopython.txt
+```
+
+Set `BIOPYTHON_BIN=/opt/literasift-entrez/bin/python` in the service environment and restart LiteraSift. Startup verifies that Bio.Entrez is importable and logs the selected transport. If the setting is absent, the Node host and Sites Worker use native HTTP.
+
 ## Molecule watchlists
 
 A portfolio can hold many watchlists, one per molecule. On the Watchlists tab, paste one molecule per line (molecule first, then synonyms, brands or salts, separated by commas or tabs) to build up to 500 PubMed queries at once. Each query matches the names in title/abstract, MeSH and supplementary concepts. Tick "Safety-related articles only" to add an adverse-effects filter. Saving a molecule again replaces its query.

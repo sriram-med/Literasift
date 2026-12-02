@@ -250,3 +250,25 @@ test("one weekly client batch reconciles from pull through review and export", a
   const safetyWord = readZip(file("_safety_present.docx")).get("word/document.xml").toString("utf8");
   assert.match(safetyWord, /Include in the weekly summary/);
 });
+
+test("the internal PubMed transport performs search, summary and XML fetch for a pull", async () => {
+  const t = await makeEnv({ watches:[WATCH] });
+  const ncbi = fakeNcbi(recs(["2026-10-03"]));
+  const operations = [];
+  t.env.PUBMED_TRANSPORT = async (operation, params, timeout) => {
+    operations.push({ operation, params, timeout });
+    const url = new URL("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/" + operation + ".fcgi");
+    url.search = new URLSearchParams(params);
+    return (await ncbi.handler(url)).text();
+  };
+  const run = await withFetch(async () => { throw new Error("Native transport must not be used for NCBI"); },
+    () => t.call(MANAGER, "/api/import", { watch:"Antivirals|aciclovir", from:"2026-10-01", to:"2026-10-07" }));
+  assert.equal(run.status,200,JSON.stringify(run.body));
+  assert.equal(run.body.retrieved,1);
+  assert.equal(run.body.coverage,"reconciled");
+  for (const expected of ["esearch","esummary","efetch"]) assert.ok(operations.some(row => row.operation === expected));
+  assert.ok(operations.every(row => row.params.db === "pubmed" && row.params.tool === "literasift"));
+  assert.match(operations.find(row => row.operation === "esearch").params.term,/\[dp\]/);
+  assert.equal(operations.find(row => row.operation === "efetch").timeout,25000);
+  assert.ok(await t.BUCKET.get("evidence/1000/efetch.xml"));
+});

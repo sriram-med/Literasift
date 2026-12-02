@@ -9,6 +9,7 @@ import { FileBucket } from "./storage.mjs";
 import { addPendingUser, checkPassword, consumeToken, createToken, peekToken, readUsers, removeUser, setPassword, strongEnough, validEmail } from "./accounts.mjs";
 import { mailConfigured, sendMail } from "./mail.mjs";
 import { makeScreenshotFn } from "./screenshots.mjs";
+import { makeBioEntrez } from "./biopython.mjs";
 import { makePdfTextFn } from "./pdftext.mjs";
 import { makeOcrFn, looksScanned } from "./ocr.mjs";
 import { makeXsdValidator } from "./xsd.mjs";
@@ -28,6 +29,9 @@ const bucket = useSqlite ? new SqliteBucket(dataDir + "/state.db", dataDir + "/o
 console.log("Operational store: " + (useSqlite ? "SQLite (transactional, versioned)" : "file store (run server/store-admin.mjs migrate to move to SQLite)"));
 const env = { BUCKET: bucket, RUN_TOKEN: runToken, SEND_MAIL: mailConfigured(e) ? message => sendMail(e, message) : undefined, PUBLIC_URL: publicUrl, NOTIFY_EMAIL: e.NOTIFY_EMAIL, SCHEDULE_MINUTES: e.SCHEDULE_MINUTES, UNPAYWALL_EMAIL: e.UNPAYWALL_EMAIL, CROSSREF_EMAIL: e.CROSSREF_EMAIL,
   SCREENSHOT_ENDPOINT: e.SCREENSHOT_ENDPOINT, SCREENSHOT_TOKEN: e.SCREENSHOT_TOKEN, HOST_ACCOUNTS: true, DEFER_EVIDENCE: e.DEFER_EVIDENCE ?? "1", AUDIT_ANCHOR_KEY: e.AUDIT_ANCHOR_KEY || createHmac("sha256", secret).update("literasift-audit-anchor").digest("hex"), LIBRARY_PATH: dataDir + "/library" };
+
+env.PUBMED_TRANSPORT = await makeBioEntrez(e.BIOPYTHON_BIN);
+console.log("NCBI transport: " + (env.PUBMED_TRANSPORT ? "Biopython Bio.Entrez" : "native HTTP"));
 
 const pdfTextFn = await makePdfTextFn(), ocrFn = await makeOcrFn();
 // The reader says how it got the text (text layer or OCR) so the evidence record can show it: OCR is used only when the text layer is unusable.
@@ -247,7 +251,7 @@ async function handler(req, res) {
     if (!FONT_FILES.has(name)) return send(res, 404, "Not found", { "Content-Type": "text/plain" });
     return send(res, 200, await readFile(new URL("./fonts/" + name + ".woff2", import.meta.url)), { "Content-Type": "font/woff2", "Cache-Control": "public, max-age=31536000, immutable" });
   }
-  if (path === "/healthz") return send(res, 200, "ok " + await deployedVersion(), { "Content-Type": "text/plain" });
+  if (path === "/healthz") return send(res, 200, "ok " + await deployedVersion(), { "Content-Type": "text/plain", "X-LiteraSift-NCBI": env.PUBMED_TRANSPORT ? "bio-entrez" : "native-http" });
   const ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0].trim();
   const form = async () => new URLSearchParams((await readBody(req, 10000)).toString());
 
