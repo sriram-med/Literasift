@@ -187,3 +187,27 @@ test("a schedule line in pasted settings sets the client's automatic pull schedu
   const bad = await t.call(MANAGER, "/api/saved-search-bulk", { client: "a", text: "schedule | every: monthly" });
   assert.equal(bad.body.failed, 1);
 });
+
+test("Search Change Lab exposes known PMID losses and records only a complete comparison on the new version", async () => {
+  const {t,watches}=await setup();
+  const request={key:key(watches[0]),mode:"custom",customQuery:"proposed",compare:true,knownPmids:"1, 3",dateField:"pdat",from:dAgo(6),to:dAgo(0)};
+  const fake = incomplete => async url => {
+    const term = new URL(url).searchParams.get("term");
+    const ids = term.includes("proposed") ? ["2","3"] : ["1","2"];
+    return Response.json({esearchresult:{count:incomplete ? "501" : "2",idlist:ids}});
+  };
+  assert.equal((await t.call(SCREENER,"/api/saved-search",request)).status,403);
+  const preview = await withFetch(fake(false),()=>t.call(MANAGER,"/api/saved-search",request));
+  assert.equal(preview.status,200);
+  assert.deepEqual(preview.body.comparison.added,["3"]);
+  assert.deepEqual(preview.body.comparison.removed,["1"]);
+  assert.deepEqual(preview.body.comparison.known,[{id:"1",before:true,after:false},{id:"3",before:false,after:true}]);
+  assert.equal((await t.state()).watches.find(w=>w.id==="ca").query,"((calcium acetate))");
+  const incomplete = await withFetch(fake(true),()=>t.call(MANAGER,"/api/saved-search",{...request,save:true}));
+  assert.equal(incomplete.status,409);
+  const applied = await withFetch(fake(false),()=>t.call(MANAGER,"/api/saved-search",{...request,save:true}));
+  assert.equal(applied.status,200);
+  const versions=(await t.state()).watches.find(w=>w.id==="ca").versions;
+  assert.equal(versions[0].query,"((calcium acetate))");
+  assert.deepEqual(versions.at(-1).comparison.removed,["1"]);
+});

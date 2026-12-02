@@ -3784,6 +3784,21 @@ async function esearchInfo(env, term) {
   try { const { esearchresult: r } = await withRetry(env, () => pubmed(env, "esearch", { term, retmode:"json", retmax:"0" })); const c = Number(r?.count); if (r?.count === undefined || !Number.isFinite(c)) return null; return { count:c, translation:String(r.querytranslation || ""), warnings:warnList(r) }; }
   catch { return null; }
 }
+async function compareSavedSearch(env, before, after, from, to, basis, known) {
+  const limit = 500;
+  const fetchSet = async query => {
+    const term = searchTerm(query,from,to,basis);
+    const { esearchresult:r } = await withRetry(env,()=>pubmed(env,"esearch",{ term,retmode:"json",retmax:String(limit) }));
+    const count = Number(r?.count), ids = uniq(r?.idlist || []);
+    return { term,count,ids,complete:r?.count !== undefined && Number.isSafeInteger(count) && count >= 0 && count <= limit && ids.length === count };
+  };
+  const left = await fetchSet(before), right = before === after ? left : await fetchSet(after);
+  const base = { from,to,basis:DATE_BASIS_LABEL[basis],before: left.term,after: right.term,beforeCount:left.count,afterCount:right.count,at:new Date().toISOString() };
+  if (!left.complete || !right.complete) return { ...base, complete:false, error:"PubMed did not return a complete set within 500 results per query. Try a shorter date range." };
+  const previous = new Set(left.ids), proposed = new Set(right.ids);
+  return { ...base, complete:true, added:right.ids.filter(id => !previous.has(id)), removed:left.ids.filter(id => !proposed.has(id)),
+    known:known.map(id => ({ id,before:previous.has(id),after:proposed.has(id) })) };
+}
 const countAny = async (env, term) => (await esearchInfo(env, term))?.count ?? null;
 const saveKb = async (env, kb) => { kb.updatedAt = new Date().toISOString(); await env.BUCKET.put(KB_KEY, JSON.stringify(kb), { httpMetadata:{ contentType:"application/json" } }); };
 function kbLookup(kb, text) {
@@ -7624,8 +7639,19 @@ async function apiCore(request, env, path) {
     const spec = searchSpec(state, draft, {});
     if (!spec.query) return json({ error:"The search is empty: give the molecule at least one name." }, 400);
     if (spec.query.length > 1500) return json({ error:"The search became too long; use fewer names." }, 400);
+    const currentSpec = searchSpec(state,w,{});
+    let comparison = null;
+    if (body.compare === true) {
+      if (!isMgr) return json({ error:"Only a manager can compare proposed changes." },403);
+      if (!isDate(body.from) || !isDate(body.to) || body.from > body.to || Date.parse(body.to)-Date.parse(body.from) > 30*86400000)
+        return json({ error:"Choose a comparison range of up to 31 days." },400);
+      const known = uniq(String(body.knownPmids || "").slice(0,1000).split(/[\s,]+/).filter(id => /^\d{1,12}$/.test(id))).slice(0,20);
+      try { comparison = await compareSavedSearch(withSettings(env,state),currentSpec.query,spec.query,body.from,body.to,basisOf(body.dateField),known); }
+      catch { comparison = { complete:false,error:"PubMed comparison failed. Retry the comparison." }; }
+      if (body.save === true && !comparison.complete) return json({ error:comparison.error },409);
+    }
     let count = null;
-    if (body.count === true || (body.save !== true && body.noCount !== true)) {
+    if (!comparison && (body.count === true || (body.save !== true && body.noCount !== true))) {
       // A live count from PubMed for the chosen dates (or all dates), with PubMed's own reading of the search.
       const cfg = withSettings(env, state), basis = basisOf(body.dateField), dated = isDate(body.from) && isDate(body.to) && body.from <= body.to;
       const term = dated ? searchTerm(spec.query, body.from, body.to, basis) : spec.query;
@@ -7635,19 +7661,24 @@ async function apiCore(request, env, path) {
     if (body.save === true) {
       if (!isMgr) return json({ error:"Only a manager can change a saved search." }, 403);
       const before = view(w);
-      await write(env, data => { const cur = data.watches.find(x => watchKey(x) === watchKey(w)); if (!cur) throw new Error("That saved search was removed.");
+      const applied = await write(env, data => { const cur = data.watches.find(x => watchKey(x) === watchKey(w)); if (!cur) throw new Error("That saved search was removed.");
+        if (comparison && (searchSpec(data,cur,{}).query !== currentSpec.query || searchSpec(data,cur,{}).queryVersion !== currentSpec.queryVersion)) return false;
+        const queryChanged = cur.query !== spec.query;
         const next = { ...cur, names:draft.names, searchMode:draft.searchMode, filters:draft.filters, countries:draft.countries || [], query:spec.query };
         next.customQuery = draft.searchMode === "custom" ? draft.customQuery : undefined;   // undefined (not deleted), so the old custom query is not carried over
         commitWatch(data, next, email, "saved search edited");
         // Nothing was ever pulled with the earlier search (a molecule just added): the saved search then applies to every date, so the automatic
         // catch-up for earlier days does not run the old search. Once pulls exist, an edit applies from today and past pulls keep their version.
         const saved = data.watches.find(x => watchKey(x) === watchKey(next)), pulled = (data.runs || []).some(r => samePf(saved, r.portfolio) && (r.molecule || "") === saved.molecule);
-        const last = saved.versions[saved.versions.length - 1]; if (!pulled && last) { last.effectiveFrom = "0000-00-00"; last.note = "saved search edited (applies to all dates: nothing pulled before)"; } });
+        const last = saved.versions[saved.versions.length - 1]; if (!pulled && last) { last.effectiveFrom = "0000-00-00"; last.note = "saved search edited (applies to all dates: nothing pulled before)"; }
+        if (comparison && last && queryChanged) last.comparison = comparison;
+        return true; });
+      if (!applied) return json({ error:"The saved query changed during comparison. Reopen the editor and compare again." },409);
       await audit(env, { by:email, action:"saved-search.edit", target:w.portfolio + " · " + w.molecule, detail:{ before:{ mode:before.mode, names:before.names, filters:before.filters, query:before.query }, after:{ mode:spec.mode, names:draft.names, filters:spec.filters, query:spec.query } } });
       const fresh = (await load(env)).state.watches.find(x => watchKey(x) === watchKey(w));
       return json({ saved:true, search:fresh ? view(fresh) : null, count });
     }
-    return json({ preview:{ mode:spec.mode, modeLabel:spec.modeLabel, names:spec.names.slice(1), query:spec.query, filters:spec.filters }, count });
+    return json({ preview:{ mode:spec.mode, modeLabel:spec.modeLabel, names:spec.names.slice(1), query:spec.query, filters:spec.filters }, count, comparison });
   }
   if (path === "/api/name-variants" && viewer) {
     // Spelling variants (aciclovir/acyclovir, sulphate/sulfate, ...) are only suggested; an operator approves them as names of the molecule.
@@ -13361,6 +13392,7 @@ function ssEditor(x){
     '<div class="wide"><span class="sub">Mode</span>'+SS_MODES.map(m=>'<label class="check"><input type="radio" name="mode" value="'+m[0]+'"'+(x.mode===m[0]?" checked":"")+'>&nbsp;<b>'+m[1]+'</b>: '+m[2]+'</label>').join("")+'</div>'+
     '<label class="wide">Custom PubMed query (used only in Custom mode)<textarea name="customQuery" rows="3" placeholder="e.g. (&quot;calcium acetate&quot;[tiab] OR PhosLo[tiab]) AND hyperphosphatemia">'+esc(x.customQuery||"")+'</textarea></label>'+
     '<div class="wide filtrow">'+SS_FILTERS.map(f=>'<label class="check"><input type="checkbox" name="'+f[0]+'"'+(x.filters&&x.filters[f[0]]?" checked":"")+'>&nbsp;'+f[1]+'</label>').join("")+'</div>'+
+    '<details class="wide"><summary>Search Change Lab</summary><label class="check"><input type="checkbox" name="compare"> Compare current and proposed PubMed results before saving</label><label>Known PMIDs to check within the selected dates (optional)<input name="knownPmids" maxlength="1000" placeholder="Up to 20 PMIDs"></label><p class="sub">Choose up to 31 days above. Preview shows the difference. Saving with comparison enabled checks PubMed again and records the comparison with the new query version.</p></details>'+
     '<div class="wide" id="sspv-'+k+'"></div>'+
     '<div class="wide" style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn outline sm" data-sspreview="'+k+'">Preview and count</button><button type="button" class="btn sm" data-sssave="'+k+'">Save search</button><span class="sub">A saved change is a new query version from today; past pulls keep the version they ran with.</span></div></form>';
 }
@@ -13370,7 +13402,7 @@ function ssDatesRow(key){const k=esc(key),o=(cpState.ssOwn||{})[key],today=istTo
     '<span class="fbar" style="margin:0">'+[["7","Past week"],["30","30 days"],["90","3 months"],["365","12 months"]].map(r=>'<button type="button" class="fchip" data-ssrange="'+r[0]+'" data-sskey2="'+k+'">'+r[1]+'</button>').join("")+'</span>'+
     '<button type="button" class="btn outline sm" data-ssdatesoff="'+k+'">Use the dates above</button></div>';}
 function ssDraft(key){const f=document.querySelector('[data-ssform="'+CSS.escape(key)+'"]');if(!f)return null;const e=f.elements,mode=[...f.querySelectorAll('input[name=mode]')].find(r=>r.checked);
-  return {key,names:e.names.value,countries:e.countries.value,mode:mode?mode.value:"pubmed",customQuery:e.customQuery.value,filters:Object.fromEntries(SS_FILTERS.map(x=>[x[0],e[x[0]].checked]))};}
+  return {key,names:e.names.value,countries:e.countries.value,mode:mode?mode.value:"pubmed",customQuery:e.customQuery.value,compare:e.compare.checked,knownPmids:e.knownPmids.value,filters:Object.fromEntries(SS_FILTERS.map(x=>[x[0],e[x[0]].checked]))};}
 function ssOwn(key){const o=(cpState.ssOwn||{})[key];return o&&o.from&&o.to?o:null;}
 function ssStFor(key,st){const o=ssOwn(key);if(!o)return st;const v={...st,from:o.from,to:o.to};delete v.allDates;return v;}
 function ssOwnMap(sel){const m={};for(const k of sel){const o=ssOwn(k);if(o)m[k]={from:o.from,to:o.to};}return m;}
@@ -13423,6 +13455,15 @@ async function ssCount(key){cpState.ssCounts=cpState.ssCounts||{};cpState.ssCoun
 async function ssPreview(key,save,btn){const d=ssDraft(key);if(!d)return;btn.disabled=true;const out=$("sspv-"+key);
   try{const r=await api("saved-search",{...d,...ssDates(key),save:!!save,count:true});
     if(save){const i=(cpState.ssList||[]).findIndex(x=>x.key===key);if(i>=0&&r.search)cpState.ssList[i]=r.search;cpState.ssEdit="";cpState.ssCounts=cpState.ssCounts||{};if(r.count)cpState.ssCounts[key]=r.count;ssDraw();message("Saved search updated. Pulls and the daily automatic pull use it from today.");try{await refresh();}catch(_){}return;}
+    if(r.comparison){
+      const c=r.comparison;
+      if(out)out.innerHTML=!c.complete?'<p role="alert">'+esc(c.error)+'</p>':
+        '<div class="purgesum"><b>'+c.beforeCount+' current → '+c.afterCount+' proposed</b> <span class="sub">'+esc(c.basis)+' · '+esc(c.from)+' to '+esc(c.to)+'</span></div>'+
+        '<p>Added ('+c.added.length+'): '+esc(c.added.join(", ")||"None")+'</p><p>Removed ('+c.removed.length+'): '+esc(c.removed.join(", ")||"None")+'</p>'+
+        (c.known.length?'<p>Known PMIDs: '+c.known.map(x=>esc(x.id)+' '+(x.after?"in proposed results":x.before?"removed":"outside both result sets")).join(" · ")+'</p>':"")+
+        '<details><summary>Exact searches</summary><p>Current <code>'+esc(c.before)+'</code></p><p>Proposed <code>'+esc(c.after)+'</code></p></details>';
+      btn.disabled=false;return;
+    }
     const c=r.count||{};if(out)out.innerHTML='<div class="purgesum"><b>'+(c.error?esc(c.error):esc(String(c.count==null?"?":c.count))+" in PubMed")+'</b><span class="sub">'+esc(c.dateBasisLabel||"")+(c.from?" · "+esc(c.from)+" to "+esc(c.to):"")+'</span></div><div class="sub"><b>Query</b> <code>'+esc(r.preview.query)+'</code></div>'+(c.translation?'<div class="sub"><b>PubMed read it as</b> <code>'+esc(c.translation)+'</code></div>':"")+(c.warnings&&c.warnings.length?'<div class="sub" style="color:var(--amber)">PubMed: '+esc(c.warnings.join("; "))+'</div>':"");}
   catch(err){if(out)out.innerHTML='<div class="sub" style="color:var(--red)">'+esc(err.message)+'</div>';else message(err.message,true);}btn.disabled=false;}
 function minePullHtml(){
