@@ -1,0 +1,557 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-02T12:12:27+00:00",
+  "title": "Design System: LiteraSift public site",
+  "extensions": {
+    "scope": "Public pages in server/index.mjs only; the signed-in app (worker/index.js) keeps its own look and is outside this system for now.",
+    "colorMeta": {
+      "ground": {
+        "role": "neutral",
+        "displayName": "Graphite",
+        "canonical": "#1c1b19",
+        "tonalRamp": [
+          "#0c0b09",
+          "#262523",
+          "#434240",
+          "#62615f",
+          "#838280",
+          "#a6a5a2",
+          "#cac9c6",
+          "#f0eeeb"
+        ]
+      },
+      "ground-raised": {
+        "role": "neutral",
+        "displayName": "Raised Graphite",
+        "canonical": "#25241f",
+        "tonalRamp": [
+          "#0c0b07",
+          "#262520",
+          "#43423d",
+          "#62615b",
+          "#84827c",
+          "#a6a59f",
+          "#cbc9c3",
+          "#f0efe8"
+        ]
+      },
+      "seam": {
+        "role": "neutral",
+        "displayName": "Seam",
+        "canonical": "#34322b",
+        "tonalRamp": [
+          "#0d0b06",
+          "#27251e",
+          "#44423b",
+          "#636159",
+          "#85827a",
+          "#a7a59c",
+          "#ccc9c0",
+          "#f1eee5"
+        ]
+      },
+      "wire": {
+        "role": "neutral",
+        "displayName": "Wire",
+        "canonical": "#9a9384",
+        "tonalRamp": [
+          "#0d0b07",
+          "#28251e",
+          "#464238",
+          "#676154",
+          "#888274",
+          "#aaa499",
+          "#cdc9c0",
+          "#f1eee8"
+        ]
+      },
+      "ink": {
+        "role": "neutral",
+        "displayName": "Bone Ink",
+        "canonical": "#f1ede3",
+        "tonalRamp": [
+          "#0e0b05",
+          "#28251d",
+          "#45423a",
+          "#646158",
+          "#868279",
+          "#a8a59b",
+          "#cdc9bf",
+          "#f2eee4"
+        ]
+      },
+      "ink-muted": {
+        "role": "neutral",
+        "displayName": "Ash Ink",
+        "canonical": "#c3bcac",
+        "tonalRamp": [
+          "#0d0b07",
+          "#28251e",
+          "#464238",
+          "#666154",
+          "#888274",
+          "#aaa599",
+          "#cdc9c0",
+          "#f1eee8"
+        ]
+      },
+      "ink-faint": {
+        "role": "neutral",
+        "displayName": "Faint Ink",
+        "canonical": "#9d968a",
+        "tonalRamp": [
+          "#0f0a03",
+          "#2a241a",
+          "#474137",
+          "#676055",
+          "#888176",
+          "#aba498",
+          "#d0c8bc",
+          "#f5ede0"
+        ]
+      },
+      "brass": {
+        "role": "secondary",
+        "displayName": "Spun Brass",
+        "canonical": "#b98b3e",
+        "tonalRamp": [
+          "#140800",
+          "#352000",
+          "#593b00",
+          "#805909",
+          "#a37a36",
+          "#c19f6b",
+          "#dfc59d",
+          "#feecd0"
+        ]
+      },
+      "brass-highlight": {
+        "role": "secondary",
+        "displayName": "Brass Highlight",
+        "canonical": "#ecc77d",
+        "tonalRamp": [
+          "#130900",
+          "#322200",
+          "#553e05",
+          "#7a5c15",
+          "#9d7d3b",
+          "#bba16e",
+          "#dbc7a0",
+          "#fbedd2"
+        ]
+      },
+      "brass-shadow": {
+        "role": "secondary",
+        "displayName": "Brass Shadow",
+        "canonical": "#6e5020",
+        "tonalRamp": [
+          "#120901",
+          "#31220b",
+          "#533e1e",
+          "#785c32",
+          "#9a7d52",
+          "#b9a17e",
+          "#d9c6ab",
+          "#faecda"
+        ]
+      },
+      "plate": {
+        "role": "neutral",
+        "displayName": "Label Paper",
+        "canonical": "#efe9db",
+        "tonalRamp": [
+          "#0f0b03",
+          "#29251a",
+          "#464236",
+          "#666155",
+          "#878275",
+          "#aaa597",
+          "#cec9bb",
+          "#f4eee0"
+        ]
+      },
+      "plate-ink": {
+        "role": "neutral",
+        "displayName": "Plate Ink",
+        "canonical": "#24221d",
+        "tonalRamp": [
+          "#0d0b07",
+          "#272520",
+          "#44423c",
+          "#63615b",
+          "#85827c",
+          "#a7a59e",
+          "#ccc9c2",
+          "#f1eee7"
+        ]
+      },
+      "plate-ink-muted": {
+        "role": "neutral",
+        "displayName": "Plate Ink Muted",
+        "canonical": "#5a5141",
+        "tonalRamp": [
+          "#0d0b07",
+          "#29241d",
+          "#474136",
+          "#686051",
+          "#8a8172",
+          "#aba497",
+          "#cec8be",
+          "#f2eee7"
+        ]
+      },
+      "field": {
+        "role": "neutral",
+        "displayName": "Field Paper",
+        "canonical": "#fbf8f1",
+        "tonalRamp": [
+          "#0d0b07",
+          "#272520",
+          "#44423c",
+          "#63615b",
+          "#85827c",
+          "#a8a59e",
+          "#ccc9c2",
+          "#f1eee7"
+        ]
+      },
+      "field-stroke": {
+        "role": "neutral",
+        "displayName": "Field Stroke",
+        "canonical": "#8a7f68",
+        "tonalRamp": [
+          "#0e0b05",
+          "#29241a",
+          "#484132",
+          "#6a604c",
+          "#8b816c",
+          "#ada493",
+          "#cfc8bb",
+          "#f3eee4"
+        ]
+      },
+      "signal-amber": {
+        "role": "primary",
+        "displayName": "Signal Amber",
+        "canonical": "#f0b429",
+        "tonalRamp": [
+          "#170700",
+          "#391f00",
+          "#5f3900",
+          "#885600",
+          "#ab7800",
+          "#c89e49",
+          "#e5c488",
+          "#ffecc2"
+        ]
+      },
+      "signal-amber-hover": {
+        "role": "primary",
+        "displayName": "Signal Amber, hover",
+        "canonical": "#ffc94d",
+        "tonalRamp": [
+          "#160800",
+          "#372000",
+          "#5c3b00",
+          "#845800",
+          "#a87a00",
+          "#c59f4e",
+          "#e2c58a",
+          "#ffecc4"
+        ]
+      },
+      "alert": {
+        "role": "error",
+        "displayName": "Alert",
+        "canonical": "#ffb4a6",
+        "tonalRamp": [
+          "#170604",
+          "#3a1b16",
+          "#60342c",
+          "#8a4e44",
+          "#ae6f64",
+          "#cb968c",
+          "#e8beb6",
+          "#ffe7e1"
+        ]
+      },
+      "alert-ground": {
+        "role": "error",
+        "displayName": "Alert Ground",
+        "canonical": "#3b1f1a",
+        "tonalRamp": [
+          "#120907",
+          "#30211e",
+          "#523c37",
+          "#775953",
+          "#997a74",
+          "#b99e99",
+          "#d9c4bf",
+          "#faebe8"
+        ]
+      },
+      "good": {
+        "role": "success",
+        "displayName": "Good",
+        "canonical": "#b4e3b0",
+        "tonalRamp": [
+          "#040e04",
+          "#172b15",
+          "#2d4a2b",
+          "#466d44",
+          "#678e64",
+          "#8fb08c",
+          "#b8d2b6",
+          "#e3f4e1"
+        ]
+      },
+      "good-ground": {
+        "role": "success",
+        "displayName": "Good Ground",
+        "canonical": "#1f3320",
+        "tonalRamp": [
+          "#070d07",
+          "#1e281e",
+          "#384738",
+          "#536754",
+          "#748974",
+          "#99ab99",
+          "#c0cec0",
+          "#e8f2e8"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Display",
+        "purpose": "Landing headline only, uppercase; second sentence in brass-highlight."
+      },
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "Tier and pan headings, uppercase."
+      },
+      "title": {
+        "displayName": "Rim Plate",
+        "purpose": "Stage plates on rims ('No. 1 Pull'); 19px as the heading of single-form pages."
+      },
+      "figure": {
+        "displayName": "Figure",
+        "purpose": "Tabular counts on held plates."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Running text, max 60ch."
+      },
+      "body-lead": {
+        "displayName": "Lead",
+        "purpose": "Landing mechanism sentence, max 40ch."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Form labels, uppercase."
+      },
+      "action": {
+        "displayName": "Action",
+        "purpose": "Button text, uppercase."
+      }
+    },
+    "shadows": [
+      {
+        "name": "rim",
+        "value": "inset 0 1px 0 #fff3d055,inset 0 -1px 0 #0006,0 10px 22px -14px #000",
+        "purpose": "Every brass rim: top highlight, bottom edge, short cast shadow."
+      },
+      {
+        "name": "hung-plate",
+        "value": "0 14px 26px -18px #000, 0 2px 4px #0005",
+        "purpose": "Held-back label plates hung on the mesh."
+      },
+      {
+        "name": "inset-plate",
+        "value": "inset 0 1px 2px #0003, 0 1px 0 #fff6",
+        "purpose": "Rim plates set into brass."
+      },
+      {
+        "name": "field",
+        "value": "inset 0 2px 3px #0000001f",
+        "purpose": "Pressed-in inputs."
+      },
+      {
+        "name": "button",
+        "value": "inset 0 -2px 0 #0003, 0 6px 14px -8px #000",
+        "purpose": "Primary button."
+      },
+      {
+        "name": "knockout",
+        "value": "0 0 0 14px #1c1b19",
+        "purpose": "Graphite spread behind tier copy so text never sits on mesh."
+      }
+    ],
+    "gradients": [
+      {
+        "name": "brass-rim",
+        "value": "linear-gradient(180deg,#ecc77d 0,#d3a95c 14%,#b98b3e 46%,#8f6a2c 82%,#6e5020 100%)",
+        "purpose": "Rims; the only gradient family."
+      },
+      {
+        "name": "brass-lid",
+        "value": "linear-gradient(180deg,#ecc77d 0,#dcb36a 30%,#cfa255 100%)",
+        "purpose": "The lighter lid carrying the sign-in form."
+      }
+    ],
+    "textures": [
+      {
+        "name": "woven-mesh",
+        "value": "Generated SVG tile, two-by-two cells with over-under wires, stroke #9a9384 at 50% opacity, width max(1.2, pitch*0.16)",
+        "purpose": "Tier beds; pitch 16, 13, 10, 8 down the stack, 10 on single-form pages."
+      }
+    ],
+    "motion": [
+      {
+        "name": "ease-out-expo",
+        "value": "cubic-bezier(.16,1,.3,1)",
+        "purpose": "All movement: button press, shake, drop."
+      },
+      {
+        "name": "button",
+        "value": "background .2s, transform .2s",
+        "purpose": "Hover and 1px press."
+      },
+      {
+        "name": "tier-shake",
+        "value": "0.5s horizontal jitter (-3, 3, -2, 1px)",
+        "purpose": "Once per tier as it enters view; removed under reduced motion."
+      },
+      {
+        "name": "drop",
+        "value": "transform 1s, opacity .4s",
+        "purpose": "Amber drop moves to the newest tier's dot, then into the pan dish; fade only under reduced motion."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "stack",
+        "value": "900px"
+      },
+      {
+        "name": "narrow",
+        "value": "560px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "The one action per view: amber, engraved caps.",
+      "html": "<button class=\"ds-btn\">Sign in</button>",
+      "css": ".ds-btn{min-height:46px;padding:0 22px;border:0;border-radius:2px;background:#f0b429;color:#24221d;font:700 17px/1 \"Barlow Condensed\",\"Arial Narrow\",sans-serif;letter-spacing:.12em;text-transform:uppercase;cursor:pointer;box-shadow:inset 0 -2px 0 #0003,0 6px 14px -8px #000;transition:background .2s,transform .2s cubic-bezier(.16,1,.3,1)}.ds-btn:hover{background:#ffc94d}.ds-btn:active{transform:translateY(1px)}.ds-btn:focus-visible{outline:2px solid #24221d;outline-offset:2px;box-shadow:0 0 0 5px #f0b429}"
+    },
+    {
+      "name": "Text Field",
+      "kind": "input",
+      "refersTo": "input",
+      "description": "Pressed-in paper field with an engraved caps label.",
+      "html": "<div class=\"ds-wrap\"><label class=\"ds-label\">Email<input class=\"ds-input\" type=\"email\"></label></div>",
+      "css": ".ds-wrap{background:#25241f;padding:20px;width:320px}.ds-label{display:grid;gap:6px;font:600 13px/1.2 \"Barlow Condensed\",\"Arial Narrow\",sans-serif;letter-spacing:.14em;text-transform:uppercase;color:#c3bcac}.ds-input{width:100%;min-height:46px;padding:10px 12px;border:1px solid #8a7f68;border-radius:2px;background:#fbf8f1;color:#24221d;font:500 16px/1.3 \"Barlow\",system-ui,sans-serif;box-shadow:inset 0 2px 3px #0000001f;box-sizing:border-box}.ds-input:focus{outline:2px solid #24221d;outline-offset:1px;border-color:#24221d}"
+    },
+    {
+      "name": "Tier Rim",
+      "kind": "custom",
+      "refersTo": "rim-plate",
+      "description": "Brass rim with a numbered stage plate, an output reading and an unlit dot socket.",
+      "html": "<div class=\"ds-rim\"><span class=\"ds-plate\">No. 2 <b>Screen</b></span><span class=\"ds-out\">37 kept for safety review</span><span class=\"ds-dot\"></span></div>",
+      "css": ".ds-rim{display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:54px;padding:8px 24px;background:linear-gradient(180deg,#ecc77d 0,#d3a95c 14%,#b98b3e 46%,#8f6a2c 82%,#6e5020 100%);box-shadow:inset 0 1px 0 #fff3d055,inset 0 -1px 0 #0006,0 10px 22px -14px #000}.ds-plate{display:inline-flex;align-items:baseline;gap:10px;background:#efe9db;color:#24221d;font:700 15px/1 \"Barlow Condensed\",\"Arial Narrow\",sans-serif;letter-spacing:.12em;text-transform:uppercase;padding:7px 12px 6px;border-radius:2px;box-shadow:inset 0 1px 2px #0003,0 1px 0 #fff6}.ds-plate b{font-weight:500;letter-spacing:.08em;color:#5d5546}.ds-out{font:600 15px/1.2 \"Barlow Condensed\",\"Arial Narrow\",sans-serif;letter-spacing:.08em;text-transform:uppercase;color:#231a08;font-variant-numeric:tabular-nums}.ds-dot{width:14px;height:14px;border-radius:50%;background:#3a2a0e;box-shadow:inset 0 1px 2px #000a}"
+    },
+    {
+      "name": "Mesh Bed",
+      "kind": "custom",
+      "description": "Woven wire bed under a rim; copy sits on a graphite knockout, never on the wire.",
+      "html": "<div class=\"ds-bed\"><div class=\"ds-copy\"><h2>A screener decides.</h2><p>Suggestions only suggest.</p></div></div>",
+      "css": ".ds-bed{padding:36px 24px;background:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20'%3E%3Cpath d='M0 5H20M0 15H20M5 0V20M15 0V20' stroke='%239a9384' stroke-opacity='.5' stroke-width='1.6'/%3E%3C/svg%3E\"),#1c1b19;border-inline:1px solid #34322b}.ds-copy{display:inline-block;background:#1c1b19;box-shadow:0 0 0 14px #1c1b19;color:#f1ede3}.ds-copy h2{margin:0 0 12px;font:700 32px/1 \"Barlow Condensed\",\"Arial Narrow\",sans-serif;letter-spacing:.01em;text-transform:uppercase}.ds-copy p{margin:0;color:#c3bcac;font:16px/1.55 \"Barlow\",system-ui,sans-serif}"
+    },
+    {
+      "name": "Held Plate",
+      "kind": "card",
+      "refersTo": "held-plate",
+      "description": "Paper label hung on the mesh showing what a stage held back, always stamped as sample data.",
+      "html": "<aside class=\"ds-held\"><h3>Held back: sent back <span>2</span></h3><ul><li><span>Sample S-0391</span><span>Seriousness missing</span></li></ul><span class=\"ds-sample\">Sample week \u00b7 synthetic data</span></aside>",
+      "css": ".ds-held{position:relative;width:320px;background:#efe9db;color:#24221d;padding:22px 20px 16px;display:grid;gap:10px;border-radius:2px;box-shadow:0 14px 26px -18px #000,0 2px 4px #0005;rotate:-.6deg;font:16px/1.55 \"Barlow\",system-ui,sans-serif}.ds-held::before{content:'';position:absolute;top:9px;left:50%;width:9px;height:9px;margin-left:-4.5px;border-radius:50%;background:#1c1b19;box-shadow:inset 0 1px 2px #000}.ds-held h3{margin:0;display:flex;justify-content:space-between;gap:12px;font:700 14px/1.25 \"Barlow Condensed\",\"Arial Narrow\",sans-serif;letter-spacing:.12em;text-transform:uppercase;color:#4a4232}.ds-held h3 span{color:#24221d;font-size:26px;letter-spacing:0;font-variant-numeric:tabular-nums}.ds-held ul{margin:0;padding:0;list-style:none}.ds-held li{display:flex;justify-content:space-between;gap:12px;font-size:14px;border-top:1px dashed #b5aa92;padding-top:6px}.ds-held li span:first-child{font-weight:600}.ds-sample{font:600 12px/1.2 \"Barlow Condensed\",\"Arial Narrow\",sans-serif;letter-spacing:.14em;text-transform:uppercase;color:#5a5141}"
+    },
+    {
+      "name": "Output Tag",
+      "kind": "chip",
+      "refersTo": "output-tag",
+      "description": "Small paper plate naming one deliverable that leaves the pan.",
+      "html": "<span class=\"ds-tag\">Client pack (ZIP)</span>",
+      "css": ".ds-tag{display:inline-block;background:#efe9db;color:#24221d;font:600 14px/1 \"Barlow Condensed\",\"Arial Narrow\",sans-serif;letter-spacing:.1em;text-transform:uppercase;padding:8px 10px;border-radius:2px}"
+    },
+    {
+      "name": "Form Message",
+      "kind": "custom",
+      "refersTo": "message-error",
+      "description": "Inline error or success line inside a form.",
+      "html": "<p class=\"ds-msg ds-err\">That email and password don't match.</p><p class=\"ds-msg ds-ok\">Check your email for a reset link.</p>",
+      "css": ".ds-msg{margin:0 0 8px;font:500 15px/1.4 \"Barlow\",system-ui,sans-serif;padding:9px 12px;border-radius:2px}.ds-err{background:#3b1f1a;color:#ffb4a6;border:1px solid #7a3a2e}.ds-ok{background:#1f3320;color:#b4e3b0;border:1px solid #3f6b3c}"
+    },
+    {
+      "name": "Page Navigation",
+      "kind": "nav",
+      "description": "Condensed caps anchors on graphite, top right of the landing.",
+      "html": "<nav class=\"ds-nav\"><a href=\"#\">How it sifts</a><a href=\"#\">Sign in</a></nav>",
+      "css": ".ds-nav{display:flex;gap:26px;background:#1c1b19;padding:16px;font:600 14px/1 \"Barlow Condensed\",\"Arial Narrow\",sans-serif;letter-spacing:.16em;text-transform:uppercase}.ds-nav a{color:#c3bcac;text-decoration:none;padding:8px 0}.ds-nav a:hover{color:#f1ede3}.ds-nav a:focus-visible{outline:2px solid #f0b429;outline-offset:3px;border-radius:2px}"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Test Sieve Stack",
+    "overview": "The public site is a laboratory sieve stack in section: a brass lid carrying the sign-in, numbered tiers of woven mesh that get finer as they descend, and a pan. Each tier is a real stage of the weekly literature loop and hangs a paper label of what it held back. One amber drop travels down and lands in the pan. Brass is structure, paper is information, graphite is ground, amber is the one signal. Single-form pages are one tier of the same stack.",
+    "keyCharacteristics": [
+      "Graphite ground with brass horizontal bands; dark only.",
+      "Condensed engraved caps for naming, Barlow for explaining.",
+      "Woven-mesh SVG beds, pitch narrowing per tier.",
+      "Paper plates, 2px corners, for all labels and data.",
+      "One signal amber for the drop and the primary action."
+    ],
+    "rules": [
+      {
+        "name": "The One Drop Rule",
+        "body": "Amber appears on one moving drop and one primary action per view; tier dots stay unlit sockets until the drop sits in them.",
+        "section": "colors"
+      },
+      {
+        "name": "The Metal-Only Gradient Rule",
+        "body": "Gradients exist only to render brass.",
+        "section": "colors"
+      },
+      {
+        "name": "The Engraved Caps Rule",
+        "body": "Anything that names is Barlow Condensed uppercase with positive tracking; anything that explains is Barlow in sentence case.",
+        "section": "typography"
+      },
+      {
+        "name": "The Tabular Count Rule",
+        "body": "Every count uses tabular figures.",
+        "section": "typography"
+      },
+      {
+        "name": "The Machined Edge Rule",
+        "body": "Brass always carries its top highlight and bottom edge; a flat brass fill is not brass.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do build every new public surface as a tier: rim with plate, bed, closing edge.",
+      "Do keep amber to the drop and one primary action per view.",
+      "Do put information on paper plates and copy on graphite knockouts, never directly on mesh.",
+      "Do stamp any sample figure as synthetic on its plate.",
+      "Do keep focus visible with the amber or plate-ink outline."
+    ],
+    "donts": [
+      "Don't use cards, rounded panels or a split hero.",
+      "Don't use gradients anywhere but brass.",
+      "Don't load fonts, scripts or images from other origins.",
+      "Don't add a second accent; alert and good are for form messages only."
+    ]
+  }
+}

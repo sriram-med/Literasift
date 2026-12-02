@@ -124,7 +124,7 @@ const tiers = [
 const pan = ["Rejected articles report", "Safety-present report", "Article workbook", "Count image", "Client pack (ZIP)", "CIOMS and E2B(R3)"];
 const landingStyles = `
 .landing{overflow-x:hidden}
-.ls-bar{display:flex;justify-content:space-between;align-items:center;gap:20px;padding:18px clamp(20px,5vw,72px)}
+.ls-bar{display:flex;justify-content:space-between;align-items:center;gap:20px;padding:18px 0}
 .ls-bar .brand svg{width:158px;height:auto;display:block;color:var(--ink)}.ls-bar .brand svg tspan:last-child{fill:var(--brass-hi)}
 .ls-bar nav{display:flex;gap:26px;font:600 14px/1 var(--cond);letter-spacing:.16em;text-transform:uppercase}
 .ls-bar nav a{color:var(--ink-2);text-decoration:none;padding:8px 0}.ls-bar nav a:hover{color:var(--ink)}
