@@ -58,5 +58,23 @@ test("benchmark: clinical-passage screening spends fewer tokens with the same sc
   assert.ok(after.quality.unsupportedProposals <= before.quality.unsupportedProposals);
   assert.ok(after.quality.reviewerActions <= before.quality.reviewerActions, "savings do not move work to reviewers");
   assert.equal(off.efficiency.tokens, 0);
-  assert.equal(off.supportedFieldAccuracy, after.supportedFieldAccuracy, "on this set the rules already fill every supported field");
+  assert.ok(after.supportedFieldAccuracy >= off.supportedFieldAccuracy, "the AI workflow is never less accurate than rules alone");
+});
+
+test("benchmark: the evidence gate skips AI fields with no candidate in the text without losing an accepted proposal", async () => {
+  const open = await runBenchmark({ ai:true, optimize:{ ai:{ evidenceGate:"off" } } }), gated = await runBenchmark({ ai:true });
+  const task = (r, k) => r.efficiency.byTask[k] || { tokens:0, accepted:0, proposals:0 };
+  for (const k of ["ai.fill", "synchrony.ai.prepare", "ai.review"]) {
+    assert.ok(task(gated, k).tokens <= task(open, k).tokens, k + " never spends more with the gate");
+    assert.equal(task(gated, k).accepted, task(open, k).accepted, k + " keeps every accepted proposal");
+  }
+  const spend = r => ["ai.fill", "synchrony.ai.prepare", "ai.review"].reduce((n, k) => n + task(r, k).tokens, 0);
+  assert.ok(spend(gated) < spend(open) * 0.7, "data entry, preparation and check spend drops by more than 30% (" + spend(open) + " -> " + spend(gated) + ")");
+  assert.ok(gated.efficiency.medianTokensPerCompletedCase < open.efficiency.medianTokensPerCompletedCase);
+  assert.equal(gated.supportedFieldAccuracy, open.supportedFieldAccuracy);
+  assert.deepEqual(gated.quality.missedCases, open.quality.missedCases);
+  assert.ok(gated.quality.unsupportedProposals <= open.quality.unsupportedProposals);
+  assert.equal(gated.quality.reviewerActions, open.quality.reviewerActions, "no work moves to reviewers");
+  const skipped = Object.values(gated.efficiency.byTask).reduce((n, t) => n + t.skipped, 0);
+  assert.ok(skipped > 0, "skipped calls are recorded in the ledger");
 });

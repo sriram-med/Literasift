@@ -31,10 +31,10 @@ test("AI review flags a value the patient's own sentence contradicts, and drops 
   d.events[0].onset_date = f("day 9"); d.products[0].dose = f("800 mg"); await t.call(SCREENER, "/api/case-save", { id: c.id, status: "Draft", data: d });
   let sent = "";
   const model = async (url, init) => { sent = JSON.parse(init.body).messages[1].content; const L = sent.split("\n"), n = L.findIndex(l => /developed a rash on day 4/.test(l)), ids = Object.fromEntries(L.filter(l => /^f\d+ /.test(l)).map(l => [l.split(" ").slice(1, -2).join(" "), l.split(" ")[0]]));
-    const onset = Object.entries(ids).find(([k]) => /^onset/.test(k))[1], dose = Object.entries(ids).find(([k]) => /^dose/.test(k))[1];
+    const onset = Object.entries(ids).find(([k]) => /^onset/.test(k))[1], dose = Object.entries(ids).find(([k]) => /^dose/.test(k))?.[1] || "f0";
     return Response.json({ choices: [{ message: { content: JSON.stringify({ x: [{ f: onset, p: "The article says day 4", s: n, v: "day 4" }, { f: dose, p: "Dose differs", s: n, v: "1200 mg" }] }) } }], usage: { total_tokens: 150 } }); };
   const r = await withFetch(model, () => t.call(SCREENER, "/api/case-ai-review", { id: c.id })); assert.equal(r.status, 200, JSON.stringify(r.body));
-  assert.equal(r.body.issues.length, 1, "the quote it cannot support is dropped"); assert.match(r.body.issues[0].path, /onset_date/); assert.equal(r.body.issues[0].suggestion, "day 4"); assert.match(r.body.issues[0].sentence, /day 4/);
+  assert.ok(!/^f\d+ dose/m.test(sent), "the dose is quoted in the patient sentence, so the evidence gate does not send it"); assert.equal(r.body.issues.length, 1, "the quote it cannot support is dropped"); assert.match(r.body.issues[0].path, /onset_date/); assert.equal(r.body.issues[0].suggestion, "day 4"); assert.match(r.body.issues[0].sentence, /day 4/);
   const again = await withFetch(model, () => t.call(SCREENER, "/api/case-ai-review", { id: c.id })); assert.equal(again.body.cached, true, "same case, same text: no tokens");
 });
 

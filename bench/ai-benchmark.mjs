@@ -29,12 +29,12 @@ export const CASES = [
     title:"Acute kidney injury after high-dose aciclovir: a case report",
     abstract:"A 62-year-old woman developed acute kidney injury after aciclovir for herpes zoster. She recovered after the drug was stopped.",
     report:"A 62-year-old woman received aciclovir 800 mg five times daily for herpes zoster. On day 3 she developed acute kidney injury. Aciclovir was stopped and she recovered within one week.",
-    gold:[{ event:"acute kidney injury", age:"62", sex:"female", dose:"800 mg" }] },
+    gold:[{ event:"acute kidney injury", age:"62", sex:"female", dose:"800 mg", frequency:"five times daily", indication:"herpes zoster", outcome:"recovered" }] },
   { key:"multiple", label:"Multiple patients", pmid:"990002", cases:2, disposition:"potential_icsr", fullText:true,
     title:"Two cases of neurotoxicity with valaciclovir",
     abstract:"We describe two patients who developed neurotoxicity during valaciclovir treatment.",
     report:"Patient 1 was a 71-year-old man who received valaciclovir 1 g three times daily for herpes zoster. He developed confusion on day 2. Patient 2 was a 58-year-old woman who received valaciclovir 1 g three times daily for herpes labialis. She developed hallucinations on day 3. Both recovered after the drug was stopped.",
-    gold:[{ event:"confusion", age:"71", sex:"male", dose:"1 g" }, { event:"hallucinations", age:"58", sex:"female", dose:"1 g" }] },
+    gold:[{ event:"confusion", age:"71", sex:"male", dose:"1 g", frequency:"three times daily", indication:"herpes zoster", outcome:"recovered" }, { event:"hallucinations", age:"58", sex:"female", dose:"1 g", frequency:"three times daily", indication:"herpes labialis", outcome:"recovered" }] },
   { key:"unclear", label:"Unclear evidence (no identifiable patient)", pmid:"990003", cases:0, disposition:"excluded", fullText:true,
     title:"Tolerability of aciclovir in an outpatient cohort",
     abstract:"Some patients in the cohort reported headache while receiving aciclovir; individual details were not available.",
@@ -44,11 +44,11 @@ export const CASES = [
     title:"Long-term renal outcome after aciclovir-associated kidney injury: follow-up of a reported case",
     abstract:"Follow-up of a 62-year-old woman with acute kidney injury after aciclovir.",
     report:"We previously reported a 62-year-old woman who received aciclovir 800 mg five times daily for herpes zoster and developed acute kidney injury on day 3. At six weeks her renal function had returned to normal.",
-    gold:[{ event:"acute kidney injury", age:"62", sex:"female", dose:"800 mg" }] },
+    gold:[{ event:"acute kidney injury", age:"62", sex:"female", dose:"800 mg", frequency:"five times daily", indication:"herpes zoster" }] },
   { key:"no_full_text", label:"Missing full text (abstract only)", pmid:"990005", cases:1, disposition:"potential_icsr", fullText:false,
     title:"Valaciclovir encephalopathy in a man with chronic kidney disease",
     abstract:"A 45-year-old man with chronic kidney disease received valaciclovir 1 g three times daily for herpes zoster. He developed encephalopathy on day 2 and recovered after haemodialysis.",
-    gold:[{ event:"encephalopathy", age:"45", sex:"male", dose:"1 g" }] },
+    gold:[{ event:"encephalopathy", age:"45", sex:"male", dose:"1 g", frequency:"three times daily", indication:"herpes zoster", outcome:"recovered" }] },
   { key:"animal", label:"Animal report (excluded)", pmid:"990006", cases:0, disposition:"excluded", fullText:true,
     title:"Aciclovir nephrotoxicity in rats",
     abstract:"Rats received aciclovir 50 mg/kg and developed nephrotoxicity.",
@@ -60,6 +60,8 @@ const tok = s => Math.ceil(String(s || "").length / 4);
 // A deterministic stand-in for the model: answers only from the text it was sent, the way a careful extractor would.
 function simulatedReply(system, user) {
   const age = t => /(\d{1,3})-year-old/.exec(t)?.[1], dose = t => /(\d+(?:\.\d+)?\s?(?:mg|g))\b(?!\/kg)/.exec(t)?.[1];
+  const freq = t => /\b((?:once|twice|three times|four times|five times) daily|daily)\b/.exec(t)?.[1], indication = t => /\bfor (herpes [a-z]+)\b/.exec(t)?.[1], outcome = t => /\b(recovered|resolved)\b/.exec(t)?.[1];
+  const answer = (id, t) => id === "p.age" ? age(t) : /^r\d+\.dose$/.test(id) ? dose(t) : /^r\d+\.frequency$/.test(id) ? freq(t) : /^r\d+\.indication$/.test(id) ? indication(t) : /^e\d+\.outcome$/.test(id) ? outcome(t) : null;
   if (/^Screen pharmacovigilance/.test(system)) {
     const input = JSON.parse(user), findings = [];
     for (const r of input.rows || []) { const m = /developed ([a-z ]+?)(?: on| after| during| with|\.|,)/i.exec(r.text); if (m && !/rats?\b/i.test(r.text)) findings.push({ id:r.id, type:"reaction", term:m[1].trim(), quote:r.text.slice(0, 300), patient:r.patient || "" }); }
@@ -68,14 +70,14 @@ function simulatedReply(system, user) {
   if (/^Extract only explicitly stated values/.test(system)) {
     const input = JSON.parse(user), fields = [];
     for (const f of input.fields || []) for (const l of input.lines || []) {
-      const v = f.id === "p.age" ? age(l.text) : /^r\d+\.dose$/.test(f.id) ? dose(l.text) : null;
+      const v = answer(f.id, l.text);
       if (v && l.text.includes(v)) { fields.push({ id:f.id, value:v, unit:l.id }); break; }
     }
     return { fields };
   }
   if (/^Fill case-report fields/.test(system)) {
     const lines = user.split("\nFields:\n")[0].replace(/^Sentences:\n/, "").split("\n"), ids = (user.split("\nFields:\n")[1] || "").split("\n").map(l => l.split(" ")[0]), f = [];
-    for (const id of ids) lines.forEach((l, i) => { const v = id === "p.age" ? age(l) : /^r\d+\.dose$/.test(id) ? dose(l) : null; if (v && !f.some(x => x.i === id)) f.push({ i:id, v, s:i + 1 }); });
+    for (const id of ids) lines.forEach((l, i) => { const v = answer(id, l); if (v && !f.some(x => x.i === id)) f.push({ i:id, v, s:i + 1 }); });
     return { f };
   }
   if (/^You check a case report/.test(system)) return { x:[] };
@@ -114,7 +116,7 @@ async function makeRun(ai) {
 const lc = x => String(x ?? "").trim().toLowerCase();
 const fieldOf = (data, path) => path.split(".").reduce((o, k) => o == null ? o : o[k], data);
 const matches = (path, have, want) => { const h = lc(have), w = lc(want); if (!h || !w) return false; if (path.endsWith(".sex")) return h === w || h[0] === w[0]; if (path.endsWith(".dose")) return h.replace(/\s/g, "").startsWith(w.replace(/\s/g, "")); return h === w || h.includes(w); };
-const goldPaths = g => ({ "patient.age":g.age, "patient.sex":g.sex, "products.0.dose":g.dose, "events.0.verbatim":g.event });
+const goldPaths = g => Object.fromEntries(Object.entries({ "patient.age":g.age, "patient.sex":g.sex, "products.0.dose":g.dose, "products.0.frequency":g.frequency, "products.0.indication":g.indication, "events.0.verbatim":g.event, "events.0.outcome":g.outcome }).filter(([, v]) => v));
 
 export async function runBenchmark({ ai, provider = simulatedProvider(), optimize } = {}) {
   const run = await makeRun(ai);
@@ -194,6 +196,8 @@ if (import.meta.url === "file://" + process.argv[1]) {
   const live = process.argv.includes("--live");
   if (live && !process.env.OPENAI_API_KEY) { console.error("--live needs OPENAI_API_KEY."); process.exit(1); }
   const provider = live ? globalThis.fetch : simulatedProvider();
-  const off = await runBenchmark({ ai:false }), before = await runBenchmark({ ai:true, provider, optimize:{ ai:{ screenPassages:"all" } } }), after = await runBenchmark({ ai:true, provider });
-  console.log(formatReport([{ name:"AI off (rules and dictionaries)", ...off }, { name:"AI workflow before: screening sends every passage", ...before }, { name:"AI workflow after: screening sends clinical passages only", ...after }]));
+  const off = await runBenchmark({ ai:false }), original = await runBenchmark({ ai:true, provider, optimize:{ ai:{ screenPassages:"all", evidenceGate:"off" } } });
+  const screened = await runBenchmark({ ai:true, provider, optimize:{ ai:{ evidenceGate:"off" } } }), gated = await runBenchmark({ ai:true, provider });
+  console.log(formatReport([{ name:"AI off (rules and dictionaries)", ...off }, { name:"Original AI workflow (every passage screened, no evidence gate)", ...original },
+    { name:"Step 1: screening sends clinical passages only", ...screened }, { name:"Step 2: plus the evidence gate for data entry, preparation and the AI check", ...gated }]));
 }
