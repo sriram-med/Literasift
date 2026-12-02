@@ -30,6 +30,16 @@ Use synthetic data for evaluation and UI previews. Keep research checkouts outsi
 
 Start with MiniSearch and Docling to measure evidence quality and token use. Add Mammoth and RapidFuzz to the intake pilot, then use Sidequest.js for restart-safe background processing. Evaluate Temporal when a standalone deployment has workflows spanning multiple services. Before installing each dependency, check its release license, runtime requirements and support for the target deployment.
 
+### Intake adapter configuration
+
+The Node host loads these adapters independently. Leave a setting absent to use the existing extraction or matching path.
+
+| Setting | Runtime | Behavior |
+|---|---|---|
+| `SYNCHRONY_NODE_DIR` | Absolute path to a separate npm directory containing `mammoth@1.13.0` | Enables DOCX intake. The source file is retained and Mammoth output is handled as text. |
+| `DOCLING_PYTHON` | Absolute path to a Python interpreter with `docling==2.156.0` and its local model assets | Enables structured PDF text extraction through the Node PDF reader, with the existing PDF/OCR reader as the fallback. Validate model availability and memory usage with a synthetic PDF before enabling. |
+| `RAPIDFUZZ_PYTHON` | Absolute path to a Python interpreter with `rapidfuzz==3.14.7` | Adds similar-title suggestions to reviewer evidence views using citations the reviewer can access in that client portfolio. |
+
 ## 36 feature proposals
 
 ### A. AI efficiency and evidence quality

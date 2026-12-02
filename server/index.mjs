@@ -15,6 +15,7 @@ import { makeOcrFn, looksScanned } from "./ocr.mjs";
 import { makeXsdValidator } from "./xsd.mjs";
 import { mirrorLibrary } from "./library.mjs";
 import { rankEvidence } from "./evidence-search.mjs";
+import { synchronyTools } from "./synchrony-tools.mjs";
 
 const e = process.env;
 const port = Number(e.PORT || 8787), dataDir = e.DATA_DIR || "/var/lib/literasift";
@@ -33,11 +34,21 @@ const env = { BUCKET: bucket, RUN_TOKEN: runToken, SEND_MAIL: mailConfigured(e) 
 
 env.PUBMED_TRANSPORT = await makeBioEntrez(e.BIOPYTHON_BIN);
 env.RANK_EVIDENCE = rankEvidence;
+Object.assign(env, synchronyTools(e));
 console.log("NCBI transport: " + (env.PUBMED_TRANSPORT ? "Biopython Bio.Entrez" : "native HTTP"));
 
 const pdfTextFn = await makePdfTextFn(), ocrFn = await makeOcrFn();
 // The reader says how it got the text (text layer or OCR) so the evidence record can show it: OCR is used only when the text layer is unusable.
-if (pdfTextFn || ocrFn) env.PDF_TEXT_FN = async (bytes, info = {}) => {
+if (pdfTextFn || ocrFn || env.DOCLING_TEXT_FN) env.PDF_TEXT_FN = async (bytes, info = {}) => {
+  if (env.DOCLING_TEXT_FN) {
+    const structured = await env.DOCLING_TEXT_FN(Buffer.from(bytes)).catch(() => "");
+    if (!looksScanned(structured)) {
+      info.parser = "docling";
+      info.method = "pdf-structured";
+      info.textLayerUsable = true;
+      return structured;
+    }
+  }
   const text = pdfTextFn ? await pdfTextFn(bytes).catch(() => "") : "";
   info.parser = pdfTextFn ? "pdfjs-dist" : "none";
   if (!looksScanned(text)) { info.method = "pdf-text-layer"; info.textLayerUsable = true; return text; }
@@ -396,7 +407,7 @@ async function handler(req, res) {
     headers.set(name, value);
   }
   if (signedIn) headers.set("oai-authenticated-user-email", email);
-  let body = req.method === "GET" || req.method === "HEAD" ? undefined : await readBody(req, path === "/api/fulltext-upload" || path === "/api/ime-upload" || path === "/api/meddra-upload" ? 80_000_000 : path === "/api/alert-emails" ? 16_000_000 : 2_000_000);
+  let body = req.method === "GET" || req.method === "HEAD" ? undefined : await readBody(req, path === "/api/fulltext-upload" || path === "/api/ime-upload" || path === "/api/meddra-upload" ? 80_000_000 : path === "/api/synchrony-import" ? 34_000_000 : path === "/api/alert-emails" ? 16_000_000 : 2_000_000);
   // Signing requires the password again. The host checks it, removes it from the request, and tells the app it was verified.
   if (path === "/api/sign" && signedIn && body) {
     let parsed = {}; try { parsed = JSON.parse(body.toString() || "{}"); } catch {}

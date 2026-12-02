@@ -949,6 +949,24 @@ function publicationDuplicates(state, article) {
   }
   return out.sort((a, b) => b.similarity - a.similarity).slice(0, 5);
 }
+async function reviewPublicationDuplicates(env, state, article, portfolio, viewer) {
+  const scopedIds = new Set(state.assignments.filter(a => a.portfolio === portfolio && mayAccess(state, viewer, a)).map(a => a.pmid));
+  const articles = Object.fromEntries(Object.entries(state.articles).filter(([id]) => scopedIds.has(id)));
+  const scoped = { ...state, articles, cases:(state.cases || []).filter(c => c.portfolio === portfolio) };
+  const matches = publicationDuplicates(scoped, article);
+  if (!env.CITATION_MATCH_FN || !article.title || matches.length >= 5) return matches;
+  const seen = new Set(matches.map(match => match.pmid));
+  const candidates = Object.fromEntries(Object.entries(articles).filter(([id, row]) =>
+    id !== article.id && !seen.has(id) && row.title).slice(0, 10_000).map(([id, row]) => [id, row.title]));
+  if (!Object.keys(candidates).length) return matches;
+  const fuzzy = await env.CITATION_MATCH_FN(article.title, candidates).catch(() => []);
+  for (const [pmid, similarity] of fuzzy) {
+    const row = Object.hasOwn(candidates, pmid) && articles[pmid];
+    if (row) matches.push({ pmid, similarity, title:row.title, journal:row.journal || "", date:row.date || "",
+      reasons:["Similar citation title"], hasCase:scoped.cases.some(c => c.pmid === pmid) });
+  }
+  return matches.slice(0, 5);
+}
 function evidenceStatus(article) {
   const ft = article.fullTextStatus || "";
   const citation = efetchOf(article) ? "available" : article.citationXmlStatus ? "failed" : "pending";
@@ -6325,9 +6343,13 @@ function authorsFromText(text) {
   return names.map((name, i) => { const last = name.split(" ").pop().toLowerCase(), mail = emails.find(e => e.split("@")[0].replace(/[^a-z]/g, "").includes(last)) || "", corresponding = Boolean(corr && (corr.toLowerCase().includes(last) || (mail && corr.toLowerCase().includes(mail)))) || (i === 0 && !corr && emails.length === 1 && !mail ? false : false);
     return { name, affiliations:affiliations.slice(0, 2), email:mail || (corresponding && emails.length === 1 ? emails[0] : ""), corresponding }; });
 }
-async function attachFullText(env, state, id, article, body, email) {
+async function attachFullText(env, state, id, article, body, email, docx = null) {
     let bytes = null, text = "", ext = "txt", type = "text/plain; charset=utf-8";
-    if (body.base64) {
+    if (docx) {
+      ({ bytes, text } = docx);
+      ext = "docx";
+      type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    } else if (body.base64) {
       try { bytes = Uint8Array.from(atob(String(body.base64)), ch => ch.charCodeAt(0)); } catch { return { error:"That file could not be read.", status:400 }; }
       if (bytes.length > 25_000_000) return { error:"That file is larger than 25 MB.", status:413 };
       const head = new TextDecoder().decode(bytes.slice(0, 600));
@@ -6592,7 +6614,7 @@ async function apiCore(request, env, path) {
       cases:await Promise.all(visibleCases.map(async c => { const a = localAssessment(c.data); return { ...c, evidenceReviewPending:caseEvidenceDelta(state, c).changes.length>0, canEdit:canEditCase(state, viewer, c), signature_intact:await signatureIntact("case", c, state.articles[c.pmid]), assessment:{ valid:a.validity.valid_icsr, missing:a.validity.missing, score:a.qc.score, ready:a.qc.ready_for_medical_review } }; })),
       routing, archivedArticles, missedAlerts, missedCheck:state.missedCheck || null, dictionaries:manager ? (state.dictionaries || {}) : {}, memberships:manager ? (state.memberships || []) : [], meddraInfo:state.meddra || null, stages:STAGE_LABEL, caseMeta:Object.fromEntries(visibleCases.map(c => [c.id, { timeline:caseTimeline(state, c), clinical:clinicalSummary(c), triage:triageFor(state, c), ird:caseIrd(state, c), stageDue:caseStageDue(state, c), wdLeft:(() => { const d = caseStageDue(state, c); return d ? workingDaysBetween(day(), d, timelines(state)) : null; })(), client:watchFor(state, c.portfolio, c.molecule || "")?.client || "" }])), assignmentStages:Object.fromEntries(state.assignments.filter(a => mayAccess(state, viewer, a)).map(a => [a.id, stageOf(a)])), caseFolders:state.caseFolders || [], standardTags:STANDARD_TAGS, archiveReasons:ARCHIVE_REASONS, deletedCases:manager ? (state.deletedCases || []).slice(-200) : [], viewerRoles:[...new Set([...(state.memberships || []).filter(m => m.email === viewer?.email).map(m => m.role), ...(state.profiles.find(p => p.email === viewer?.email && p.role === "reviewer" && !p.roles && legacyScreens(state, p)) ? ["screener"] : [])])],
       notify:(() => { const mine = (state.notifications || []).filter(n => n.to === email); return { unread:mine.filter(n => !n.read).length, items:mine.slice(-20).reverse() }; })(), monitoring:monitoringCounts(state, viewer), caseQc:{ codes:CASE_QC_CODES, checklist:DEFAULT_QC_CHECKLIST, mrChecklist:DEFAULT_MR_CHECKLIST },
-      series:seriesSummary(visibleCases.filter(c => !c.archived)), config:{ defaultSchedule:scheduleOf(state.settings?.defaultSchedule), syncAiAuthorizedText:manager && state.settings?.syncAiAuthorizedText === true, timelines:timelines(state), myPortfolios:myPf, syncAutoScreen:state.settings?.syncAutoScreen !== false, syncActivePortfolios:state.settings?.syncActivePortfolios || [], syncMode:syncMode(state), syncAiPortfolios:manager ? (state.settings?.syncAiPortfolios || []) : [], automation:{ submit:state.settings?.automation?.submit !== false, auto:state.settings?.automation?.auto !== false, smpc:state.settings?.automation?.smpc !== false, ai:state.settings?.automation?.ai === true }, ai:(() => { const c = aiConfig(env, state); return { available:c.enabled && c.hasKey && c.monthlyTokens > 0, paused:c.paused, ...(manager ? { enabled:state.settings?.ai?.enabled === true, model:c.model, monthlyTokens:c.monthlyTokens, perCaseTokens:c.perCaseTokens, hasKey:c.hasKey, keySource:c.keySource, used:aiUsed(state), month:aiMonth() } : {}) }; })(), retrievalKeys:{ core:Boolean(env.CORE_API_KEY || state.settings?.coreApiKey), springer:Boolean(env.SPRINGER_API_KEY || state.settings?.springerApiKey), wiley:Boolean(env.WILEY_TDM_TOKEN || state.settings?.wileyTdmToken), elsevier:Boolean(env.ELSEVIER_API_KEY || state.settings?.elsevierApiKey), elsevierInst:Boolean(env.ELSEVIER_INSTTOKEN || state.settings?.elsevierInsttoken) }, sender:{ org:state.settings?.senderOrg || "", name:state.settings?.senderName || "", email:state.settings?.senderEmail || "", phone:state.settings?.senderPhone || "", country:state.settings?.senderCountry || "", type:state.settings?.senderType || "" }, whoUmc:WHO_UMC, ageGroups:AGE_GROUPS, proxyPrefix:state.settings?.proxyPrefix || "", autoIcsr:state.settings?.autoIcsr !== false, qcAllExcluded:state.settings?.qcAllExcluded !== false, irdWeekday:irdWeekday(state), countDefault:state.settings?.countDefault === "publication" ? "publication" : "alerts", qcCodes:QC_CODES, overlapDefault:state.settings?.overlapDefault === "once" ? "once" : "each", autoArchiveRejected:state.settings?.autoArchiveRejected !== false, autoAssignCases:state.settings?.autoAssignCases !== false, e2b:{ sender:state.settings?.senderId || "", receiver:state.settings?.receiverId || "" }, esign:{ approvers:state.settings?.esignApprovers || "manager", fourEyes:state.settings?.esignFourEyes === true, reauth:Boolean(env.HOST_ACCOUNTS) }, ime:await loadIme(env).then(v => v?.info?.count ? { loaded:true, ...v.info } : { loaded:false }), imePromotions:manager ? state.settings?.imePromotions || [] : [], ma:state.settings?.marketAuth || [], countries:COUNTRIES.map(c => c[0]), caseStatuses, pvNexus:{ url:manager ? state.settings?.pvNexusUrl || "" : "", urlFromEnv:Boolean(env.PV_NEXUS_URL), tokenSet:Boolean(env.PV_NEXUS_TOKEN || state.settings?.pvNexusToken), configured:Boolean(env.PV_NEXUS_URL || state.settings?.pvNexusUrl) }, ncbi:{ email:state.settings?.ncbiEmail || "", emailFromEnv:Boolean(env.NCBI_EMAIL), keySet:Boolean(env.NCBI_API_KEY || state.settings?.ncbiApiKey), keyFromEnv:Boolean(env.NCBI_API_KEY) }, sources:sourceRegistry, libraryPath:env.LIBRARY_PATH || "", storeRestricted:state.settings?.storeRestricted !== false, grobid:Boolean(env.GROBID_URL), terms:safetyTerms, accounts:Boolean(env.HOST_ACCOUNTS), screenshots:Boolean(env.SCREENSHOT_FN || (env.SCREENSHOT_ENDPOINT && env.SCREENSHOT_TOKEN)), unpaywall:Boolean(env.UNPAYWALL_EMAIL || state.settings?.unpaywallEmail), unpaywallFromEnv:Boolean(env.UNPAYWALL_EMAIL),
+      series:seriesSummary(visibleCases.filter(c => !c.archived)), config:{ defaultSchedule:scheduleOf(state.settings?.defaultSchedule), syncAiAuthorizedText:manager && state.settings?.syncAiAuthorizedText === true, timelines:timelines(state), myPortfolios:myPf, syncAutoScreen:state.settings?.syncAutoScreen !== false, syncActivePortfolios:state.settings?.syncActivePortfolios || [], syncMode:syncMode(state), syncAiPortfolios:manager ? (state.settings?.syncAiPortfolios || []) : [], automation:{ submit:state.settings?.automation?.submit !== false, auto:state.settings?.automation?.auto !== false, smpc:state.settings?.automation?.smpc !== false, ai:state.settings?.automation?.ai === true }, ai:(() => { const c = aiConfig(env, state); return { available:c.enabled && c.hasKey && c.monthlyTokens > 0, paused:c.paused, ...(manager ? { enabled:state.settings?.ai?.enabled === true, model:c.model, monthlyTokens:c.monthlyTokens, perCaseTokens:c.perCaseTokens, hasKey:c.hasKey, keySource:c.keySource, used:aiUsed(state), month:aiMonth() } : {}) }; })(), retrievalKeys:{ core:Boolean(env.CORE_API_KEY || state.settings?.coreApiKey), springer:Boolean(env.SPRINGER_API_KEY || state.settings?.springerApiKey), wiley:Boolean(env.WILEY_TDM_TOKEN || state.settings?.wileyTdmToken), elsevier:Boolean(env.ELSEVIER_API_KEY || state.settings?.elsevierApiKey), elsevierInst:Boolean(env.ELSEVIER_INSTTOKEN || state.settings?.elsevierInsttoken) }, sender:{ org:state.settings?.senderOrg || "", name:state.settings?.senderName || "", email:state.settings?.senderEmail || "", phone:state.settings?.senderPhone || "", country:state.settings?.senderCountry || "", type:state.settings?.senderType || "" }, whoUmc:WHO_UMC, ageGroups:AGE_GROUPS, proxyPrefix:state.settings?.proxyPrefix || "", autoIcsr:state.settings?.autoIcsr !== false, qcAllExcluded:state.settings?.qcAllExcluded !== false, irdWeekday:irdWeekday(state), countDefault:state.settings?.countDefault === "publication" ? "publication" : "alerts", qcCodes:QC_CODES, overlapDefault:state.settings?.overlapDefault === "once" ? "once" : "each", autoArchiveRejected:state.settings?.autoArchiveRejected !== false, autoAssignCases:state.settings?.autoAssignCases !== false, e2b:{ sender:state.settings?.senderId || "", receiver:state.settings?.receiverId || "" }, esign:{ approvers:state.settings?.esignApprovers || "manager", fourEyes:state.settings?.esignFourEyes === true, reauth:Boolean(env.HOST_ACCOUNTS) }, ime:await loadIme(env).then(v => v?.info?.count ? { loaded:true, ...v.info } : { loaded:false }), imePromotions:manager ? state.settings?.imePromotions || [] : [], ma:state.settings?.marketAuth || [], countries:COUNTRIES.map(c => c[0]), caseStatuses, pvNexus:{ url:manager ? state.settings?.pvNexusUrl || "" : "", urlFromEnv:Boolean(env.PV_NEXUS_URL), tokenSet:Boolean(env.PV_NEXUS_TOKEN || state.settings?.pvNexusToken), configured:Boolean(env.PV_NEXUS_URL || state.settings?.pvNexusUrl) }, ncbi:{ email:state.settings?.ncbiEmail || "", emailFromEnv:Boolean(env.NCBI_EMAIL), keySet:Boolean(env.NCBI_API_KEY || state.settings?.ncbiApiKey), keyFromEnv:Boolean(env.NCBI_API_KEY) }, sources:sourceRegistry, libraryPath:env.LIBRARY_PATH || "", storeRestricted:state.settings?.storeRestricted !== false, grobid:Boolean(env.GROBID_URL), docxIntake:Boolean(env.DOCX_TEXT_FN), terms:safetyTerms, accounts:Boolean(env.HOST_ACCOUNTS), screenshots:Boolean(env.SCREENSHOT_FN || (env.SCREENSHOT_ENDPOINT && env.SCREENSHOT_TOKEN)), unpaywall:Boolean(env.UNPAYWALL_EMAIL || state.settings?.unpaywallEmail), unpaywallFromEnv:Boolean(env.UNPAYWALL_EMAIL),
       unpaywallEmail:manager ? state.settings?.unpaywallEmail || "" : "" },
       profiles:manager ? state.profiles : [viewer], people:state.profiles.filter(p => p.active).map(p => ({ email:p.email, name:p.name, role:p.role, active:true })), clientAdmin:manager || viewer.canManageClients === true, watches:manager ? state.watches : (viewer.canManageClients === true ? state.watches : state.watches.filter(w => myPf.includes(w.portfolio))).map(w => ({ portfolio:w.portfolio, molecule:w.molecule || "", client:w.client || "" })),
       runs:manager ? state.runs : [], assignments,
@@ -6959,7 +6981,7 @@ async function apiCore(request, env, path) {
       const preview = { molecule:w.molecule, keep:keep.length, alreadyHeld:heldKeep.size, toAdd:toAdd.length, remove:removable.length, protectedCount:protectedIds.length, deleteArticles:doomedArticles.length, sample:removable.slice(0, 12).map(a => ({ pmid:a.pmid, title:String(state.articles[a.pmid]?.title || "").slice(0, 90) })) };
       if (body.apply !== true) return json({ dry:true, ...preview });
       const reason = String(body.reason || "").trim(); if (reason.length < 5) return json({ error:"Give a reason of at least 5 characters. It is recorded in the audit trail." }, 400);
-      const files = new Set(), names = ["pubmed.png", "fulltext.txt", "pmc.pdf", "pmc.xml", "europepmc.xml", "unpaywall.pdf", "wiley.pdf", "elsevier.xml", "core.pdf", "core.txt", "rxiv.xml", "preprint.xml", "uploaded.pdf", "uploaded.xml", "uploaded.txt"];
+      const files = new Set(), names = ["pubmed.png", "fulltext.txt", "pmc.pdf", "pmc.xml", "europepmc.xml", "unpaywall.pdf", "wiley.pdf", "elsevier.xml", "core.pdf", "core.txt", "rxiv.xml", "preprint.xml", "uploaded.pdf", "uploaded.docx", "uploaded.xml", "uploaded.txt"];
       for (const id of doomedArticles) { const art = state.articles[id] || {}; for (const key of [art.fullTextKey, art.fullTextTextKey, art.screenshotKey]) if (key) files.add(key); for (const n of names) files.add("evidence/" + id + "/" + n); }
       if (typeof env.BUCKET.delete === "function") { const all = [...files]; for (let i = 0; i < all.length; i += 50) await Promise.all(all.slice(i, i + 50).map(key => Promise.resolve().then(() => env.BUCKET.delete(key)).catch(() => {}))); }
       const gone = new Set(doomedArticles), rid = new Set(removable.map(a => a.id));
@@ -7571,7 +7593,7 @@ async function apiCore(request, env, path) {
     const signedOf = c => (c.signatures || []).filter(x => !x.superseded), protectedOf = c => signedOf(c).length > 0 || Boolean(c.approval || c.data?.approval) || (c.versions || []).some(x => x.action === "exported" || x.action === "approved");
     const keysOf = c => { const k = new Set((c.versions || []).map(x => x.key).filter(Boolean)); for (const sg of c.signatures || []) if (c.approval?.hash) k.add("synchrony-packs/" + c.id + "/" + c.approval.hash + "-" + sg.id + ".zip"); return [...k]; };
     const sizeOf = async key => { try { const o = await env.BUCKET.get(key); return o ? Number(o.size) || 0 : 0; } catch { return 0; } };
-    const remainingPmids = new Set((state.cases || []).filter(c => !ids.has(c.id)).map(c => c.pmid)), articleKeys = id => { const a = state.articles[id] || {}, names = ["pubmed.png", "fulltext.txt", "fulltext.json", "parsed.json", "pmc.pdf", "pmc.xml", "europepmc.xml", "unpaywall.pdf", "wiley.pdf", "elsevier.xml", "core.pdf", "core.txt", "rxiv.xml", "preprint.xml", "uploaded.pdf", "uploaded.xml", "uploaded.txt", "report.xml"], k = new Set([a.fullTextKey, a.fullTextTextKey, a.screenshotKey, a.evidence?.parsed?.key].filter(Boolean)); for (const n of names) k.add("evidence/" + id + "/" + n); return [...k]; };
+    const remainingPmids = new Set((state.cases || []).filter(c => !ids.has(c.id)).map(c => c.pmid)), articleKeys = id => { const a = state.articles[id] || {}, names = ["pubmed.png", "fulltext.txt", "fulltext.json", "parsed.json", "pmc.pdf", "pmc.xml", "europepmc.xml", "unpaywall.pdf", "wiley.pdf", "elsevier.xml", "core.pdf", "core.txt", "rxiv.xml", "preprint.xml", "uploaded.pdf", "uploaded.docx", "uploaded.xml", "uploaded.txt", "report.xml"], k = new Set([a.fullTextKey, a.fullTextTextKey, a.screenshotKey, a.evidence?.parsed?.key].filter(Boolean)); for (const n of names) k.add("evidence/" + id + "/" + n); return [...k]; };
     const articleIds = body.freeArticleFiles === true ? [...new Set(doomed.map(c => c.pmid))].filter(id => state.articles[id] && !remainingPmids.has(id)) : [];
     const rows = []; let bytes = 0;
     for (const c of doomed) { const ks = keysOf(c); let b = 0; for (const key of ks) b += await sizeOf(key); bytes += b; rows.push({ id:c.id, number:c.number, stage:stageOf(c), status:c.status, archived:Boolean(c.archived), protected:protectedOf(c), signedBy:signedOf(c).map(x => x.signer_id).filter(Boolean), objects:ks.length, bytes:b }); }
@@ -8195,14 +8217,29 @@ async function apiCore(request, env, path) {
     // A document goes straight into Synchrony: a Discover result, a PDF or XML, or pasted OCR text. It becomes an article, a "potential ICSR" assignment in the chosen portfolio, stored full text, and a prepared draft.
     const portfolio = String(body.portfolio || "").trim().slice(0, 100), molecule = String(body.molecule || "").trim().slice(0, 100), rec = body.record && typeof body.record === "object" ? body.record : {};
     if (!portfolio) return json({ error:"Choose a client." }, 400);
+    if (!isPortfolioManager(state, viewer, portfolio) && !rolesIn(state, email, portfolio).has("screener"))
+      return json({ error:"You do not have intake access for this client." }, 403);
+    let docx = null;
+    if (body.format === "docx" && body.base64) {
+      if (!env.DOCX_TEXT_FN) return json({ error:"Word document intake is unavailable. Paste the text to continue." }, 503);
+      try {
+        const bytes = Uint8Array.from(atob(String(body.base64)), ch => ch.charCodeAt(0));
+        if (bytes.length > 20_000_000) return json({ error:"That file is larger than 20 MB." }, 413);
+        const text = await env.DOCX_TEXT_FN(bytes);
+        if (!text) return json({ error:"No text could be read from the Word document." }, 422);
+        docx = { bytes, text };
+      } catch {
+        return json({ error:"That Word document could not be read." }, 400);
+      }
+    }
     const title = String(body.title || rec.title || "").trim().slice(0, 300), doi = String(body.doi || rec.doi || "").trim().slice(0, 200), pmid = String(body.pmid || rec.pmid || "").replace(/\D/g, "").slice(0, 12);
     const hasDoc = Boolean(body.base64) || String(body.text || "").trim().length >= 200;
     if (!title && !pmid && !hasDoc) return json({ error:"Give a title or PMID, or add the document text." }, 400);
-    const seed = pmid || "DOC-" + (await sha256Hex((doi ? doiOf(doi) : "") || title || String(body.text || "").slice(0, 2000))).slice(0, 10), at = new Date().toISOString(), ime = await loadIme(env);
+    const seed = pmid || "DOC-" + (await sha256Hex((doi ? doiOf(doi) : "") || title || String(docx?.text || body.text || "").slice(0, 2000))).slice(0, 10), at = new Date().toISOString(), ime = await loadIme(env);
     const base = state.articles[seed] || { id:seed, source:pmid ? "PubMed" : "Imported document", title:title || ("Document " + seed), abstract:String(rec.abstract || "").slice(0, 6000), abstractSource:rec.abstract ? "Discover" : "", authors:(Array.isArray(rec.authors) ? rec.authors : []).slice(0, 12).map(x => String(x).slice(0, 80)), journal:String(rec.journal || body.journal || "").slice(0, 200), date:String(rec.year || body.date || "").slice(0, 10), doi:doi ? doiOf(doi) : "", url:doi ? "https://doi.org/" + doiOf(doi) : (pmid ? "https://pubmed.ncbi.nlm.nih.gov/" + pmid + "/" : ""), addedBy:email,
       enrichedAt:at, enrichVersion:99, entitiesCheckedAt:at, linksCheckedAt:at, oaCheckedAt:at, retractionCheckedAt:at, retractionStatus:"Not applicable", fullTextStatus:"Not captured", fullTextTier };
     if (!(base.authors || []).length) {
-      const typed = String(body.authors || "").split(/\s*[,;\n]\s*/).map(x => x.trim()).filter(Boolean).slice(0, 20), found = typed.length ? typed.map((name, i) => ({ name, affiliations:body.affiliation ? [String(body.affiliation).slice(0, 200)] : [], email:i === 0 ? String(body.email || "").slice(0, 160) : "", corresponding:i === 0 && Boolean(body.email) })) : authorsFromText(body.text);
+      const typed = String(body.authors || "").split(/\s*[,;\n]\s*/).map(x => x.trim()).filter(Boolean).slice(0, 20), found = typed.length ? typed.map((name, i) => ({ name, affiliations:body.affiliation ? [String(body.affiliation).slice(0, 200)] : [], email:i === 0 ? String(body.email || "").slice(0, 160) : "", corresponding:i === 0 && Boolean(body.email) })) : authorsFromText(docx?.text || body.text);
       if (found.length) { base.authors = found.map(a => a.name); base.authorDetails = found; }
     }
     const made = !state.articles[seed];
@@ -8215,7 +8252,7 @@ async function apiCore(request, env, path) {
       item.status = "Complete"; item.reviewer ||= email; item.disposition = { ...(item.disposition || {}), value:"potential_icsr", by:email, at, note:"Sent to Synchrony" };
     });
     const fresh = (await load(env)).state; let attached = null;
-    if (hasDoc) { attached = await attachFullText(env, fresh, seed, fresh.articles[seed], body, email); if (attached.error) return json({ error:attached.error }, attached.status); }
+    if (hasDoc) { attached = await attachFullText(env, fresh, seed, fresh.articles[seed], body, email, docx); if (attached.error) return json({ error:attached.error }, attached.status); }
     if (hasDoc && body.aiAllowed === true) await write(env, data => { if (data.articles[seed]) data.articles[seed].fullTextRestricted = false; });
     await audit(env, { by:email, action:"synchrony.import", target:seed, detail:{ portfolio, from:body.record ? "discover" : hasDoc ? "document" : "citation", textRead:Boolean(attached?.textRead), aiAllowed:body.aiAllowed === true } });
     let prepared = null; try { prepared = await prepareSynchrony(env); } catch { /* the scheduled run picks it up */ }
@@ -8726,7 +8763,7 @@ async function apiCore(request, env, path) {
         await write(env, data => { if (data.articles[item.pmid]) data.articles[item.pmid].extraction = extraction; });
       }
       if (item.patientPassages) extraction = await extractClinical(withSettings(env, state), article, state, item.patientPassages);
-      return json({ extraction, decisions:item.extractionDecisions || {}, patientDecisions:item.patientDecisions || {}, possibleDuplicatePublications:publicationDuplicates(state, article), evidence:evidenceRef(article) });
+      return json({ extraction, decisions:item.extractionDecisions || {}, patientDecisions:item.patientDecisions || {}, possibleDuplicatePublications:await reviewPublicationDuplicates(env, state, article, item.portfolio, viewer), evidence:evidenceRef(article) });
     }
     if (path === "/api/patient-passage") {
       if (!isScreener && !pm && !rolesIn(state, email, item.portfolio).has("medical_reviewer")) return json({ error:"You cannot edit patient attribution for this assignment." }, 403);
@@ -8819,7 +8856,7 @@ async function apiCore(request, env, path) {
       const article = state.articles[item.pmid]; if (!article) return json({ error:"Article not found." }, 404);
       const ex = item.patientPassages ? await extractClinical(withSettings(env, state), article, state, item.patientPassages) : await freshExtraction(article), decisions = item.extractionDecisions || {}, pdec = item.patientDecisions || {};
       const assessed = ex.patients.map(p => ({ patient:p, assessment:assessMinimumCriteria(ex, p, decisions), excluded:pdec[p.id]?.action === "exclude" }));
-      if (path === "/api/criteria") return json({ possibleDuplicatePublications:publicationDuplicates(state, article), aggregateOnly:ex.aggregateOnly, patients:assessed.map(x => ({ id:x.patient.id, label:x.patient.label, excluded:x.excluded, ...x.assessment })), screening:item.disposition || null, existingDrafts:(state.cases || []).filter(c => c.pmid === item.pmid && c.portfolio === item.portfolio).map(c => ({ number:c.number, patient:c.provenance?.patientId })) });
+      if (path === "/api/criteria") return json({ possibleDuplicatePublications:await reviewPublicationDuplicates(env, state, article, item.portfolio, viewer), aggregateOnly:ex.aggregateOnly, patients:assessed.map(x => ({ id:x.patient.id, label:x.patient.label, excluded:x.excluded, ...x.assessment })), screening:item.disposition || null, existingDrafts:(state.cases || []).filter(c => c.pmid === item.pmid && c.portfolio === item.portfolio).map(c => ({ number:c.number, patient:c.provenance?.patientId })) });
       const pm = isPortfolioManager(state, viewer, item.portfolio), roles = rolesIn(state, email, item.portfolio);
       if (!(item.reviewer === email || pm || roles.has("medical_reviewer"))) return json({ error:"Only the assigned reviewer, a medical reviewer or a manager can create drafts." }, 403);
       if (item.disposition?.value !== "potential_icsr") return json({ error:"Record the screening disposition 'potential ICSR' first. Drafts are only made for potential cases." }, 409);
@@ -9123,7 +9160,7 @@ async function apiCore(request, env, path) {
     // Clears pulled articles in bulk (all, or one portfolio, molecule or date range) and nothing else. Articles behind a case are kept, because the case and its signatures refer to them.
     if (viewer.role !== "manager") return json({ error:"Manager access required." }, 403);
     const portfolio = String(body.portfolio || "").trim(), molecule = String(body.molecule || "").trim().toLowerCase(), before = /^\d{4}-\d{2}-\d{2}$/.test(String(body.before || "")) ? String(body.before) : "";
-    const withCase = new Set((state.cases || []).map(c => c.pmid)), names = ["pubmed.png", "fulltext.txt", "fulltext.json", "parsed.json", "pmc.pdf", "pmc.xml", "europepmc.xml", "unpaywall.pdf", "wiley.pdf", "elsevier.xml", "core.pdf", "core.txt", "rxiv.xml", "preprint.xml", "uploaded.pdf", "uploaded.xml", "uploaded.txt"];
+    const withCase = new Set((state.cases || []).map(c => c.pmid)), names = ["pubmed.png", "fulltext.txt", "fulltext.json", "parsed.json", "pmc.pdf", "pmc.xml", "europepmc.xml", "unpaywall.pdf", "wiley.pdf", "elsevier.xml", "core.pdf", "core.txt", "rxiv.xml", "preprint.xml", "uploaded.pdf", "uploaded.docx", "uploaded.xml", "uploaded.txt"];
     const where = id => { const as = (state.assignments || []).filter(a => a.pmid === id), rs = (state.runs || []).filter(r => (r.ids || []).includes(id)); return { portfolios:[...as.map(a => a.portfolio), ...rs.map(r => r.portfolio)], molecules:[...as.map(a => String(a.molecule || "").toLowerCase()), ...rs.map(r => String(r.molecule || "").toLowerCase())] }; };
     const picked = Object.keys(state.articles || {}).filter(id => { const w = where(id); if (portfolio && !w.portfolios.includes(portfolio)) return false; if (molecule && !w.molecules.includes(molecule)) return false; if (before && String(irdOf(state, { pmid:id }) || "").slice(0, 10) >= before) return false; return true; });
     // With "also delete cases", the cases go too: every case when no scope is chosen, otherwise the cases made from the matching articles.
@@ -9163,7 +9200,7 @@ async function apiCore(request, env, path) {
     if (!wanted.length) return json({ error:"Nothing to delete." }, 400);
     // Articles behind a case are kept: a case, its signatures and its audit trail refer to the source article.
     const withCase = new Set((state.cases || []).map(c => c.pmid)), blocked = wanted.filter(id => withCase.has(id)), doomed = wanted.filter(id => !withCase.has(id));
-    const names = ["pubmed.png", "fulltext.txt", "pmc.pdf", "pmc.xml", "europepmc.xml", "unpaywall.pdf", "wiley.pdf", "elsevier.xml", "core.pdf", "core.txt", "rxiv.xml", "preprint.xml", "uploaded.pdf", "uploaded.xml", "uploaded.txt"];
+    const names = ["pubmed.png", "fulltext.txt", "pmc.pdf", "pmc.xml", "europepmc.xml", "unpaywall.pdf", "wiley.pdf", "elsevier.xml", "core.pdf", "core.txt", "rxiv.xml", "preprint.xml", "uploaded.pdf", "uploaded.docx", "uploaded.xml", "uploaded.txt"];
     const files = new Set();
     for (const id of doomed) { const a = state.articles[id]; for (const key of [a.fullTextKey, a.fullTextTextKey, a.screenshotKey]) if (key) files.add(key); for (const name of names) files.add("evidence/" + id + "/" + name); }
     // Many files per article: removed 50 at a time in parallel, so a large folder does not time out.
@@ -13437,11 +13474,11 @@ function pfPicker(name,selected,hint){
 function openImport(pre){
   pre=pre||{};const old=$("impdlg");if(old)old.remove();
   const rec=pre.record||{}, pfs=allPortfolios();
-  document.body.insertAdjacentHTML("beforeend",'<dialog id="impdlg" style="width:min(720px,96vw)"><h3 style="margin:0 0 4px">Add to Synchrony</h3><p class="sub" style="margin:0 0 14px">Upload a PDF or XML, or paste the article or its OCR text. It becomes a potential ICSR in the portfolio you choose, is read for patients, events and authors, and a draft is prepared.</p><form id="impform" data-own="1" class="impgrid">'+
+  document.body.insertAdjacentHTML("beforeend",'<dialog id="impdlg" style="width:min(720px,96vw)"><h3 style="margin:0 0 4px">Add to Synchrony</h3><p class="sub" style="margin:0 0 14px">Upload a PDF'+(data.config.docxIntake?", XML or Word document":" or XML document")+', or paste the article or its OCR text. It becomes a potential ICSR in the portfolio you choose, is read for patients, events and authors, and a draft is prepared.</p><form id="impform" data-own="1" class="impgrid">'+
     '<label class="wide">Title'+'<input name="title" value="'+esc(rec.title||"")+'" placeholder="Article or report title"></label>'+
     '<label>PMID or DOI<input name="id" value="'+esc(rec.pmid||rec.doi||"")+'" placeholder="Optional"></label><label>Molecule<input name="molecule" value="'+esc(pre.molecule||"")+'" placeholder="e.g. aciclovir"></label>'+
     '<label>Client<input name="portfolio" list="pfopts" autocomplete="off" required value="'+esc(pre.portfolio||(pfs.length===1?pfs[0]:""))+'" placeholder="Choose, or type a new one"></label><label>Authors (optional, comma separated)<input name="authors" placeholder="Read from the text when empty"></label>'+
-    '<label class="wide">Upload PDF, XML or text file<input type="file" name="file" accept=".pdf,.xml,.txt,.md,text/plain,application/pdf,application/xml"></label>'+
+    '<label class="wide">Upload PDF, XML'+(data.config.docxIntake?", Word":"")+' or text file<input type="file" name="file" accept=".pdf,.xml'+(data.config.docxIntake?",.docx":"")+',.txt,.md,text/plain,application/pdf,application/xml"></label>'+
     '<label class="wide">Or paste the text or OCR output<textarea name="text" rows="7" placeholder="Paste the article text. For a scanned image, run OCR first and paste the result here."></textarea></label>'+
     (rec.abstract?'<div class="wide sub">The abstract from the search result is used when no text is added.</div>':"")+
     '<label class="check wide"><input type="checkbox" name="aiAllowed">&nbsp;This text may be sent, redacted, to OpenAI for AI checks (only tick it if your licence allows)</label>'+
@@ -13450,7 +13487,7 @@ function openImport(pre){
   $("impform").onsubmit=async e=>{
     e.preventDefault();const f=e.target, v=n=>f.elements[n].value.trim(), idv=v("id"), body={title:v("title"),portfolio:v("portfolio"),molecule:v("molecule"),authors:v("authors"),aiAllowed:f.elements.aiAllowed.checked,text:v("text"),record:pre.record||undefined};
     if(/^\d{5,9}$/.test(idv))body.pmid=idv;else if(idv)body.doi=idv;
-    const file=f.elements.file.files[0];$("impgo").disabled=true;$("imperr").textContent="";
+    const file=f.elements.file.files[0];if(file&&file.name.toLowerCase().endsWith(".docx"))body.format="docx";$("impgo").disabled=true;$("imperr").textContent="";
     try{
       if(file){if(file.size>20000000)throw new Error("That file is larger than 20 MB.");if(/\.(txt|md)$/i.test(file.name)||file.type==="text/plain")body.text=await file.text();else{const buf=new Uint8Array(await file.arrayBuffer());let bin="";for(let i=0;i<buf.length;i+=8192)bin+=String.fromCharCode.apply(null,buf.subarray(i,i+8192));body.base64=btoa(bin);}}
       const r=await api("synchrony-import",body);d.close();d.remove();await refresh();

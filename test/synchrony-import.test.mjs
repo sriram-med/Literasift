@@ -16,6 +16,22 @@ test("pasted OCR text becomes an article, a potential-ICSR assignment, stored fu
   const s2 = await t.state(); assert.equal(s2.assignments.length, 1, "no duplicate assignment"); assert.equal(s2.cases.length, s1.cases.length, "no duplicate draft"); assert.equal(Object.keys(s2.articles).length, 1);
 });
 
+test("Word intake retains the source and rejects unreadable documents before creating an assignment", async () => {
+  const t = await makeEnv({ profiles: PROFILES, settings: { syncMode: "active", automation: { smpc: false } } }, {
+    DOCX_TEXT_FN: async bytes => bytes[0] === 1 ? OCR : "",
+  });
+  const body = { portfolio: "Antivirals", molecule: "aciclovir", format: "docx" };
+  const failed = await t.call(SCREENER, "/api/synchrony-import", { ...body, base64: "Ag==" });
+  assert.equal(failed.status, 422);
+  assert.equal((await t.state()).assignments.length, 0);
+  const result = await t.call(SCREENER, "/api/synchrony-import", { ...body, base64: "AQ==" });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal(result.body.textRead, true);
+  const article = (await t.state()).articles[result.body.pmid];
+  assert.match(article.fullTextKey, /uploaded\.docx$/);
+  assert.equal(article.fullTextRestricted, true);
+});
+
 test("a Discover record is sent to Synchrony with its abstract; a portfolio is required", async () => {
   const t = await env();
   assert.equal((await t.call(SCREENER, "/api/synchrony-import", { title: "x", text: OCR })).status, 400);
