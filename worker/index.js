@@ -12965,14 +12965,16 @@ const molOf=a=>a.overlap==="once"&&a.countedUnder?a.countedUnder:((a.molecules||
 const alsoTag=a=>{const ms=a.molecules||[];if(ms.length<2)return "";const main=molOf(a),o=ms.filter(m=>m!==main);return '<span class="badge blue" title="Found by the searches for '+esc(ms.join(", "))+'. Screened once; '+(a.overlap==="once"?"counted only under "+esc(main):"counted under each of these drugs")+'.">also '+esc(o.join(", "))+'</span>';};
 function queueRows(items){
   const people=data.people||data.profiles||[], RAIL={Complete:"green","QC returned":"red","Awaiting QC":"blue","Full text needed":"amber","In review":"blue"};
+  const clientNames=new Map((data.clients||[]).map(c=>[c.id,c.name]));
   const cards=items.slice(0,200).map(a=>{
     const item=data.articles[a.pmid]||{}; item._molecules=a.molecules;
     const rev=a.reviewer?((people.find(x=>x.email===a.reviewer)||{}).name||a.reviewer):"", late=isOpenItem(a)&&a.dueAt&&a.dueAt<todayStr();
+    const clientName=clientNames.get(a.client);
     const first=(item.authors||[])[0]?item.authors[0]+((item.authors||[]).length>1?" et al.":""):"";
     const ev=eventChips(item), key=[(isLikely(a)?tbadge("Likely case","green","A single patient with an event and a drug, from a case report"):""),(a.level?'<span class="badge '+(levelColor[a.level]||"")+'" title="'+esc((a.why||[]).join(" · "))+'">'+esc(a.level)+" "+(a.score??"")+'</span>':""),(a.disposition?'<span class="badge">'+esc(DISPO_LABEL[a.disposition.value]||a.disposition.value)+'</span>':""),alsoTag(a)].join("");
     return '<article class="acard r-'+(RAIL[a.status]||"")+'"><div class="ac-main">'+
       '<a class="ac-title" target="_blank" rel="noopener" href="'+esc(item.url)+'">'+esc(item.title||"PMID "+a.pmid)+'</a>'+
-      '<div class="ac-meta">'+(libNumbers&&libNumbers[a.pmid]?'<b>No. '+esc(libNumbers[a.pmid])+'</b> · ':"")+[esc(item.journal||""),esc(item.date||""),esc(first),"PMID "+esc(a.pmid)].filter(Boolean).join(" · ")+'</div>'+irdLine(a.ird,a.dueAt,a.wdLeft,"Screen by")+
+      '<div class="ac-meta"><span class="badge '+(clientName?"blue":"")+'">'+(clientName?"Client: "+esc(clientName):"No client assigned")+'</span> · '+(libNumbers&&libNumbers[a.pmid]?'<b>No. '+esc(libNumbers[a.pmid])+'</b> · ':"")+[esc(item.journal||""),esc(item.date||""),esc(first),"PMID "+esc(a.pmid)].filter(Boolean).join(" · ")+'</div>'+irdLine(a.ird,a.dueAt,a.wdLeft,"Screen by")+
       '<div class="ac-chips">'+fullArticleActions(item,a.pmid)+key+(a.molecules||[]).map(m=>'<span class="badge mol">'+esc(m)+'</span>').join("")+'</div>'+
       '<details class="ac-more"><summary>Details</summary><div class="chips" style="margin:8px 0">'+evidenceChips({...item,id:a.pmid})+'</div>'+(ev?'<div class="chips" style="margin-bottom:8px"><span class="sub">Events:</span>'+ev+'</div>':"")+
         ((item.abstract||item.hasAbstract||item.fullTextKey)?'<div class="abstract" data-absid="'+esc(a.id)+'">'+((absMissing([a.pmid]).length||ftMissing([a.pmid]).length)?"":(ftHtml(a.pmid,a.molecules,(item.entities||{}).diseases,6000)||mark(absOf(item,a.pmid).slice(0,2500),a.molecules,(item.entities||{}).diseases)))+'</div>':"")+
@@ -12986,8 +12988,8 @@ function queueRows(items){
 }
 function queueBody(list){
   if(!list.length)return '<div class="empty">No articles match.</div>';
-  const clients=data.clients||[], byC={};
-  list.forEach(a=>{const c=a.client||"", m=molOf(a);((byC[c]||={})[m]||=[]).push(a);});
+  const clients=data.clients||[], clientIds=new Set(clients.map(c=>c.id)), byC={};
+  list.forEach(a=>{const c=clientIds.has(a.client)?a.client:"", m=molOf(a);((byC[c]||={})[m]||=[]).push(a);});
   const order=clients.map(c=>c.id).filter(id=>byC[id]).concat(byC[""]?[""]:[]);
   return order.map(cid=>{
     const name=cid?((clients.find(c=>c.id===cid)||{}).name||"Client"):"No client assigned", mols=byC[cid], all=Object.values(mols).flat(), done=all.filter(a=>a.status==="Complete").length, pct=all.length?Math.round(done/all.length*100):0, open=all.length-done;
