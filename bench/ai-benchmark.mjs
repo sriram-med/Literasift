@@ -110,7 +110,7 @@ async function makeRun(ai) {
   const env = { BUCKET, RUN_TOKEN:"r".repeat(40), HOST_ACCOUNTS:true, IME_BUILTIN:"0", MISSED_CHECK:"off", RETRY_BASE_MS:1, NCBI_GAP_MS:0, AUDIT_ANCHOR_KEY:"k".repeat(32), ...(ai ? { OPENAI_API_KEY:process.env.OPENAI_API_KEY || "synthetic-benchmark-key" } : {}) };
   const call = async (who, path, body = {}, headers = {}) => { const r = await worker.fetch(new Request("http://localhost" + path, { method:"POST", headers:{ "oai-authenticated-user-email":who, "Content-Type":"application/json", ...headers }, body:JSON.stringify(body) }), env); return { status:r.status, body:await r.json().catch(() => ({})) }; };
   const load = async () => JSON.parse(await (await BUCKET.get("bench.json")).text()), save = s => BUCKET.put("bench.json", JSON.stringify(s));
-  return { env, call, load, save, tick:() => call("", "/api/synchrony-tick", {}, { Authorization:"Bearer " + env.RUN_TOKEN }) };
+  return { dir, env, call, load, save, tick:() => call("", "/api/synchrony-tick", {}, { Authorization:"Bearer " + env.RUN_TOKEN }) };
 }
 
 const lc = x => String(x ?? "").trim().toLowerCase();
@@ -118,7 +118,7 @@ const fieldOf = (data, path) => path.split(".").reduce((o, k) => o == null ? o :
 const matches = (path, have, want) => { const h = lc(have), w = lc(want); if (!h || !w) return false; if (path.endsWith(".sex")) return h === w || h[0] === w[0]; if (path.endsWith(".dose")) return h.replace(/\s/g, "").startsWith(w.replace(/\s/g, "")); return h === w || h.includes(w); };
 const goldPaths = g => Object.fromEntries(Object.entries({ "patient.age":g.age, "patient.sex":g.sex, "products.0.dose":g.dose, "products.0.frequency":g.frequency, "products.0.indication":g.indication, "events.0.verbatim":g.event, "events.0.outcome":g.outcome }).filter(([, v]) => v));
 
-export async function runBenchmark({ ai, provider = simulatedProvider(), optimize } = {}) {
+export async function runBenchmark({ ai, provider = simulatedProvider(), optimize, prepareOnly } = {}) {
   const run = await makeRun(ai);
   if (optimize) { const s = await run.load(); for (const [k, v] of Object.entries(optimize)) s.settings[k] = v && typeof v === "object" && !Array.isArray(v) ? { ...(s.settings[k] || {}), ...v } : v; await run.save(s); }
   const real = globalThis.fetch; if (ai) globalThis.fetch = provider;
@@ -133,6 +133,7 @@ export async function runBenchmark({ ai, provider = simulatedProvider(), optimiz
     // 3. Synchrony prepares cases and drafts; automation runs (AI data entry and AI check when on). Screening of decided articles continues on later ticks, as in production.
     for (let i = 0; i < 20; i++) { const r = await run.tick(); if (r.status !== 200) throw new Error("tick failed: " + JSON.stringify(r.body)); }
   } finally { globalThis.fetch = real; }
+  if (prepareOnly) return { dir:run.dir };
   // 4. The simulated reviewer confirms or corrects every proposed value against the answer key, fills what is missing, and approves.
   const s = await run.load(), quality = { goldCases:0, foundCases:0, missedCases:[], heldForReview:[], extraEvents:0, extraCases:0, goldFields:0, prefilledCorrect:0, prefilledWrong:0, emptyFields:0, reviewerActions:0, unsupportedProposals:0 };
   const usedCases = new Set();
