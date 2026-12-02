@@ -3784,6 +3784,21 @@ async function esearchInfo(env, term) {
   try { const { esearchresult: r } = await withRetry(env, () => pubmed(env, "esearch", { term, retmode:"json", retmax:"0" })); const c = Number(r?.count); if (r?.count === undefined || !Number.isFinite(c)) return null; return { count:c, translation:String(r.querytranslation || ""), warnings:warnList(r) }; }
   catch { return null; }
 }
+async function compareSavedSearch(env, before, after, from, to, basis, known) {
+  const limit = 500;
+  const fetchSet = async query => {
+    const term = searchTerm(query,from,to,basis);
+    const { esearchresult:r } = await withRetry(env,()=>pubmed(env,"esearch",{ term,retmode:"json",retmax:String(limit) }));
+    const count = Number(r?.count), ids = uniq(r?.idlist || []);
+    return { term,count,ids,complete:r?.count !== undefined && Number.isSafeInteger(count) && count >= 0 && count <= limit && ids.length === count };
+  };
+  const left = await fetchSet(before), right = before === after ? left : await fetchSet(after);
+  const base = { from,to,basis:DATE_BASIS_LABEL[basis],before: left.term,after: right.term,beforeCount:left.count,afterCount:right.count,at:new Date().toISOString() };
+  if (!left.complete || !right.complete) return { ...base, complete:false, error:"PubMed did not return a complete set within 500 results per query. Try a shorter date range." };
+  const previous = new Set(left.ids), proposed = new Set(right.ids);
+  return { ...base, complete:true, added:right.ids.filter(id => !previous.has(id)), removed:left.ids.filter(id => !proposed.has(id)),
+    known:known.map(id => ({ id,before:previous.has(id),after:proposed.has(id) })) };
+}
 const countAny = async (env, term) => (await esearchInfo(env, term))?.count ?? null;
 const saveKb = async (env, kb) => { kb.updatedAt = new Date().toISOString(); await env.BUCKET.put(KB_KEY, JSON.stringify(kb), { httpMetadata:{ contentType:"application/json" } }); };
 function kbLookup(kb, text) {
@@ -4911,6 +4926,16 @@ function pulledRows(state, viewer, { from, to, client, who = "all", person = "" 
 }
 function pulledWorkbook(rows) {
   return xlsxFile("Pulled articles", PULLED_COLUMNS, rows.map((r, i) => [i + 1, r.client, r.drug, r.also, Number(r.pmid) || r.pmid, r.citation, r.country, r.published, r.ird, r.pulledBy, r.reviewer, r.status]));
+}
+function packReadiness(state, viewer, client, from, to, pulled = pulledRows(state, viewer, { from, to, client:client.id })) {
+  const incomplete = pulled.filter(r => !r.dispo || r.dispo === "full_text_needed").length;
+  const qc = pulled.filter(r => ["pending","returned"].includes(r.qc)).length;
+  const basis = fieldFor(state, { client:client.id });
+  const portfolios = new Set((state.watches || []).filter(w => w.client === client.id).map(w => w.portfolio));
+  const gaps = (state.runs || []).filter(r => portfolios.has(r.portfolio) && r.from <= to && r.to >= from && (r.gaps || []).length).length;
+  return { client:client.name, from, to, basis:DATE_FIELDS[basis]?.label || basis, articles:pulled.length, incomplete, qc,
+    evidence:pulled.filter(r => !state.articles[r.pmid] || !isFinalEvidence(evidenceStatus(state.articles[r.pmid]))).length, gaps,
+    canIssue:pulled.length > 0 && incomplete === 0 && qc === 0 };
 }
 function screenedRows(state, viewer, opts = {}) {
   const kind = SCREEN_KIND[opts.kind] ? opts.kind : "rejected", values = SCREEN_KIND[kind], me = viewer?.email, mgr = viewer?.role === "manager";
@@ -6082,9 +6107,17 @@ async function renderFormats(env, state, c) {
 }
 // Work waiting for one person, in five queues. Each item names an owner, the reason and the single next action.
 function deskQueues(state, viewer) {
-  const me = viewer.email, mgr = viewer.role === "manager", today = day(), soon = new Date(Date.now() + 7 * 864e5 + 19800000).toISOString().slice(0, 10), q = { dueSoon:[], missingEvidence:[], failedJobs:[], qcReturns:[], evidenceChanges:[] };
+  const me = viewer.email, mgr = viewer.role === "manager", today = day(), soon = new Date(Date.now() + 7 * 864e5 + 19800000).toISOString().slice(0, 10), q = { dueSoon:[], missingEvidence:[], failedJobs:[], qcReturns:[], evidenceChanges:[], followups:[] };
   const nameOf = e => state.profiles.find(p => p.email === e)?.name || e || "Unassigned";
   for (const c of state.cases || []) {
+    if (!c.archived && caseVisible(state,viewer,c)) {
+      for (const task of c.followups || []) {
+        const owner = task.owner || c.assignee;
+        if (task.status !== "open" || (!mgr && owner !== me)) continue;
+        q.followups.push({id:c.id,number:c.number,pmid:c.pmid,owner:nameOf(owner),stage:"follow-up",
+          reason:task.question,action:task.due ? (task.due < today ? "Overdue since " : "Due ")+task.due : "No due date",dueAt:task.due || ""});
+      }
+    }
     if (c.archived || c.locked || !caseVisible(state, viewer, c) || (!mgr && c.assignee !== me) || ["Sent to PV Nexus", "Closed: not a valid ICSR"].includes(c.status)) continue;
     const base = { id:c.id, number:c.number, pmid:c.pmid, owner:nameOf(c.assignee), stage:stageOf(c) }, dl = deadlineBasis(state, c);
     if (c.dueAt && c.dueAt <= soon) q.dueSoon.push({ ...base, reason:(c.escalation?.level === 2 ? "ESCALATED. " : "") + (c.dueAt < today ? "Overdue since " : "Due ") + c.dueAt + ", counted from " + dl.basis + (dl.awarenessConfirmed ? "" : ". The awareness date is not confirmed."), action:"Open the case and finish the next step", dueAt:c.dueAt });
@@ -6103,6 +6136,7 @@ function deskQueues(state, viewer) {
     if (j.status === "failed" || j.status === "retry") q.failedJobs.push({ ...base, reason:"Preparation " + (j.status === "failed" ? "failed after " + (j.attempts || 0) + " attempts" : "will retry") + ": " + (j.error || "no detail"), action:"Run it again from Synchrony" });
     for (const i of j.issues || []) if (["full_text", "text_quality"].includes(i.code)) q.missingEvidence.push({ ...base, reason:i.text, action:i.action || "Attach the authorised PDF on the case Source tab" });
   }
+  q.followups.sort((a,b)=>(a.dueAt || "9999").localeCompare(b.dueAt || "9999"));
   return q;
 }
 // A manager's view of the preparation pipeline: counts, failures, retries, tokens and the cost of preparing a case.
@@ -6282,20 +6316,31 @@ async function synchronyApi(env, state, viewer, body) {
     await audit(env, { by:email, action:"reference.acknowledged", entityType:"Case", entityId:c.number });
     return json({ ok:true });
   }
-  if (!["followup_add","followup_resolve","handoff","acknowledge","reject"].includes(action)) return json({error:"Unknown Synchrony action."},400);
+  if (!["followup_add","followup_assign","followup_resolve","handoff","acknowledge","reject"].includes(action)) return json({error:"Unknown Synchrony action."},400);
   const note = String(body.note || "").trim().slice(0,1200), recipient = String(body.recipient || "").trim().slice(0,160);
-  if (note.length<5 || (action==="handoff" && !recipient)) return json({error:"Enter a note and include a recipient for handoffs."},400);
+  if ((action!=="followup_assign" && note.length<5) || (action==="handoff" && !recipient)) return json({error:"Enter a note and include a recipient for handoffs."},400);
+  const taskOwner = String(body.owner || "").trim().toLowerCase(), taskDue = String(body.due || "");
+  if ((action==="followup_add" || action==="followup_assign") && taskDue && !isDate(taskDue)) return json({error:"Choose a due date in YYYY-MM-DD format."},400);
   const pack = action==="handoff" ? await synchronyPackage(env,state,c) : null;
   if (action==="handoff" && !pack) return json({error:"Prepare an approved, signed package before logging a handoff."},409);
   const saved = await write(env,d=>{
     const x = d.cases.find(r=>r.id===c.id), at = new Date().toISOString();
     if (!x || !canEditCase(d,viewer,x) || x.archived) return null;
-    if (action==="followup_add") {
+    if (action==="followup_add" || action==="followup_assign") {
+      const owner = taskOwner || x.assignee || email;
+      const profile = d.profiles.find(p=>p.active && p.email===owner);
+      if (!profile || !caseVisible(d,profile,x) || !canEditCase(d,profile,x)) return null;
+      if (action==="followup_assign") {
+        const f=(x.followups || []).find(f=>f.id===body.taskId && f.status==="open");
+        if(!f)return null;
+        Object.assign(f,{owner,due:taskDue});
+        return f;
+      }
       const rows = x.followups ||= [];
       const old = rows.find(f=>f.question===note && f.status==="open");
       if(old)return {id:old.id,replayed:true};
       if(rows.length>=150)return null;
-      const f={id:crypto.randomUUID(),question:note,by:email,at,status:"open"};
+      const f={id:crypto.randomUUID(),question:note,by:email,at,status:"open",owner,due:taskDue};
       rows.push(f);
       return f;
     }
@@ -6325,7 +6370,7 @@ async function synchronyApi(env, state, viewer, body) {
     return h;
   });
   if (!saved) return json({error:"The task changed or cannot be recorded for this version."},409);
-  if(!saved.replayed) await audit(env,{by:email,action:"synchrony."+action,entityType:"Case",entityId:c.number,detail:{task:saved.id}});
+  if(!saved.replayed) await audit(env,{by:email,action:"synchrony."+action,entityType:"Case",entityId:c.number,detail:{task:saved.id,...(saved.owner?{owner:saved.owner,due:saved.due||""}:{})}});
   return json({ok:true,id:saved.id});
 }
 
@@ -6990,6 +7035,67 @@ async function apiCore(request, env, path) {
     const des = Object.values(per).map(x => ({ ...x, accuracy:x.checked ? Math.round(x.agreed / x.checked * 100) : null, codes:top(x.codes), reasons:top(x.reasons) })).sort((p, q) => (p.accuracy ?? 101) - (q.accuracy ?? 101) || q.checked - p.checked);
     return json({ weeks, from, to, des, qcs:Object.values(qcs).sort((p, q) => q.decided - p.decided), codes:top(codes).concat([]).length ? Object.entries(codes).sort((p, q) => q[1] - p[1]).map(([label, n]) => ({ label, n })) : [], codeList:QC_CODES, caseCodeList:CASE_QC_CODES });
   }
+  if (path === "/api/calibration" && viewer) {
+    const action = body.action || "list", exercises = state.calibrationExercises || [];
+    if (action === "list") return json({ exercises:exercises.filter(x => manager || x.reviewers.includes(email)).slice(-50).reverse().map(x => ({
+      id:x.id,title:x.title,assigned:x.reviewers.includes(email),closed:!!x.closedAt,guidance:x.closedAt ? x.guidance : "",reviewerCount:x.reviewers.length,
+      items:x.items.map(item => ({ ...item,mine:x.responses.find(r => r.item === item.id && r.by === email),
+        ...(manager && x.closedAt ? { responses:x.responses.filter(r => r.item === item.id) } : {}) }))
+    })) });
+    if (action === "create") {
+      if (!manager) return json({ error:"Manager access required." },403);
+      const title = String(body.title || "").trim().slice(0,120);
+      const reviewers = uniq((Array.isArray(body.reviewers) ? body.reviewers : []).map(v => String(v).trim().toLowerCase())).slice(0,20);
+      const items = (Array.isArray(body.items) ? body.items : []).slice(0,10).map(v => String(v).trim().slice(0,1800)).filter(Boolean).map(text=>({ id:crypto.randomUUID(),text }));
+      if (!title || !items.length || reviewers.length < 2 || reviewers.some(e => !activeEmail(state,e)))
+        return json({ error:"Enter a title, at least one synthetic citation, and at least two active reviewers." },400);
+      const id = crypto.randomUUID();
+      const created = await write(env,d=>{
+        const all=d.calibrationExercises ||= [];
+        if(all.length>=200)return false;
+        all.push({id,title,reviewers,items,responses:[],by:email,at:new Date().toISOString()});
+        return true;
+      });
+      return created ? json({id}) : json({error:"The training exercise limit was reached."},409);
+    }
+    const exercise = exercises.find(x=>x.id===body.id && (manager || x.reviewers.includes(email)));
+    if (!exercise) return json({error:"Exercise not found."},404);
+    if (action === "close" && !manager) return json({error:"Manager access required."},403);
+    if (action === "submit" && !exercise.reviewers.includes(email)) return json({error:"You are not assigned to this exercise."},403);
+    const reason = String(body.reason || "").trim().slice(0,600);
+    const guidance = String(body.guidance || "").trim().slice(0,1500);
+    const decisions = ["excluded","aggregate_safety","potential_icsr","full_text_needed"];
+    if (action === "close" ? !guidance : action !== "submit" || !decisions.includes(body.decision) || !reason)
+      return json({error:"Enter a decision and reason, or guidance when closing the exercise."},400);
+    const result = await write(env,d=>{
+      const x=(d.calibrationExercises||[]).find(row=>row.id===exercise.id);
+      if(!x || x.closedAt)return false;
+      const at=new Date().toISOString();
+      if(action==="close"){x.closedAt=at;x.closedBy=email;x.guidance=guidance;return true;}
+      if(!x.items.some(item=>item.id===body.item) || x.responses.some(r=>r.item===body.item && r.by===email))return false;
+      x.responses.push({item:body.item,by:email,decision:body.decision,reason,at});
+      return true;
+    });
+    return result ? json({ok:true}) : json({error:"The exercise closed, or this citation already has your decision."},409);
+  }
+  if (["/api/pack-readiness","/api/issued-pack"].includes(path) && viewer) {
+    if (!manager) return json({ error:"Manager access required." },403);
+    const client = (state.clients || []).find(c => c.id === body.client);
+    if (!client) return json({ error:"Choose one client." },400);
+    const issued = (state.issuedPacks || []).filter(p => p.client === client.id);
+    if (path === "/api/issued-pack") {
+      const pack = issued.find(p => p.id === body.id);
+      if (!pack) return json({ error:"Issued pack not found." },404);
+      const object = await env.BUCKET.get("issued-packs/" + pack.id + ".zip");
+      if (!object) return json({ error:"The issued ZIP is unavailable." },404);
+      const bytes = await object.arrayBuffer();
+      if (await sha256Hex(bytes) !== pack.sha256) return json({ error:"The issued ZIP did not pass its integrity check." },500);
+      return new Response(bytes,{ headers:{ "Content-Type":"application/zip", "Content-Disposition":'attachment; filename="' + pack.filename + '"' } });
+    }
+    if (!isDate(body.from) || !isDate(body.to) || body.from > body.to) return json({ error:"Choose the week." },400);
+    const preview = packReadiness(state, viewer, client, body.from, body.to);
+    return json({ ...preview, issued:issued.filter(p => p.from === body.from && p.to === body.to).slice(-20).reverse().map(({id,at,by,revision,reason}) => ({id,at,by,revision,reason})) });
+  }
   if (path === "/api/client-pack" && viewer) {
     // Everything a client receives for a week, in one ZIP: the Word files (rejected, safety present) with the DE and QC comments, the article list (Excel),
     // the counts picture made in the browser, the reconciliation (Excel, when asked for) and a short summary.
@@ -7002,6 +7108,10 @@ async function apiCore(request, env, path) {
     const opts = k => ({ kind:k, client:c.name, clientId:c.id, from:body.from, to:body.to, qc:"all" });
     const pulled = pulledRows(state, viewer, { from:body.from, to:body.to, client:c.id });
     const rej = screenedRows(state, viewer, opts("rejected")), saf = screenedRows(state, viewer, opts("safety"));
+    const preview = body.issue === true ? packReadiness(state, viewer, c, body.from, body.to, pulled) : null;
+    if (preview && !manager) return json({ error:"Manager access required to issue a pack." },403);
+    if (preview && !preview.canIssue) return json({ error:"Resolve unfinished screening and QC before issuing a non-empty pack." },409);
+    if (preview && (preview.evidence || preview.gaps) && body.acceptWarnings !== true) return json({ error:"Review and acknowledge evidence and pull warnings before issuing." },409);
     files.push({ name:tag + "_rejected.docx", data:screenedDocx(rej, "rejected", opts("rejected")) });
     files.push({ name:tag + "_safety_present.docx", data:screenedDocx(saf, "safety", opts("safety")) });
     files.push({ name:tag + "_articles.xlsx", data:pulledWorkbook(pulled) });
@@ -7018,8 +7128,38 @@ async function apiCore(request, env, path) {
       "Rejected articles: " + rej.length + " (QC agreed: " + qcDone + ", waiting for QC: " + rej.filter(r => r.qc === "pending").length + ", sent back: " + rej.filter(r => r.qc === "returned").length + ")",
       "Safety present articles: " + saf.length + " (potential ICSR: " + saf.filter(r => r.value === "potential_icsr").length + ", aggregate: " + saf.filter(r => r.value === "aggregate_safety").length + ")",
       "Counts picture: " + (files.some(f => f.name.endsWith(".png")) ? "included" : "not included"), "Reconciliation: " + recon, ""].join("\r\n")) });
-    await audit(env, { by:email, action:"client.pack", target:c.name, detail:{ from:body.from, to:body.to, rejected:rej.length, safety:saf.length, files:files.map(f => f.name) } });
-    return new Response(zipFiles(files), { headers:{ "Content-Type":"application/zip", "Content-Disposition":'attachment; filename="literasift-pack-' + tag + '.zip"' } });
+    let filename = "literasift-pack-" + tag + ".zip";
+    if (!preview) {
+      await audit(env, { by:email, action:"client.pack", target:c.name, detail:{ from:body.from, to:body.to, rejected:rej.length, safety:saf.length, files:files.map(f => f.name) } });
+      return new Response(zipFiles(files), { headers:{ "Content-Type":"application/zip", "Content-Disposition":'attachment; filename="' + filename + '"' } });
+    }
+    if (body.reconcile === true && recon !== "included") return json({ error:"The requested reconciliation failed. Retry before issuing." },409);
+    const previous = (state.issuedPacks || []).filter(p => p.client === c.id && p.from === body.from && p.to === body.to).at(-1);
+    if ((body.previous || "") !== (previous?.id || "")) return json({ error:"Release history changed. Reopen pack readiness." },409);
+    const reason = String(body.reason || "").trim().slice(0,500);
+    if (previous && !reason) return json({ error:"Enter a reason for the revision." },400);
+    const id = crypto.randomUUID(), revision = (previous?.revision || 0) + 1, at = new Date().toISOString();
+    filename = "literasift-pack-" + tag + "-r" + revision + ".zip";
+    const pmids = [...new Set(pulled.map(r => r.pmid))], priorPmids = new Set(previous?.pmids || []), currentPmids = new Set(pmids);
+    const manifest = { id, client:c.id, clientName:c.name, from:body.from, to:body.to, basis:preview.basis, revision,
+      previous:previous?.id || "", reason, at, by:email, readiness:preview, pmids,
+      changes:previous ? { added:pmids.filter(p => !priorPmids.has(p)), removed:[...priorPmids].filter(p => !currentPmids.has(p)) } : null,
+      files:await Promise.all(files.map(async f => ({ name:f.name, sha256:await sha256Hex(f.data) }))) };
+    files.push({ name:"manifest.json", data:enc.encode(JSON.stringify(manifest,null,2)) });
+    const zip = zipFiles(files), sha256 = await sha256Hex(zip), key = "issued-packs/" + id + ".zip";
+    await env.BUCKET.put(key,zip);
+    const saved = await write(env, d => {
+      const packs = d.issuedPacks ||= [];
+      const latest = packs.filter(p => p.client === c.id && p.from === body.from && p.to === body.to).at(-1);
+      if ((latest?.id || "") !== manifest.previous) return false;
+      packs.push({ ...manifest, filename, sha256 }); return true;
+    });
+    if (!saved) {
+      await env.BUCKET.delete(key);
+      return json({ error:"Another manager issued this period. Reopen pack readiness." },409);
+    }
+    await audit(env,{ by:email, action:"client.pack.issued", target:id, detail:{client:c.id,revision,previous:manifest.previous,sha256} });
+    return new Response(zip,{ headers:{ "Content-Type":"application/zip", "Content-Disposition":'attachment; filename="' + filename + '"' } });
   }
   if (path === "/api/retraction-ack" && viewer) {
     if (viewer.role !== "manager") return json({ error:"Manager access required." }, 403);
@@ -7562,8 +7702,19 @@ async function apiCore(request, env, path) {
     const spec = searchSpec(state, draft, {});
     if (!spec.query) return json({ error:"The search is empty: give the molecule at least one name." }, 400);
     if (spec.query.length > 1500) return json({ error:"The search became too long; use fewer names." }, 400);
+    const currentSpec = searchSpec(state,w,{});
+    let comparison = null;
+    if (body.compare === true) {
+      if (!isMgr) return json({ error:"Only a manager can compare proposed changes." },403);
+      if (!isDate(body.from) || !isDate(body.to) || body.from > body.to || Date.parse(body.to)-Date.parse(body.from) > 30*86400000)
+        return json({ error:"Choose a comparison range of up to 31 days." },400);
+      const known = uniq(String(body.knownPmids || "").slice(0,1000).split(/[\s,]+/).filter(id => /^\d{1,12}$/.test(id))).slice(0,20);
+      try { comparison = await compareSavedSearch(withSettings(env,state),currentSpec.query,spec.query,body.from,body.to,basisOf(body.dateField),known); }
+      catch { comparison = { complete:false,error:"PubMed comparison failed. Retry the comparison." }; }
+      if (body.save === true && !comparison.complete) return json({ error:comparison.error },409);
+    }
     let count = null;
-    if (body.count === true || (body.save !== true && body.noCount !== true)) {
+    if (!comparison && (body.count === true || (body.save !== true && body.noCount !== true))) {
       // A live count from PubMed for the chosen dates (or all dates), with PubMed's own reading of the search.
       const cfg = withSettings(env, state), basis = basisOf(body.dateField), dated = isDate(body.from) && isDate(body.to) && body.from <= body.to;
       const term = dated ? searchTerm(spec.query, body.from, body.to, basis) : spec.query;
@@ -7573,19 +7724,24 @@ async function apiCore(request, env, path) {
     if (body.save === true) {
       if (!isMgr) return json({ error:"Only a manager can change a saved search." }, 403);
       const before = view(w);
-      await write(env, data => { const cur = data.watches.find(x => watchKey(x) === watchKey(w)); if (!cur) throw new Error("That saved search was removed.");
+      const applied = await write(env, data => { const cur = data.watches.find(x => watchKey(x) === watchKey(w)); if (!cur) throw new Error("That saved search was removed.");
+        if (comparison && (searchSpec(data,cur,{}).query !== currentSpec.query || searchSpec(data,cur,{}).queryVersion !== currentSpec.queryVersion)) return false;
+        const queryChanged = cur.query !== spec.query;
         const next = { ...cur, names:draft.names, searchMode:draft.searchMode, filters:draft.filters, countries:draft.countries || [], query:spec.query };
         next.customQuery = draft.searchMode === "custom" ? draft.customQuery : undefined;   // undefined (not deleted), so the old custom query is not carried over
         commitWatch(data, next, email, "saved search edited");
         // Nothing was ever pulled with the earlier search (a molecule just added): the saved search then applies to every date, so the automatic
         // catch-up for earlier days does not run the old search. Once pulls exist, an edit applies from today and past pulls keep their version.
         const saved = data.watches.find(x => watchKey(x) === watchKey(next)), pulled = (data.runs || []).some(r => samePf(saved, r.portfolio) && (r.molecule || "") === saved.molecule);
-        const last = saved.versions[saved.versions.length - 1]; if (!pulled && last) { last.effectiveFrom = "0000-00-00"; last.note = "saved search edited (applies to all dates: nothing pulled before)"; } });
+        const last = saved.versions[saved.versions.length - 1]; if (!pulled && last) { last.effectiveFrom = "0000-00-00"; last.note = "saved search edited (applies to all dates: nothing pulled before)"; }
+        if (comparison && last && queryChanged) last.comparison = comparison;
+        return true; });
+      if (!applied) return json({ error:"The saved query changed during comparison. Reopen the editor and compare again." },409);
       await audit(env, { by:email, action:"saved-search.edit", target:w.portfolio + " · " + w.molecule, detail:{ before:{ mode:before.mode, names:before.names, filters:before.filters, query:before.query }, after:{ mode:spec.mode, names:draft.names, filters:spec.filters, query:spec.query } } });
       const fresh = (await load(env)).state.watches.find(x => watchKey(x) === watchKey(w));
       return json({ saved:true, search:fresh ? view(fresh) : null, count });
     }
-    return json({ preview:{ mode:spec.mode, modeLabel:spec.modeLabel, names:spec.names.slice(1), query:spec.query, filters:spec.filters }, count });
+    return json({ preview:{ mode:spec.mode, modeLabel:spec.modeLabel, names:spec.names.slice(1), query:spec.query, filters:spec.filters }, count, comparison });
   }
   if (path === "/api/name-variants" && viewer) {
     // Spelling variants (aciclovir/acyclovir, sulphate/sulfate, ...) are only suggested; an operator approves them as names of the molecule.
@@ -10684,10 +10840,38 @@ async function loadDeskDash(){
       '<div class="dbars slim">'+r.days.map(d=>'<button type="button" class="dbar" data-plday="'+d.date+'" title="'+esc(d.date)+'"><i style="height:'+Math.round((d.count+d.late)/maxD*100)+'%"'+(d.late?' class="hot"':"")+'></i><b>'+(d.count+d.late)+'</b><span>'+d.date.slice(5)+'</span></button>').join("")+'</div></div></section>';
   }catch(e){box.innerHTML="";}
 }
+const CAL_DECISIONS = [["excluded","Exclude"],["aggregate_safety","Aggregate safety"],["potential_icsr","Potential ICSR"],["full_text_needed","Full text needed"]];
+async function openCalibration(){
+  const d=document.createElement("dialog");d.style.width="min(760px,94vw)";
+  d.innerHTML='<h2>Screening calibration</h2><p class="sub">Use synthetic training citations. Reviewers submit independently, and the lead shares guidance when the exercise closes.</p><div data-cal-content></div><p role="alert" data-cal-error></p><form method="dialog"><button class="btn outline" type="submit">Close</button></form>';
+  const content=d.querySelector("[data-cal-content]"), err=d.querySelector("[data-cal-error]");
+  const draw=async()=>{
+    const {exercises}=await api("calibration",{}), manager=data.viewer.role==="manager";
+    const managerForm=manager?'<details><summary>Create an exercise</summary><form class="grid" data-cal-action="create"><label>Title<input name="title" required maxlength="120"></label><label>Active reviewers<select name="reviewers" multiple required>'+data.people.map(p=>'<option value="'+esc(p.email)+'">'+esc(p.name||p.email)+'</option>').join("")+'</select></label><label class="wide">Synthetic citations, one per line<textarea name="items" rows="4" required></textarea></label><div class="wide"><button class="btn">Create exercise</button></div></form></details>':"";
+    content.innerHTML=managerForm+(exercises.map(x=>'<section><header><h2>'+esc(x.title)+'</h2><p>'+x.reviewerCount+' assigned reviewers · '+(x.closed?"Closed":"Open")+'</p></header><div class="body">'+
+      x.items.map(item=>'<div style="margin-bottom:16px"><p><b>'+esc(item.text)+'</b></p>'+
+      (item.mine?'<p class="sub">Your decision: '+esc(CAL_DECISIONS.find(c=>c[0]===item.mine.decision)?.[1]||item.mine.decision)+' · '+esc(item.mine.reason)+'</p>':"")+
+      (item.responses?'<p>'+item.responses.length+' of '+x.reviewerCount+' responses · '+(new Set(item.responses.map(r=>r.decision)).size>1?"Disagreement":"No disagreement recorded")+'</p><ul>'+item.responses.map(r=>'<li>'+esc(r.by)+' · '+esc(CAL_DECISIONS.find(c=>c[0]===r.decision)?.[1]||r.decision)+' · '+esc(r.reason)+'</li>').join("")+'</ul>':"")+
+      (!x.closed&&!item.mine&&x.assigned?'<form class="grid" data-cal-action="submit" data-cal-id="'+esc(x.id)+'" data-cal-item="'+esc(item.id)+'"><label>Decision<select name="decision" required><option value="">Choose a decision</option>'+CAL_DECISIONS.map(c=>'<option value="'+c[0]+'">'+c[1]+'</option>').join("")+'</select></label><label>Reason<input name="reason" maxlength="600" required></label><div class="wide"><button class="btn sm">Submit decision</button></div></form>':"")+'</div>').join("")+
+      (x.closed?'<p><b>Lead guidance</b> '+esc(x.guidance)+'</p>':manager?'<form class="grid" data-cal-action="close" data-cal-id="'+esc(x.id)+'"><label class="wide">Guidance to share with reviewers<textarea name="guidance" maxlength="1500" required></textarea></label><div class="wide"><button class="btn outline sm">Close and share guidance</button></div></form>':"")+'</div></section>').join("")||'<p class="sub">No exercises available.</p>');
+  };
+  content.onsubmit=async e=>{
+    e.preventDefault();
+    const f=e.target, fields=new FormData(f), action=f.dataset.calAction, submit=f.querySelector("button");
+    const payload={...Object.fromEntries(fields),action,id:f.dataset.calId,item:f.dataset.calItem};
+    if(action==="create"){payload.reviewers=fields.getAll("reviewers");payload.items=String(payload.items||"").split(NL);}
+    submit.disabled=true;err.textContent="";
+    try{await api("calibration",payload);await draw();}catch(error){err.textContent=error.message;submit.disabled=false;}
+  };
+  d.addEventListener("close",()=>d.remove(),{once:true});
+  document.body.append(d);d.showModal();
+  try{await draw();}catch(error){err.textContent=error.message;}
+}
+document.addEventListener("click",e=>{if(e.target.closest("[data-cal-open]"))openCalibration();});
 async function loadDeskQueues(){
   const box=$("deskq"); if(!box)return;
   try{
-    const r=await api("synchrony",{action:"desk"}), q=r.queues, L=[["dueSoon","Due soon"],["missingEvidence","Missing evidence"],["failedJobs","Failed jobs"],["qcReturns","QC returns"],["evidenceChanges","Evidence changes"]];
+    const r=await api("synchrony",{action:"desk"}), q=r.queues, L=[["dueSoon","Due soon"],["missingEvidence","Missing evidence"],["failedJobs","Failed jobs"],["qcReturns","QC returns"],["evidenceChanges","Evidence changes"],["followups","Follow-up tasks"]];
     if(!$("deskq"))return;
     const total=L.reduce((n,x)=>n+q[x[0]].length,0);
     if(!total){box.innerHTML="";return;}
@@ -10726,7 +10910,10 @@ async function renderSynchronyPanel(){
     const check=r.checks.map(i=>'<div class="row"><span>'+badge(i.severity,i.severity==="major"||i.severity==="critical"?"red":"amber")+' '+esc(i.text)+'</span></div>').join("");
     const proposals=(r.ai?.proposals||[]).map(p=>'<label class="check"><input type="checkbox" data-sync-proposal="'+esc(p.path)+'"> <span><b>'+esc(p.path)+'</b> '+esc(p.value)+'<br><small>'+esc(p.unit+' · '+p.excerpt)+'</small></span></label>').join("");
     const button=(action,label,id="")=>'<button type="button" class="btn outline sm" data-sync-act="'+action+'" data-sync-id="'+esc(id)+'">'+label+'</button>';
-    const follow=r.followups.map(x=>'<div class="row"><span><b>'+esc(x.question)+'</b> '+badge(x.status,x.status==="open"?"amber":"green")+(x.resolution?'<br><small>'+esc(x.resolution)+'</small>':"")+'</span>'+(x.status==="open"?button("followup_resolve","Resolve",x.id):"")+'</div>').join("");
+    const follow=r.followups.map(x=>'<div class="row"><span><b>'+esc(x.question)+'</b> '+badge(x.status,x.status==="open"?"amber":"green")+
+      '<br><small>'+esc(((data.people||[]).find(p=>p.email===x.owner)||{}).name||x.owner||"Case assignee")+' · '+(x.due?"Due "+esc(x.due):"No due date")+'</small>'+
+      (x.resolution?'<br><small>'+esc(x.resolution)+'</small>':"")+'</span>'+
+      (x.status==="open"&&r.canEdit?'<span>'+button("followup_assign","Owner and due date",x.id)+' '+button("followup_resolve","Resolve",x.id)+'</span>':"")+'</div>').join("");
     const suggested=r.suggestedFollowups.map(x=>'<div class="row"><span>'+esc(x.question)+'</span>'+button("suggested","Track",x.question)+'</div>').join("");
     const handoffs=r.handoffs.map(x=>'<div class="row"><span>'+esc(x.recipient+" · "+x.reference)+' '+(x.acknowledgement?badge("Acknowledged","green"):x.rejection?badge(x.correctedBy?"Rejected, corrected":"Rejected","red"):badge("Awaiting receipt","amber"))+(x.correctsId?' <small>corrected delivery</small>':"")+(x.acknowledgement?'<br><small>'+esc(x.acknowledgement.note)+'</small>':"")+(x.rejection?'<br><small>'+esc(x.rejection.note)+'</small>':"")+'</span>'+(x.acknowledgement||x.rejection?(x.rejection&&!x.correctedBy&&r.canEdit?button("correct","Send corrected delivery",x.id):""):button("acknowledge","Acknowledge",x.id)+button("reject","Rejected",x.id))+'</div>').join("");
     const kindBadge=k=>k?' <small class="sub">('+esc(k)+')</small>':"";
@@ -10778,6 +10965,24 @@ async function synchronyAction(action, taskId){
     await api("synchrony",{id:curCase.id,action,paths,expectedRevision:revision});
     await refreshCase();
     return;
+  }
+  if(action==="followup_assign"){
+    const form=document.createElement("dialog");
+    const info=await api("synchrony",{id:curCase.id,action:"view"}), task=info.followups.find(x=>x.id===taskId);
+    if(!task)return;
+    const caseId=curCase.id, owner=task.owner||curCase.assignee||data.viewer.email;
+    form.innerHTML='<h2>Follow-up owner and due date</h2><form><label>Owner<select name="owner">'+
+      (data.people||[]).filter(p=>p.email===owner||p.email===curCase.assignee||p.role==="manager").map(p=>'<option value="'+esc(p.email)+'"'+(p.email===owner?" selected":"")+'>'+esc(p.name||p.email)+'</option>').join("")+
+      '</select></label><label>Due date<input name="due" type="date" value="'+esc(task.due||"")+'"></label><p role="alert" class="sub"></p><button class="btn">Save</button> <button type="button" class="btn outline">Cancel</button></form>';
+    form.addEventListener("close",()=>form.remove(),{once:true});
+    form.querySelector('[type="button"]').onclick=()=>form.close();
+    form.querySelector("form").onsubmit=async e=>{
+      e.preventDefault();
+      const fields=e.currentTarget.elements, submit=fields[2];submit.disabled=true;
+      try{await api("synchrony",{id:caseId,action,taskId,owner:fields.owner.value,due:fields.due.value});form.close();if(curCase?.id===caseId)await renderSynchronyPanel();}
+      catch(err){form.querySelector('[role="alert"]').textContent=err.message;submit.disabled=false;}
+    };
+    document.body.append(form);form.showModal();return;
   }
   const corrected=action==="correct", recipient=action==="handoff"||corrected?prompt("Who received the package?",""):"";
   if((action==="handoff"||corrected)&&!recipient)return;
@@ -11698,11 +11903,43 @@ async function loadScreened(){
     box.innerHTML=docsBox+docBanner+'<div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">'+(r.doc?"":kinds)+'</div>'+(r.doc?'<div style="margin:6px 0"><button type="button" class="btn" data-scdocword="'+esc(r.doc.id)+'">Download Word with '+(r.doc.sendTo==="medical"?"medical review":"QC")+' comments</button></div>':bar)+chips+mineNote+bulk+list+foot;
   }catch(e){box.innerHTML='<div class="empty">'+esc(e.message)+'</div>';}
   box.onclick=async ev=>{const t=ev.target.closest("[data-sckind],[data-scqc],[data-scok],[data-scback],[data-scdoc],[data-scpack],[data-sccounts],[data-sccopy],[data-scweek],[data-scdocsall],[data-scbulk],[data-scsend],[data-scmrsave],[data-scdocopen],[data-scdocword],[data-scdocdone],[data-scdocundo],[data-scdocclose],[data-scqcsave]");if(!t)return;
-    if(t.dataset.scpack){if(scState.client==="all"){alert("Choose one client first.");return;}const cl=(data.clients||[]).find(c=>c.name===scState.client);if(!cl){alert("Client not found.");return;}
-      if(!scState.from||!scState.to){alert("Choose the IRD dates first.");return;}const rec=confirm("Include the PubMed reconciliation? It asks PubMed for every drug of the client and takes longer. OK = include, Cancel = without.");
+    if(t.dataset.scpack){
+      const cl=(data.clients||[]).find(c=>c.name===scState.client);
+      if(!cl||!scState.from||!scState.to){message("Choose one client and the IRD dates.",true);return;}
       const range={from:scState.from,to:scState.to,client:cl.id};
-      t.disabled=true;t.textContent="Making the pack…";try{const pr=await api("pulled-articles",range);const image=pr.rows.length?paCountsImage(pr,"Articles per client: "+cl.name,true):"";
-        await downloadPost("/api/client-pack",{...range,image,reconcile:rec},"literasift-pack.zip");}catch(e){alert(e.message);}t.disabled=false;t.textContent="Client pack (ZIP)";return;}
+      const draft=async()=>{
+        const reconcile=confirm("Include the PubMed reconciliation workbook?");
+        const pr=await api("pulled-articles",range),image=pr.rows.length?paCountsImage(pr,"Articles per client: "+cl.name,true):"";
+        await downloadPost("/api/client-pack",{...range,image,reconcile},"literasift-pack.zip");
+      };
+      t.disabled=true;
+      try{
+        if(data.viewer.role!=="manager"){await draft();return;}
+        const p=await api("pack-readiness",range), d=document.createElement("dialog");
+        d.style.width="min(620px,94vw)";
+        d.innerHTML='<h2>Weekly Release Desk</h2><p>'+esc(p.client)+' · IRD '+esc(p.from)+' to '+esc(p.to)+'</p>'+
+          '<p class="sub">Current search date basis: '+esc(p.basis)+'</p><ul><li>'+p.articles+' articles</li><li>'+p.incomplete+' unfinished screening or awaiting full text</li><li>'+p.qc+' waiting for QC or sent back</li><li>'+p.gaps+' overlapping search runs with recorded gaps</li><li>'+p.evidence+' articles with evidence still processing or needing attention</li></ul>'+
+          '<p>Includes rejected and safety-present Word reports, the Excel article list, and a summary.</p>'+
+          (p.issued.length?'<h3>Issued history</h3>'+p.issued.map(x=>'<p><button type="button" class="btn outline sm" data-pack-id="'+esc(x.id)+'">Download revision '+x.revision+'</button> '+esc(istT(x.at))+' · '+esc(x.by)+(x.reason?' · '+esc(x.reason):'')+'</p>').join("")+'<label>Revision reason<input maxlength="500" data-pack-reason></label>':"")+
+          (p.gaps||p.evidence?'<label class="check"><input type="checkbox" data-pack-warnings> Acknowledge the pull and evidence warnings</label>':"")+
+          '<p role="alert" class="sub" data-pack-message></p><div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn" data-pack-issue'+(p.canIssue?"":" disabled")+'>Issue and download ZIP</button><button type="button" class="btn outline" data-pack-draft>Download draft</button><button type="button" class="btn outline" data-pack-close>Close</button></div>';
+        d.addEventListener("close",()=>{d.remove();t.focus();},{once:true});
+        d.onclick=async e=>{
+          const button=e.target.closest("button");if(!button)return;
+          if(button.hasAttribute("data-pack-close")){d.close();return;}
+          button.disabled=true;
+          try{
+            if(button.dataset.packId)await downloadPost("/api/issued-pack",{client:range.client,id:button.dataset.packId},"issued-pack.zip");
+            if(button.hasAttribute("data-pack-draft"))await draft();
+            if(button.hasAttribute("data-pack-issue")){
+              await downloadPost("/api/client-pack",{...range,issue:true,previous:p.issued[0]?.id,reason:d.querySelector("[data-pack-reason]")?.value,acceptWarnings:d.querySelector("[data-pack-warnings]")?.checked},"issued-pack.zip");
+              d.close();message("Pack issued. Open the Release Desk to see its history.");
+            }
+          }catch(err){d.querySelector("[data-pack-message]").textContent=err.message;}
+          finally{button.disabled=false;}
+        };
+        document.body.append(d);d.showModal();
+      }catch(e){message(e.message,true);}finally{t.disabled=false;}return;}
     if(t.dataset.sccopy){t.disabled=true;try{const pr=await api("pulled-articles",{from:scState.from,to:scState.to,client:"all"});const cl=scState.client;if(cl!=="all"){pr.rows=pr.rows.filter(x=>x.client===cl);pr.watch=(pr.watch||[]).filter(x=>x.client===cl);pr.emptyClients=(pr.emptyClients||[]).filter(x=>x===cl);}await paCountsCopy(pr);}catch(e){alert(e.message);}t.disabled=false;return;}
     if(t.dataset.sccounts){t.disabled=true;try{const pr=await api("pulled-articles",{from:scState.from,to:scState.to,client:"all"});const cl=scState.client;if(cl!=="all"){pr.rows=pr.rows.filter(x=>x.client===cl);pr.watch=(pr.watch||[]).filter(x=>x.client===cl);pr.emptyClients=(pr.emptyClients||[]).filter(x=>x===cl);}paCountsImage(pr);}catch(e){alert(e.message);}t.disabled=false;return;}
     if(t.dataset.scweek){scThisWeek();scSel.clear();return loadScreened();}
@@ -12989,7 +13226,7 @@ function deskHtml(){
     const todo=data.assignments.filter(a=>a.reviewer===me&&a.status!=="Complete"&&!a.disposition);
     articles='<h3 class="cg-title" style="margin-top:22px">Articles waiting for your screening <span class="sub">'+todo.length+'</span></h3>'+(todo.length?'<div class="acards flat">'+todo.slice(0,12).map(a=>{const ar=data.articles[a.pmid]||{},late=a.dueAt&&a.dueAt<todayStr();return '<article class="acard"><div class="ac-main"><div class="ac-title" style="-webkit-line-clamp:2">'+esc(ar.title||"PMID "+a.pmid)+'</div><div class="ac-meta">PMID '+esc(a.pmid)+' · '+esc((a.molecules||[]).join(", "))+'</div>'+irdLine(a.ird,a.dueAt,a.wdLeft,"Screen by")+'</div><div class="ac-side"><div class="sub"'+(late?' style="color:var(--red);font-weight:600"':"")+'>'+(a.dueAt?(late?"Overdue · ":"Due ")+esc(a.dueAt):"no date")+'</div><button type="button" class="btn outline sm" data-review="'+esc(a.id)+'">Screen</button></div></article>';}).join("")+'</div>'+(todo.length>12?'<div class="sub" style="padding:8px 4px">Showing 12 of '+todo.length+'. Open My Queue for all.</div>':""):'<div class="empty">Nothing waiting. New articles appear here when they are assigned to you.</div>');
   }
-  return '<div id="deskq"></div>'+tiles+'<div id="deskdash"></div>'+(deskTab!=="medical_review"?deskVisual(base):"")+'<p class="sub" style="margin:4px 2px 14px">'+esc(f[4])+'</p>'+body+articles;
+  return '<div style="margin-bottom:12px"><button type="button" class="btn outline sm" data-cal-open>Screening calibration</button></div><div id="deskq"></div>'+tiles+'<div id="deskdash"></div>'+(deskTab!=="medical_review"?deskVisual(base):"")+'<p class="sub" style="margin:4px 2px 14px">'+esc(f[4])+'</p>'+body+articles;
 }
 function molTable(list,removable,selectable){
   const people=(data.profiles||[]).filter(p=>p.active), wk=w=>encodeURIComponent(w.portfolio)+"|"+encodeURIComponent(w.molecule||"");
@@ -13267,6 +13504,7 @@ function ssEditor(x){
     '<div class="wide"><span class="sub">Mode</span>'+SS_MODES.map(m=>'<label class="check"><input type="radio" name="mode" value="'+m[0]+'"'+(x.mode===m[0]?" checked":"")+'>&nbsp;<b>'+m[1]+'</b>: '+m[2]+'</label>').join("")+'</div>'+
     '<label class="wide">Custom PubMed query (used only in Custom mode)<textarea name="customQuery" rows="3" placeholder="e.g. (&quot;calcium acetate&quot;[tiab] OR PhosLo[tiab]) AND hyperphosphatemia">'+esc(x.customQuery||"")+'</textarea></label>'+
     '<div class="wide filtrow">'+SS_FILTERS.map(f=>'<label class="check"><input type="checkbox" name="'+f[0]+'"'+(x.filters&&x.filters[f[0]]?" checked":"")+'>&nbsp;'+f[1]+'</label>').join("")+'</div>'+
+    '<details class="wide"><summary>Search Change Lab</summary><label class="check"><input type="checkbox" name="compare"> Compare current and proposed PubMed results before saving</label><label>Known PMIDs to check within the selected dates (optional)<input name="knownPmids" maxlength="1000" placeholder="Up to 20 PMIDs"></label><p class="sub">Choose up to 31 days above. Preview shows the difference. Saving with comparison enabled checks PubMed again and records the comparison with the new query version.</p></details>'+
     '<div class="wide" id="sspv-'+k+'"></div>'+
     '<div class="wide" style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn outline sm" data-sspreview="'+k+'">Preview and count</button><button type="button" class="btn sm" data-sssave="'+k+'">Save search</button><span class="sub">A saved change is a new query version from today; past pulls keep the version they ran with.</span></div></form>';
 }
@@ -13276,7 +13514,7 @@ function ssDatesRow(key){const k=esc(key),o=(cpState.ssOwn||{})[key],today=istTo
     '<span class="fbar" style="margin:0">'+[["7","Past week"],["30","30 days"],["90","3 months"],["365","12 months"]].map(r=>'<button type="button" class="fchip" data-ssrange="'+r[0]+'" data-sskey2="'+k+'">'+r[1]+'</button>').join("")+'</span>'+
     '<button type="button" class="btn outline sm" data-ssdatesoff="'+k+'">Use the dates above</button></div>';}
 function ssDraft(key){const f=document.querySelector('[data-ssform="'+CSS.escape(key)+'"]');if(!f)return null;const e=f.elements,mode=[...f.querySelectorAll('input[name=mode]')].find(r=>r.checked);
-  return {key,names:e.names.value,countries:e.countries.value,mode:mode?mode.value:"pubmed",customQuery:e.customQuery.value,filters:Object.fromEntries(SS_FILTERS.map(x=>[x[0],e[x[0]].checked]))};}
+  return {key,names:e.names.value,countries:e.countries.value,mode:mode?mode.value:"pubmed",customQuery:e.customQuery.value,compare:e.compare.checked,knownPmids:e.knownPmids.value,filters:Object.fromEntries(SS_FILTERS.map(x=>[x[0],e[x[0]].checked]))};}
 function ssOwn(key){const o=(cpState.ssOwn||{})[key];return o&&o.from&&o.to?o:null;}
 function ssStFor(key,st){const o=ssOwn(key);if(!o)return st;const v={...st,from:o.from,to:o.to};delete v.allDates;return v;}
 function ssOwnMap(sel){const m={};for(const k of sel){const o=ssOwn(k);if(o)m[k]={from:o.from,to:o.to};}return m;}
@@ -13329,6 +13567,15 @@ async function ssCount(key){cpState.ssCounts=cpState.ssCounts||{};cpState.ssCoun
 async function ssPreview(key,save,btn){const d=ssDraft(key);if(!d)return;btn.disabled=true;const out=$("sspv-"+key);
   try{const r=await api("saved-search",{...d,...ssDates(key),save:!!save,count:true});
     if(save){const i=(cpState.ssList||[]).findIndex(x=>x.key===key);if(i>=0&&r.search)cpState.ssList[i]=r.search;cpState.ssEdit="";cpState.ssCounts=cpState.ssCounts||{};if(r.count)cpState.ssCounts[key]=r.count;ssDraw();message("Saved search updated. Pulls and the daily automatic pull use it from today.");try{await refresh();}catch(_){}return;}
+    if(r.comparison){
+      const c=r.comparison;
+      if(out)out.innerHTML=!c.complete?'<p role="alert">'+esc(c.error)+'</p>':
+        '<div class="purgesum"><b>'+c.beforeCount+' current → '+c.afterCount+' proposed</b> <span class="sub">'+esc(c.basis)+' · '+esc(c.from)+' to '+esc(c.to)+'</span></div>'+
+        '<p>Added ('+c.added.length+'): '+esc(c.added.join(", ")||"None")+'</p><p>Removed ('+c.removed.length+'): '+esc(c.removed.join(", ")||"None")+'</p>'+
+        (c.known.length?'<p>Known PMIDs: '+c.known.map(x=>esc(x.id)+' '+(x.after?"in proposed results":x.before?"removed":"outside both result sets")).join(" · ")+'</p>':"")+
+        '<details><summary>Exact searches</summary><p>Current <code>'+esc(c.before)+'</code></p><p>Proposed <code>'+esc(c.after)+'</code></p></details>';
+      btn.disabled=false;return;
+    }
     const c=r.count||{};if(out)out.innerHTML='<div class="purgesum"><b>'+(c.error?esc(c.error):esc(String(c.count==null?"?":c.count))+" in PubMed")+'</b><span class="sub">'+esc(c.dateBasisLabel||"")+(c.from?" · "+esc(c.from)+" to "+esc(c.to):"")+'</span></div><div class="sub"><b>Query</b> <code>'+esc(r.preview.query)+'</code></div>'+(c.translation?'<div class="sub"><b>PubMed read it as</b> <code>'+esc(c.translation)+'</code></div>':"")+(c.warnings&&c.warnings.length?'<div class="sub" style="color:var(--amber)">PubMed: '+esc(c.warnings.join("; "))+'</div>':"");}
   catch(err){if(out)out.innerHTML='<div class="sub" style="color:var(--red)">'+esc(err.message)+'</div>';else message(err.message,true);}btn.disabled=false;}
 function minePullHtml(){
