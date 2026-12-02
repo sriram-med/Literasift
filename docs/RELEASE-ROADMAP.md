@@ -22,8 +22,8 @@ Legend: **Exists** (code and a test), **Partial**, **Missing**. Defects are list
 | Milestone | State | Evidence |
 |---|---|---|
 | 1.1 Intake fixes and run summary | **Done; deployed automatically on push** (production `a4b2ca24daed`, see F8) | F2 and F3 fixed; `/api/run-summary` and Batches → Summary; rehearsal 6/6; full suite 364/364 |
-| 1.2 Evidence status and recovery | **Done, committed locally, not pushed** (waiting for D-6) | `/api/evidence-status`, `/api/evidence-stage-retry`, Batches → Evidence queue; rehearsal #7 |
-| 1.3 Bulk change previews | Planned | — |
+| 1.2 Evidence status and recovery | **Done, deployed on request** (production `99244450355f`) | `/api/evidence-status`, `/api/evidence-stage-retry`, Batches → Evidence queue; rehearsal #7 |
+| 1.3 Bulk change previews | **Done, committed locally, not pushed** (a push deploys, F8) | previews for bulk add, Use the email search, saved-search paste; previews are not audited; rehearsal #8 |
 | 1.4 Release gate | Planned | gate items already covered by rehearsal #2, #3 and #6 |
 
 ## 1. Map of one article, source to delivery (authoritative records)

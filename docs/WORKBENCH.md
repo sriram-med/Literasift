@@ -1062,3 +1062,10 @@ See `docs/RELEASE-ROADMAP.md` for the full plan. Rehearsed with a synthetic clie
 
 - **Batches → Evidence queue** (managers; `/api/evidence-status`): citation XML, full text and snapshot as separate stages (stored, waiting, failed, no open copy, blocked), how many articles still wait, the age of the oldest, the last background pass (recorded as `evidenceQueue` after each pass) and warnings that each name their action.
 - **Retry per stage** (`/api/evidence-stage-retry`, `stage` = `fulltext` or `snapshot`, optionally `runId`): only the failed items of that stage are queued again; the other stage is untouched; audited.
+
+## Release 1, milestone 1.3: preview before every bulk change
+
+- **Add molecules (bulk):** pressing Add first shows what will be added, which existing molecules get new brand names, what stops being searched (with "exactly these") and what is skipped; nothing is saved until confirmed. `/api/watches` with `dry:true` returns `addedNames` and `updates` (`newNames`, `queryChanged`).
+- **Use the email search:** the confirmation lists, per molecule, the current search and the e-mail search; molecules that already match are left out. `/api/alert-emails-adopt` with `dry:true`.
+- **Paste settings for several molecules:** the first Apply shows a Now / After table per line (and the schedule line) without saving; the second Apply saves. `/api/saved-search-bulk` with `dry:true` (no PubMed calls, no remembered block, no schedule change).
+- A preview is never written to the audit trail as a change; the apply is. Review decisions are never touched by these actions (rehearsal #8).

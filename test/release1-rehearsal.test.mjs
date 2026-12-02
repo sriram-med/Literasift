@@ -123,3 +123,30 @@ test("evidence queue: separate counts per stage, the age of the oldest waiting a
   const s1 = await t.state(); assert.equal(s1.articles["39000001"].fullTextStatus, undefined, "queued again"); assert.equal(s1.articles["39000002"].screenshotStatus, "Blocked", "the other stage is untouched");
   assert.equal((await t.call(MANAGER, "/api/evidence-stage-retry", { stage: "nope" })).status, 400);
 });
+
+test("bulk change previews: watch list paste, alert search adoption and saved-search paste show the change first, change nothing, and only the apply is audited", async () => {
+  const t = await env({ articles: { 39000001: { id: "39000001", title: "Zolmitriptan", abstract: "x", authors: [] } },
+    assignments: [{ id: "d1", pmid: "39000001", portfolio: "Acme Synthetic", molecules: ["zolmitriptan"], reviewer: SCREENER, status: "Complete", disposition: { value: "excluded", reason: "No adverse event", by: SCREENER, at: "2026-11-20T00:00:00Z" } }] });
+  const auditCount = async a => ((await t.call(MANAGER, "/api/audit", {})).body.entries || (await t.call(MANAGER, "/api/audit", {})).body || []).filter?.(e => e.action === a).length ?? 0;
+  const before = JSON.stringify((await t.state()).watches);
+  // 1. watch list paste
+  const rows = [{ molecule: "Zolmitriptan", synonyms: ["Zomig"] }, { molecule: "sumatriptan", synonyms: [] }];
+  const d = (await t.call(MANAGER, "/api/watches", { client: "syn1", rows, dry: true })).body;
+  assert.deepEqual(d.addedNames, ["sumatriptan"]); assert.deepEqual(d.updates.map(u => [u.molecule, u.newNames]), [["zolmitriptan", ["Zomig"]]], "an existing molecule is updated with its new brand, never doubled");
+  // 2. alert search adoption
+  const a = (await t.call(MANAGER, "/api/alert-emails-adopt", { client: "syn1", dry: true, items: [{ watch: "Acme%20Synthetic|zolmitriptan", search: '"Zolmitriptan*" OR "ZOMIG"' }] })).body;
+  assert.equal(a.changes, 1); assert.equal(a.results[0].after.query, '"Zolmitriptan*" OR "ZOMIG"'); assert.ok(a.results[0].before.query);
+  // 3. saved-search paste
+  const p = (await t.call(MANAGER, "/api/saved-search-bulk", { client: "syn1", dry: true, text: "zolmitriptan | mode: precise\nschedule | every: weekly | day: Tuesday | time: 09:00\nnot a molecule | mode: precise" })).body;
+  assert.equal(p.dry, true); assert.equal(p.results.find(x => x.molecule === "zolmitriptan").after.mode, "precise"); assert.equal(p.results.find(x => x.molecule === "schedule").changed, true); assert.equal(p.failed, 1);
+  // nothing changed by the previews, and none of them was audited as a change
+  let s = await t.state(); assert.equal(JSON.stringify(s.watches), before, "previews change no saved search"); assert.equal(s.clients[0].schedule, undefined); assert.equal(s.clients[0].lastPaste, undefined);
+  assert.equal(await auditCount("watch.bulk-save"), 0); assert.equal(await auditCount("alert_email.adopt"), 0); assert.equal(await auditCount("saved-search.edit"), 0);
+  // applying does what the preview said, and is audited; the earlier screening decision is untouched
+  await t.call(MANAGER, "/api/watches", { client: "syn1", rows });
+  await t.call(MANAGER, "/api/saved-search-bulk", { client: "syn1", text: "zolmitriptan | mode: precise" });
+  s = await t.state();
+  assert.ok(s.watches.some(w => w.molecule === "sumatriptan")); assert.ok(s.watches.find(w => w.molecule === "zolmitriptan").names.includes("Zomig")); assert.equal(s.watches.filter(w => /zolmitriptan$/i.test(w.molecule)).length, 1);
+  assert.equal(await auditCount("watch.bulk-save"), 1); assert.equal(await auditCount("saved-search.edit"), 1);
+  assert.equal(s.assignments.find(x => x.id === "d1").disposition.value, "excluded", "bulk changes never touch review decisions");
+});

@@ -6337,6 +6337,7 @@ async function api(request, env, path) {
     try {
       const body = await copy.json().catch(() => ({}));
       const result = response.headers.get("content-type")?.includes("json") ? await response.clone().json().catch(() => ({})) : {};
+      if (body.dry === true || result.dry === true) return response;   // a preview changed nothing, so it is not recorded as a change
       const entry = rule(body, result);
       if (entry) await audit(env, { by:request.headers.get("oai-authenticated-user-email")?.toLowerCase() || "system", ...entry });
     } catch { /* ignore */ }
@@ -6759,9 +6760,13 @@ async function apiCore(request, env, path) {
       for (const it of (Array.isArray(body.items) ? body.items : []).slice(0, 80)) {
         const key = String(it.watch || ""), search = String(it.search || "").replace(/\s+/g, " ").trim();
         if (!search) { out.push({ watch:key, ok:false, error:"No search." }); continue; }
+        if (body.dry === true) { const [pf0, mol0] = key.split("|").map(x => decodeURIComponent(x || "")), w0 = state.watches.find(x => x.portfolio === pf0 && x.molecule === mol0 && x.client === clientId);
+          if (!w0) { out.push({ watch:key, ok:false, error:"That molecule is not in this client." }); continue; }
+          const was = searchSpec(state, w0, {}); out.push({ watch:key, molecule:w0.molecule, ok:true, before:{ mode:was.mode, query:was.query }, after:{ mode:"custom", query:search }, changed:normQuery(was.query) !== normQuery(search) }); continue; }
         const res = await apiCore(new Request("http://local/api/saved-search", { method:"POST", headers:{ "oai-authenticated-user-email":email, "content-type":"application/json" }, body:JSON.stringify({ key, save:true, mode:"custom", customQuery:search }) }), env, "/api/saved-search");
         const r = await res.json().catch(() => ({})); out.push({ watch:key, ok:res.ok, error:res.ok ? "" : (r.error || "Not saved.") });
       }
+      if (body.dry === true) return json({ dry:true, results:out, changes:out.filter(x => x.ok && x.changed).length, unchanged:out.filter(x => x.ok && !x.changed).length });
       await audit(env, { by:email, action:"alert_email.adopt", target:(state.clients.find(c => c.id === clientId) || {}).name, detail:{ searches:out.filter(x => x.ok).length, failed:out.filter(x => !x.ok).length } });
       return json({ ok:true, results:out, saved:out.filter(x => x.ok).length, failed:out.filter(x => !x.ok).length });
     }
@@ -7492,6 +7497,8 @@ async function apiCore(request, env, path) {
         const weekday = /^\d$/.test(dayName) ? Number(dayName) : DAYS.findIndex(d => d.startsWith(dayName.slice(0, 3))) + 1;
         if (!["daily", "weekly"].includes(every) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(time) || weekday < 1) { out.push({ molecule:"schedule", ok:false, error:"Write it as: schedule | every: weekly | day: Monday | time: 09:00" }); continue; }
         const countBy = String(f.count || "").toLowerCase();
+        if (body.dry === true) { const c0 = (state.clients || []).find(x => x.id === clientId), was = scheduleOf(c0?.schedule || state.settings?.defaultSchedule), txt = s0 => (s0.every === "weekly" ? "Every " + DAYS[s0.weekday - 1][0].toUpperCase() + DAYS[s0.weekday - 1].slice(1) : "Every day") + " at " + s0.time;
+          out.push({ molecule:"schedule", ok:true, mode:"schedule", before:{ query:txt(was) }, after:{ query:txt({ every, weekday, time }) + " (India time)" }, changed:txt(was) + " (India time)" !== txt({ every, weekday, time }) + " (India time)" }); continue; }
         await write(env, data => { const c = data.clients.find(x => x.id === clientId); c.schedule = scheduleOf({ every, weekday, time }); if (/alert|crdt|entry|added/.test(countBy)) c.dateBasis = "crdt"; else if (/pub|dp/.test(countBy)) c.dateBasis = "pdat";
           const irdRule = String(f.ird || "").toLowerCase(); if (/receipt|mail|email|schedule|batch|sunday|monday/.test(irdRule)) delete c.irdRule; else if (/pull/.test(irdRule)) c.irdRule = "pulled";
           const ov = String(f.overlap || "").toLowerCase(); if (/once|single|specific/.test(ov)) c.overlap = "once"; else if (/each|every|all|alert/.test(ov)) delete c.overlap; });
@@ -7503,7 +7510,7 @@ async function apiCore(request, env, path) {
       for (const part of parts.slice(1)) { const i = part.indexOf(":"); if (i > 0) fields[part.slice(0, i).trim().toLowerCase()] = part.slice(i + 1).trim(); }
       const cur = (await load(env)).state, w = cur.watches.find(x => x.molecule && x.molecule.toLowerCase() === molecule.toLowerCase() && (!clientId || (clientId === "none" ? !x.client : x.client === clientId)));
       if (!w) { out.push({ molecule, ok:false, error:"No molecule with this name in the client." }); continue; }
-      const req = { key:keyOf(w), save:true };
+      const req = { key:keyOf(w), save:body.dry !== true, noCount:true };
       if ("names" in fields) req.names = fields.names;
       if ("countries" in fields || "country" in fields) req.countries = fields.countries ?? fields.country;
       if ("query" in fields) { req.mode = "custom"; req.customQuery = fields.query; } else if ("mode" in fields) req.mode = fields.mode.toLowerCase().replace("pubmed default", "pubmed");
@@ -7511,8 +7518,13 @@ async function apiCore(request, env, path) {
       if (fk.length) { const f = { ...searchSpec(cur, w, {}).filters }; for (const k of fk) f[{ casereports:"caseReports", noreviews:"noReviews" }[k] || k] = yes(fields[k]); req.filters = f; }
       const res = await apiCore(new Request("http://local/api/saved-search", { method:"POST", headers:{ "oai-authenticated-user-email":email, "content-type":"application/json" }, body:JSON.stringify(req) }), env, "/api/saved-search");
       const r = await res.json().catch(() => ({}));
+      if (body.dry === true) { const was = searchSpec(cur, w, {}), now = r.preview;
+        out.push(res.ok && now ? { molecule:w.molecule, ok:true, before:{ mode:was.mode, query:was.query, names:was.names.slice(1) }, after:{ mode:now.mode, query:now.query, names:now.names }, changed:was.query !== now.query || was.mode !== now.mode } : { molecule:w.molecule, ok:false, error:r.error || "Cannot be saved." });
+        continue; }
       out.push(res.ok ? { molecule:w.molecule, ok:true, mode:r.search?.mode, query:r.search?.query, countries:r.search?.countries || [] } : { molecule:w.molecule, ok:false, error:r.error || "Not saved." });
     }
+    // A preview changes nothing: no search, no schedule and not the remembered block.
+    if (body.dry === true) return json({ dry:true, results:out, changes:out.filter(x => x.ok && x.changed).length, unchanged:out.filter(x => x.ok && !x.changed).length, failed:out.filter(x => !x.ok).length });
     // The client remembers the last block pasted for it, so it can be seen, corrected and applied again later.
     if (clientId && clientId !== "none") await write(env, data => { const c = (data.clients || []).find(x => x.id === clientId); if (c) { c.lastPaste = String(body.text || "").slice(0, 60000); c.lastPasteAt = new Date().toISOString(); c.lastPasteBy = email; } });
     return json({ results:out, saved:out.filter(x => x.ok).length, failed:out.filter(x => !x.ok).length });
@@ -7551,7 +7563,7 @@ async function apiCore(request, env, path) {
     if (!spec.query) return json({ error:"The search is empty: give the molecule at least one name." }, 400);
     if (spec.query.length > 1500) return json({ error:"The search became too long; use fewer names." }, 400);
     let count = null;
-    if (body.count === true || body.save !== true) {
+    if (body.count === true || (body.save !== true && body.noCount !== true)) {
       // A live count from PubMed for the chosen dates (or all dates), with PubMed's own reading of the search.
       const cfg = withSettings(env, state), basis = basisOf(body.dateField), dated = isDate(body.from) && isDate(body.to) && body.from <= body.to;
       const term = dated ? searchTerm(spec.query, body.from, body.to, basis) : spec.query;
@@ -9732,7 +9744,9 @@ async function apiCore(request, env, path) {
     }
     // "Make the list exactly these": molecules of the client that match none of the pasted lines stop being searched (their articles, assignments and past pulls stay).
     const keepNorm = new Set(created.map(w => norm(w.molecule))), removed = body.removeOthers === true ? state.watches.filter(w => w.portfolio === portfolio && w.molecule && !keepNorm.has(norm(w.molecule))).map(w => w.molecule) : [];
-    if (body.dry === true) return json({ dry:true, created:created.length - updated.length, updated:updated.length, removed, skipped });
+    if (body.dry === true) { const byName = new Map(state.watches.filter(w => w.portfolio === portfolio).map(w => [w.molecule, w]));
+      return json({ dry:true, created:created.length - updated.length, updated:updated.length, removed, skipped, addedNames:created.filter(w => !byName.has(w.molecule)).map(w => w.molecule),
+        updates:created.filter(w => byName.has(w.molecule)).map(w => { const old = byName.get(w.molecule), was = new Set((old.names || []).map(x => x.toLowerCase())); return { molecule:w.molecule, newNames:(w.names || []).filter(x => !was.has(String(x).toLowerCase())), queryChanged:old.query !== w.query }; }) }); }
     await write(env, data => {
       created.forEach(w => { keepOwner(data, w); commitWatch(data, w, email); });
       if (removed.length) { const gone = new Set(removed); data.watches = data.watches.filter(w => !(w.portfolio === portfolio && gone.has(w.molecule))); }
@@ -14108,9 +14122,13 @@ document.addEventListener("click",event=>{
   if(target.dataset.mspull){target.disabled=true;api("missed-pull",{id:target.dataset.mspull}).then(r=>{message("Pulled "+r.added+" article"+(r.added===1?"":"s")+".");return refresh();}).catch(e=>{message(e.message,true);target.disabled=false;});return;}
   if(target.dataset.msdismissall){const why=prompt("Dismiss ALL "+(data.missedAlerts||[]).length+" alerts at once? Reason (for the audit trail):","");if(why===null)return;api("missed-dismiss",{all:true,reason:why}).then(()=>refresh()).catch(e=>message(e.message,true));return;}
   if(target.dataset.msdismiss){const why=prompt("Why dismiss? (for the audit trail, e.g. checked: not relevant)","");if(why===null)return;api("missed-dismiss",{id:target.dataset.msdismiss,reason:why}).then(()=>refresh()).catch(e=>message(e.message,true));return;}
-  if(target.dataset.emadopt){const all=target.dataset.emadopt==="all",rows=(emState.out.results||[]).filter((r,i)=>r.watch&&(all?!r.same:i===Number(target.dataset.emadopt)));
-    if(!rows.length)return;if(!confirm("Search "+rows.length+" molecule"+(rows.length===1?"":"s")+" with exactly the search the client's alert email used? The saved search becomes a custom search (the molecule names stay)."))return;
-    target.disabled=true;api("alert-emails-adopt",{client:alState.client,items:rows.map(r=>({watch:r.watch,search:r.search}))}).then(x=>{rows.forEach(r=>{r.same=true;});message(x.saved+" saved search"+(x.saved===1?"":"es")+" now run the email search."+(x.failed?" "+x.failed+" could not be saved.":""),x.failed>0);return refresh();}).then(()=>{if($("content"))render();}).catch(e=>{message(e.message,true);target.disabled=false;});return;}
+  if(target.dataset.emadopt){(async()=>{const all=target.dataset.emadopt==="all",rows=(emState.out.results||[]).filter((r,i)=>r.watch&&(all?!r.same:i===Number(target.dataset.emadopt)));
+    if(!rows.length)return;const items=rows.map(r=>({watch:r.watch,search:r.search}));target.disabled=true;
+    let pv;try{pv=await api("alert-emails-adopt",{client:alState.client,items,dry:true});}catch(e){message(e.message,true);target.disabled=false;return;}
+    const nl=String.fromCharCode(10),cut=q=>String(q||"").length>90?String(q).slice(0,90)+"…":String(q||""),ch=pv.results.filter(x=>x.ok&&x.changed);
+    if(!ch.length){message("Every chosen molecule already runs the email search: nothing to change.");target.disabled=false;return;}
+    if(!confirm(ch.length+" saved search"+(ch.length===1?"":"es")+" will change (molecule names stay, past pulls keep their version):"+nl+nl+ch.slice(0,12).map(x=>x.molecule+nl+"  now:   "+cut(x.before.query)+nl+"  after: "+cut(x.after.query)).join(nl)+(ch.length>12?nl+"… and "+(ch.length-12)+" more":"")+(pv.unchanged?nl+nl+pv.unchanged+" already match.":"")+nl+nl+"Apply?")){target.disabled=false;return;}
+    api("alert-emails-adopt",{client:alState.client,items:ch.map(x=>({watch:x.watch,search:x.after.query}))}).then(x=>{rows.forEach(r=>{r.same=true;});message(x.saved+" saved search"+(x.saved===1?"":"es")+" now run the email search."+(x.failed?" "+x.failed+" could not be saved.":""),x.failed>0);return refresh();}).then(()=>{if($("content"))render();}).catch(e=>{message(e.message,true);target.disabled=false;});})();return;}
   if(target.dataset.emreplace){const r=emState.out.results[Number(target.dataset.emreplace)];target.disabled=true;(async()=>{try{
     const d=await api("molecule-replace",{client:alState.client,watch:r.watch,pmids:r.pmids,expected:r.count});
     const nl=String.fromCharCode(10);
@@ -14181,7 +14199,10 @@ document.addEventListener("click",event=>{
   if(target.dataset.ssbulkclear){const ta=target.closest(".ssbulk").querySelector(".ssbulktext");ta.value="";ta.focus();return;}
   if(target.dataset.ssbulk){const cid=target.dataset.ssbulk,box=target.closest(".ssbulk"),ta=box.querySelector(".ssbulktext"),out=box.querySelector(".ssbulkout"),text=ta.value;if(!text.trim())return message("Paste the lines first.",true);
     const c=(data.clients||[]).find(x=>x.id===cid)||{name:"this client"},n=text.split(String.fromCharCode(10)).filter(l=>l.trim()&&l.trim().charAt(0)!=="#").length;
-    if(!confirm("Apply "+n+" line"+(n===1?"":"s")+" to "+c.name+"? Only molecules of "+c.name+" are changed."))return;target.disabled=true;
+    if(box.dataset.previewed!==text){target.disabled=true;api("saved-search-bulk",{client:cid,text,dry:true}).then(r=>{const cut=q=>esc(String(q||"").length>140?String(q).slice(0,140)+"…":String(q||""));
+        out.innerHTML='<div class="sub" style="margin:6px 0"><b>Preview, nothing saved yet:</b> '+r.changes+' change'+(r.changes===1?"":"s")+', '+r.unchanged+' unchanged, '+r.failed+' cannot be saved. Press Apply again to save.</div>'+table(["Molecule","Now","After"],r.results.map(x=>['<b>'+esc(x.molecule)+'</b>'+(x.ok?(x.changed?" "+badge("changes","amber"):" "+badge("same","")):""),x.ok?'<code>'+cut(x.before.query)+'</code>':'<span style="color:var(--red)">'+esc(x.error)+'</span>',x.ok?'<code>'+cut(x.after.query)+'</code>':""]),"");
+        box.dataset.previewed=text;target.disabled=false;}).catch(e=>{message(e.message,true);target.disabled=false;});return;}
+    if(!confirm("Apply "+n+" line"+(n===1?"":"s")+" to "+c.name+"? Only molecules of "+c.name+" are changed."))return;target.disabled=true;delete box.dataset.previewed;
     api("saved-search-bulk",{client:cid,text}).then(async r=>{const res=table(["Molecule","Result"],r.results.map(x=>['<b>'+esc(x.molecule)+'</b>',x.ok?badge("Saved","green")+(x.countries&&x.countries.length?" "+badge("Country: "+x.countries.join(", "),""):"")+'<div class="sub"><code>'+esc(x.query||"")+'</code></div>':'<span style="color:var(--red)">'+esc(x.error)+'</span>']),"");
       message(r.saved+" saved"+(r.failed?", "+r.failed+" not saved":"")+" for "+c.name+".",r.failed>0);c.lastPaste=text;c.lastPasteAt=new Date().toISOString();
       const keep=res;await refresh();if($("cpclient"))await cpMolsFill();const nb=document.querySelector('.ssbulk [data-ssbulk="'+CSS.escape(cid)+'"]');if(nb){const b2=nb.closest(".ssbulk");b2.open=true;b2.querySelector(".ssbulkout").innerHTML=keep;}})
@@ -14607,7 +14628,9 @@ document.addEventListener("submit",async event=>{
     body.safetyOnly=body.safety==="on";
     body.rows=body.list.split(/\\r?\\n/).map(line=>line.split(/[,;\\t]/).map(x=>x.trim()).filter(Boolean)).filter(n=>n.length).map(n=>({molecule:n[0],synonyms:n.slice(1)}));
     body.removeOthers=body.exact==="on";delete body.exact;
-    if(body.removeOthers){const d=await api("watches",{...body,dry:true});if(!confirm((d.removed.length?"These "+d.removed.length+" molecule"+(d.removed.length===1?"":"s")+" are not in your list and will stop being searched (articles stay):"+String.fromCharCode(10)+d.removed.join(", ")+String.fromCharCode(10,10):"Nothing has to be removed. ")+d.created+" will be added and "+d.updated+" updated. Continue?"))return;}
+    {const d=await api("watches",{...body,dry:true}),nl=String.fromCharCode(10),list=(t,a)=>a.length?t+" ("+a.length+"): "+a.slice(0,20).join(", ")+(a.length>20?"…":"")+nl:"";
+      const upd=d.updates.filter(u=>u.newNames.length||u.queryChanged);
+      if(!confirm("Before anything is saved:"+nl+nl+list("Added",d.addedNames)+list("Updated (names joined)",upd.map(u=>u.molecule+(u.newNames.length?" + "+u.newNames.join(", "):"")))+(d.updated-upd.length?(d.updated-upd.length)+" already there, unchanged"+nl:"")+list("Stop being searched (articles stay)",d.removed)+list("Skipped",d.skipped)+nl+"Apply?"))return;}
   }
   if(route==="/host/change-password"){
     if(body.next!==body.confirm){message("The new passwords don't match.",true);return;}
