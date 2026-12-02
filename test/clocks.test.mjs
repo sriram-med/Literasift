@@ -154,9 +154,13 @@ test("article text: the stored full text is returned section by section to every
     clients: [{ id: "c1", name: "Navinta" }], watches: [{ portfolio: "Navinta", molecule: "aciclovir", query: "x", client: "c1" }],
     articles: { 1: { id: "1", title: "Aciclovir neurotoxicity", abstract: "Short abstract.", authors: ["A B"], fullTextKey: "fulltext/1.pdf", fullTextTextKey: "fulltext/1.txt", fullTextStatus: "Captured", fullTextOrigin: "Uploaded" }, 2: { id: "2", title: "No full text", abstract: "Only an abstract about aciclovir.", authors: [] } },
     assignments: [{ id: "a1", pmid: "1", portfolio: "Navinta", molecules: ["aciclovir"], reviewer: SCREENER, status: "Pending" }, { id: "a2", pmid: "2", portfolio: "Navinta", molecules: ["aciclovir"], reviewer: SCREENER, status: "Pending" }] });
-  await t.BUCKET.put("fulltext/1.txt", "Introduction\nAciclovir is an antiviral.\n\nCase presentation\nA 70-year-old woman developed confusion after intravenous aciclovir for herpes zoster. Her creatinine was 3.2 mg/dL.\n\nDiscussion\nNeurotoxicity is described in renal impairment.");
+  await t.BUCKET.put("fulltext/1.txt", "Introduction\nAciclovir is an antiviral.\n\nCase presentation\nA 70-year-old woman developed confusion\nafter intravenous aciclovir for herpes zoster.\nHer creatinine was 3.2 mg/dL.\n\nShe recovered the following week.\n\nDiscussion\nNeurotoxicity is described in renal impairment.");
   const full = (await t.call(SCREENER, "/api/article-text", { pmid: "1" })).body; assert.equal(full.source, "full text"); const joined = JSON.stringify(full.sections);
   assert.ok(/70-year-old woman developed confusion/.test(joined) && /creatinine was 3.2/.test(joined), "the body of the article, not the abstract"); assert.ok(!/Short abstract/.test(joined) || full.sections.length >= 1);
+  assert.deepEqual(full.sections.find(s => s.section === "Case presentation").paragraphs, [
+    "A 70-year-old woman developed confusion after intravenous aciclovir for herpes zoster. Her creatinine was 3.2 mg/dL.",
+    "She recovered the following week.",
+  ]);
   const abs = (await t.call(SCREENER, "/api/article-text", { pmid: "2" })).body; assert.equal(abs.source, "abstract"); assert.ok(/Only an abstract/.test(JSON.stringify(abs.sections)));
   assert.equal((await t.call(MEDICAL, "/api/article-text", { pmid: "1" })).status, 403, "someone with no access to the article or a case of it");
   assert.equal((await t.call(MANAGER, "/api/article-text", { pmid: "1" })).status, 200); assert.equal((await t.call(MANAGER, "/api/article-text", { pmid: "999" })).status, 404);
