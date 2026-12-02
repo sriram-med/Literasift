@@ -111,14 +111,20 @@ const withSettings = (base, state) => Object.assign(Object.create(base), {
   CORE_API_KEY:base.CORE_API_KEY || state.settings?.coreApiKey || "", SPRINGER_API_KEY:base.SPRINGER_API_KEY || state.settings?.springerApiKey || "", WILEY_TDM_TOKEN:base.WILEY_TDM_TOKEN || state.settings?.wileyTdmToken || "",
   ELSEVIER_API_KEY:base.ELSEVIER_API_KEY || state.settings?.elsevierApiKey || "", ELSEVIER_INSTTOKEN:base.ELSEVIER_INSTTOKEN || state.settings?.elsevierInsttoken || "",
   PV_NEXUS_URL:base.PV_NEXUS_URL || state.settings?.pvNexusUrl || "", PV_NEXUS_TOKEN:base.PV_NEXUS_TOKEN || state.settings?.pvNexusToken || "" });
-async function pubmed(env, operation, params) {
+async function pubmedText(env, operation, params, timeout = 20000) {
   await ncbiThrottle(env);
+  const query = { db:"pubmed", ...ncbiParams(env), ...params };
+  if (env.PUBMED_TRANSPORT) return env.PUBMED_TRANSPORT(operation, query, timeout);
   const url = new URL("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/" + operation + ".fcgi");
-  url.search = new URLSearchParams({ db: "pubmed", ...ncbiParams(env), ...params });
-  const response = await fetch(url, { signal: AbortSignal.timeout(20000) });
+  url.search = new URLSearchParams(query);
+  const response = await fetch(url, { signal:AbortSignal.timeout(timeout) });
   if (!response.ok) throw new Error("PubMed returned HTTP " + response.status);
+  return response.text();
+}
+async function pubmed(env, operation, params) {
+  const text = await pubmedText(env,operation,params);
   // PubMed sometimes answers a busy moment with an HTML page, half a reply, or an "ERROR" inside the JSON. Those are treated as temporary, so the call is tried again.
-  const text = await response.text(); let body;
+  let body;
   try { body = JSON.parse(text); } catch { throw new Error("PubMed answer incomplete (" + text.replace(/\s+/g, " ").slice(0, 60) + ")"); }
   const err = body?.esearchresult?.ERROR || body?.error || body?.ERROR;
   if (err && (operation === "esearch" || !body?.result)) throw new Error("PubMed answer incomplete: " + String(err).slice(0, 80));
@@ -2327,12 +2333,7 @@ function parsePubmedXml(xml) {
   return out;
 }
 async function fetchPubmedDetails(env, ids, xmlOut) {
-  await ncbiThrottle(env);
-  const url = new URL("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi");
-  url.search = new URLSearchParams({ db:"pubmed", ...ncbiParams(env), retmode:"xml", id:ids.join(",") });
-  const response = await fetch(url, { signal:AbortSignal.timeout(25000) });
-  if (!response.ok) throw new Error("PubMed efetch returned HTTP " + response.status);
-  const xml = await response.text();
+  const xml = await pubmedText(env,"efetch",{ retmode:"xml",id:ids.join(",") },25000);
   // A busy PubMed can answer with an HTML page or a cut-off reply; that is retried rather than read as "no articles".
   if (!/<PubmedArticleSet[\s>]/.test(xml) || !/<\/PubmedArticleSet>\s*$/.test(xml.trim())) throw new Error("PubMed efetch answer incomplete");
   // The original XML of each article is handed back too, so it can be stored untouched.
