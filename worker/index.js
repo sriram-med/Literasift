@@ -4912,6 +4912,16 @@ function pulledRows(state, viewer, { from, to, client, who = "all", person = "" 
 function pulledWorkbook(rows) {
   return xlsxFile("Pulled articles", PULLED_COLUMNS, rows.map((r, i) => [i + 1, r.client, r.drug, r.also, Number(r.pmid) || r.pmid, r.citation, r.country, r.published, r.ird, r.pulledBy, r.reviewer, r.status]));
 }
+function packReadiness(state, viewer, client, from, to, pulled = pulledRows(state, viewer, { from, to, client:client.id })) {
+  const incomplete = pulled.filter(r => !r.dispo || r.dispo === "full_text_needed").length;
+  const qc = pulled.filter(r => ["pending","returned"].includes(r.qc)).length;
+  const basis = fieldFor(state, { client:client.id });
+  const portfolios = new Set((state.watches || []).filter(w => w.client === client.id).map(w => w.portfolio));
+  const gaps = (state.runs || []).filter(r => portfolios.has(r.portfolio) && r.from <= to && r.to >= from && (r.gaps || []).length).length;
+  return { client:client.name, from, to, basis:DATE_FIELDS[basis]?.label || basis, articles:pulled.length, incomplete, qc,
+    evidence:pulled.filter(r => !state.articles[r.pmid] || !isFinalEvidence(evidenceStatus(state.articles[r.pmid]))).length, gaps,
+    canIssue:pulled.length > 0 && incomplete === 0 && qc === 0 };
+}
 function screenedRows(state, viewer, opts = {}) {
   const kind = SCREEN_KIND[opts.kind] ? opts.kind : "rejected", values = SCREEN_KIND[kind], me = viewer?.email, mgr = viewer?.role === "manager";
   const clientOf = a => { const w = (state.watches || []).find(w => samePf(w, a.portfolio) && w.client); return (w && (state.clients || []).find(c => c.id === w.client)?.name) || a.portfolio || "No client"; };
@@ -6990,6 +7000,24 @@ async function apiCore(request, env, path) {
     const des = Object.values(per).map(x => ({ ...x, accuracy:x.checked ? Math.round(x.agreed / x.checked * 100) : null, codes:top(x.codes), reasons:top(x.reasons) })).sort((p, q) => (p.accuracy ?? 101) - (q.accuracy ?? 101) || q.checked - p.checked);
     return json({ weeks, from, to, des, qcs:Object.values(qcs).sort((p, q) => q.decided - p.decided), codes:top(codes).concat([]).length ? Object.entries(codes).sort((p, q) => q[1] - p[1]).map(([label, n]) => ({ label, n })) : [], codeList:QC_CODES, caseCodeList:CASE_QC_CODES });
   }
+  if (["/api/pack-readiness","/api/issued-pack"].includes(path) && viewer) {
+    if (!manager) return json({ error:"Manager access required." },403);
+    const client = (state.clients || []).find(c => c.id === body.client);
+    if (!client) return json({ error:"Choose one client." },400);
+    const issued = (state.issuedPacks || []).filter(p => p.client === client.id);
+    if (path === "/api/issued-pack") {
+      const pack = issued.find(p => p.id === body.id);
+      if (!pack) return json({ error:"Issued pack not found." },404);
+      const object = await env.BUCKET.get("issued-packs/" + pack.id + ".zip");
+      if (!object) return json({ error:"The issued ZIP is unavailable." },404);
+      const bytes = await object.arrayBuffer();
+      if (await sha256Hex(bytes) !== pack.sha256) return json({ error:"The issued ZIP did not pass its integrity check." },500);
+      return new Response(bytes,{ headers:{ "Content-Type":"application/zip", "Content-Disposition":'attachment; filename="' + pack.filename + '"' } });
+    }
+    if (!isDate(body.from) || !isDate(body.to) || body.from > body.to) return json({ error:"Choose the week." },400);
+    const preview = packReadiness(state, viewer, client, body.from, body.to);
+    return json({ ...preview, issued:issued.filter(p => p.from === body.from && p.to === body.to).slice(-20).reverse().map(({id,at,by,revision,reason}) => ({id,at,by,revision,reason})) });
+  }
   if (path === "/api/client-pack" && viewer) {
     // Everything a client receives for a week, in one ZIP: the Word files (rejected, safety present) with the DE and QC comments, the article list (Excel),
     // the counts picture made in the browser, the reconciliation (Excel, when asked for) and a short summary.
@@ -7002,6 +7030,10 @@ async function apiCore(request, env, path) {
     const opts = k => ({ kind:k, client:c.name, clientId:c.id, from:body.from, to:body.to, qc:"all" });
     const pulled = pulledRows(state, viewer, { from:body.from, to:body.to, client:c.id });
     const rej = screenedRows(state, viewer, opts("rejected")), saf = screenedRows(state, viewer, opts("safety"));
+    const preview = body.issue === true ? packReadiness(state, viewer, c, body.from, body.to, pulled) : null;
+    if (preview && !manager) return json({ error:"Manager access required to issue a pack." },403);
+    if (preview && !preview.canIssue) return json({ error:"Resolve unfinished screening and QC before issuing a non-empty pack." },409);
+    if (preview && (preview.evidence || preview.gaps) && body.acceptWarnings !== true) return json({ error:"Review and acknowledge evidence and pull warnings before issuing." },409);
     files.push({ name:tag + "_rejected.docx", data:screenedDocx(rej, "rejected", opts("rejected")) });
     files.push({ name:tag + "_safety_present.docx", data:screenedDocx(saf, "safety", opts("safety")) });
     files.push({ name:tag + "_articles.xlsx", data:pulledWorkbook(pulled) });
@@ -7018,8 +7050,38 @@ async function apiCore(request, env, path) {
       "Rejected articles: " + rej.length + " (QC agreed: " + qcDone + ", waiting for QC: " + rej.filter(r => r.qc === "pending").length + ", sent back: " + rej.filter(r => r.qc === "returned").length + ")",
       "Safety present articles: " + saf.length + " (potential ICSR: " + saf.filter(r => r.value === "potential_icsr").length + ", aggregate: " + saf.filter(r => r.value === "aggregate_safety").length + ")",
       "Counts picture: " + (files.some(f => f.name.endsWith(".png")) ? "included" : "not included"), "Reconciliation: " + recon, ""].join("\r\n")) });
-    await audit(env, { by:email, action:"client.pack", target:c.name, detail:{ from:body.from, to:body.to, rejected:rej.length, safety:saf.length, files:files.map(f => f.name) } });
-    return new Response(zipFiles(files), { headers:{ "Content-Type":"application/zip", "Content-Disposition":'attachment; filename="literasift-pack-' + tag + '.zip"' } });
+    let filename = "literasift-pack-" + tag + ".zip";
+    if (!preview) {
+      await audit(env, { by:email, action:"client.pack", target:c.name, detail:{ from:body.from, to:body.to, rejected:rej.length, safety:saf.length, files:files.map(f => f.name) } });
+      return new Response(zipFiles(files), { headers:{ "Content-Type":"application/zip", "Content-Disposition":'attachment; filename="' + filename + '"' } });
+    }
+    if (body.reconcile === true && recon !== "included") return json({ error:"The requested reconciliation failed. Retry before issuing." },409);
+    const previous = (state.issuedPacks || []).filter(p => p.client === c.id && p.from === body.from && p.to === body.to).at(-1);
+    if ((body.previous || "") !== (previous?.id || "")) return json({ error:"Release history changed. Reopen pack readiness." },409);
+    const reason = String(body.reason || "").trim().slice(0,500);
+    if (previous && !reason) return json({ error:"Enter a reason for the revision." },400);
+    const id = crypto.randomUUID(), revision = (previous?.revision || 0) + 1, at = new Date().toISOString();
+    filename = "literasift-pack-" + tag + "-r" + revision + ".zip";
+    const pmids = [...new Set(pulled.map(r => r.pmid))], priorPmids = new Set(previous?.pmids || []), currentPmids = new Set(pmids);
+    const manifest = { id, client:c.id, clientName:c.name, from:body.from, to:body.to, basis:preview.basis, revision,
+      previous:previous?.id || "", reason, at, by:email, readiness:preview, pmids,
+      changes:previous ? { added:pmids.filter(p => !priorPmids.has(p)), removed:[...priorPmids].filter(p => !currentPmids.has(p)) } : null,
+      files:await Promise.all(files.map(async f => ({ name:f.name, sha256:await sha256Hex(f.data) }))) };
+    files.push({ name:"manifest.json", data:enc.encode(JSON.stringify(manifest,null,2)) });
+    const zip = zipFiles(files), sha256 = await sha256Hex(zip), key = "issued-packs/" + id + ".zip";
+    await env.BUCKET.put(key,zip);
+    const saved = await write(env, d => {
+      const packs = d.issuedPacks ||= [];
+      const latest = packs.filter(p => p.client === c.id && p.from === body.from && p.to === body.to).at(-1);
+      if ((latest?.id || "") !== manifest.previous) return false;
+      packs.push({ ...manifest, filename, sha256 }); return true;
+    });
+    if (!saved) {
+      await env.BUCKET.delete(key);
+      return json({ error:"Another manager issued this period. Reopen pack readiness." },409);
+    }
+    await audit(env,{ by:email, action:"client.pack.issued", target:id, detail:{client:c.id,revision,previous:manifest.previous,sha256} });
+    return new Response(zip,{ headers:{ "Content-Type":"application/zip", "Content-Disposition":'attachment; filename="' + filename + '"' } });
   }
   if (path === "/api/retraction-ack" && viewer) {
     if (viewer.role !== "manager") return json({ error:"Manager access required." }, 403);
@@ -11698,11 +11760,43 @@ async function loadScreened(){
     box.innerHTML=docsBox+docBanner+'<div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">'+(r.doc?"":kinds)+'</div>'+(r.doc?'<div style="margin:6px 0"><button type="button" class="btn" data-scdocword="'+esc(r.doc.id)+'">Download Word with '+(r.doc.sendTo==="medical"?"medical review":"QC")+' comments</button></div>':bar)+chips+mineNote+bulk+list+foot;
   }catch(e){box.innerHTML='<div class="empty">'+esc(e.message)+'</div>';}
   box.onclick=async ev=>{const t=ev.target.closest("[data-sckind],[data-scqc],[data-scok],[data-scback],[data-scdoc],[data-scpack],[data-sccounts],[data-sccopy],[data-scweek],[data-scdocsall],[data-scbulk],[data-scsend],[data-scmrsave],[data-scdocopen],[data-scdocword],[data-scdocdone],[data-scdocundo],[data-scdocclose],[data-scqcsave]");if(!t)return;
-    if(t.dataset.scpack){if(scState.client==="all"){alert("Choose one client first.");return;}const cl=(data.clients||[]).find(c=>c.name===scState.client);if(!cl){alert("Client not found.");return;}
-      if(!scState.from||!scState.to){alert("Choose the IRD dates first.");return;}const rec=confirm("Include the PubMed reconciliation? It asks PubMed for every drug of the client and takes longer. OK = include, Cancel = without.");
+    if(t.dataset.scpack){
+      const cl=(data.clients||[]).find(c=>c.name===scState.client);
+      if(!cl||!scState.from||!scState.to){message("Choose one client and the IRD dates.",true);return;}
       const range={from:scState.from,to:scState.to,client:cl.id};
-      t.disabled=true;t.textContent="Making the pack…";try{const pr=await api("pulled-articles",range);const image=pr.rows.length?paCountsImage(pr,"Articles per client: "+cl.name,true):"";
-        await downloadPost("/api/client-pack",{...range,image,reconcile:rec},"literasift-pack.zip");}catch(e){alert(e.message);}t.disabled=false;t.textContent="Client pack (ZIP)";return;}
+      const draft=async()=>{
+        const reconcile=confirm("Include the PubMed reconciliation workbook?");
+        const pr=await api("pulled-articles",range),image=pr.rows.length?paCountsImage(pr,"Articles per client: "+cl.name,true):"";
+        await downloadPost("/api/client-pack",{...range,image,reconcile},"literasift-pack.zip");
+      };
+      t.disabled=true;
+      try{
+        if(data.viewer.role!=="manager"){await draft();return;}
+        const p=await api("pack-readiness",range), d=document.createElement("dialog");
+        d.style.width="min(620px,94vw)";
+        d.innerHTML='<h2>Weekly Release Desk</h2><p>'+esc(p.client)+' · IRD '+esc(p.from)+' to '+esc(p.to)+'</p>'+
+          '<p class="sub">Current search date basis: '+esc(p.basis)+'</p><ul><li>'+p.articles+' articles</li><li>'+p.incomplete+' unfinished screening or awaiting full text</li><li>'+p.qc+' waiting for QC or sent back</li><li>'+p.gaps+' overlapping search runs with recorded gaps</li><li>'+p.evidence+' articles with evidence still processing or needing attention</li></ul>'+
+          '<p>Includes rejected and safety-present Word reports, the Excel article list, and a summary.</p>'+
+          (p.issued.length?'<h3>Issued history</h3>'+p.issued.map(x=>'<p><button type="button" class="btn outline sm" data-pack-id="'+esc(x.id)+'">Download revision '+x.revision+'</button> '+esc(istT(x.at))+' · '+esc(x.by)+(x.reason?' · '+esc(x.reason):'')+'</p>').join("")+'<label>Revision reason<input maxlength="500" data-pack-reason></label>':"")+
+          (p.gaps||p.evidence?'<label class="check"><input type="checkbox" data-pack-warnings> Acknowledge the pull and evidence warnings</label>':"")+
+          '<p role="alert" class="sub" data-pack-message></p><div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn" data-pack-issue'+(p.canIssue?"":" disabled")+'>Issue and download ZIP</button><button type="button" class="btn outline" data-pack-draft>Download draft</button><button type="button" class="btn outline" data-pack-close>Close</button></div>';
+        d.addEventListener("close",()=>{d.remove();t.focus();},{once:true});
+        d.onclick=async e=>{
+          const button=e.target.closest("button");if(!button)return;
+          if(button.hasAttribute("data-pack-close")){d.close();return;}
+          button.disabled=true;
+          try{
+            if(button.dataset.packId)await downloadPost("/api/issued-pack",{client:range.client,id:button.dataset.packId},"issued-pack.zip");
+            if(button.hasAttribute("data-pack-draft"))await draft();
+            if(button.hasAttribute("data-pack-issue")){
+              await downloadPost("/api/client-pack",{...range,issue:true,previous:p.issued[0]?.id,reason:d.querySelector("[data-pack-reason]")?.value,acceptWarnings:d.querySelector("[data-pack-warnings]")?.checked},"issued-pack.zip");
+              d.close();message("Pack issued. Open the Release Desk to see its history.");
+            }
+          }catch(err){d.querySelector("[data-pack-message]").textContent=err.message;}
+          finally{button.disabled=false;}
+        };
+        document.body.append(d);d.showModal();
+      }catch(e){message(e.message,true);}finally{t.disabled=false;}return;}
     if(t.dataset.sccopy){t.disabled=true;try{const pr=await api("pulled-articles",{from:scState.from,to:scState.to,client:"all"});const cl=scState.client;if(cl!=="all"){pr.rows=pr.rows.filter(x=>x.client===cl);pr.watch=(pr.watch||[]).filter(x=>x.client===cl);pr.emptyClients=(pr.emptyClients||[]).filter(x=>x===cl);}await paCountsCopy(pr);}catch(e){alert(e.message);}t.disabled=false;return;}
     if(t.dataset.sccounts){t.disabled=true;try{const pr=await api("pulled-articles",{from:scState.from,to:scState.to,client:"all"});const cl=scState.client;if(cl!=="all"){pr.rows=pr.rows.filter(x=>x.client===cl);pr.watch=(pr.watch||[]).filter(x=>x.client===cl);pr.emptyClients=(pr.emptyClients||[]).filter(x=>x===cl);}paCountsImage(pr);}catch(e){alert(e.message);}t.disabled=false;return;}
     if(t.dataset.scweek){scThisWeek();scSel.clear();return loadScreened();}
