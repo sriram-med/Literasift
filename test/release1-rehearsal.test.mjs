@@ -109,3 +109,17 @@ test("run summary: exact search, basis and window, new versus already held, and 
   assert.equal((await t.call(SCREENER, "/api/run-summary", { runId: run.id })).status, 200, "a screener of the client may read it");
   assert.equal((await t.call(MANAGER, "/api/run-summary", { runId: "nope" })).status, 404);
 });
+
+test("evidence queue: separate counts per stage, the age of the oldest waiting article, warnings with actions, and a retry per stage", async () => {
+  const t = await env(), ncbi = fakeNcbi(RECS);
+  await withFetch(evidenceDown(ncbi), () => t.call(MANAGER, "/api/scheduled", { force: true }));
+  const s0 = await t.state(); s0.articles["39000001"].fullTextStatus = "Retry needed"; s0.articles["39000002"].screenshotStatus = "Blocked"; await t.BUCKET.put("bench.json", JSON.stringify(s0));
+  assert.equal((await t.call(SCREENER, "/api/evidence-status", {})).status, 403);
+  const r = (await t.call(MANAGER, "/api/evidence-status", {})).body;
+  assert.equal(r.articles, 3); assert.equal(r.stages.citation.stored, 3, "citations are complete although evidence failed");
+  assert.equal(r.stages.fullText.failed, 1, JSON.stringify(r.stages)); assert.ok(r.lastPassAt, "the last background pass is recorded");
+  assert.ok(r.warnings.some(w => /full texts failed/.test(w.text) && /Retry failed full texts/.test(w.action)));
+  const x = (await t.call(MANAGER, "/api/evidence-stage-retry", { stage: "fulltext" })).body; assert.equal(x.reset, 1);
+  const s1 = await t.state(); assert.equal(s1.articles["39000001"].fullTextStatus, undefined, "queued again"); assert.equal(s1.articles["39000002"].screenshotStatus, "Blocked", "the other stage is untouched");
+  assert.equal((await t.call(MANAGER, "/api/evidence-stage-retry", { stage: "nope" })).status, 400);
+});

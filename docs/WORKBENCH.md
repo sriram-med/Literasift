@@ -1057,3 +1057,8 @@ See `docs/RELEASE-ROADMAP.md` for the full plan. Rehearsed with a synthetic clie
 - **Pasted PMIDs use the pull's retrieval:** `importPmidList` now calls `fetchCitations`, so a record whose summary has no title is read from its full record, the EFetch XML is stored as evidence, and a PMID PubMed lists without any record is reported as `unavailable`.
 - **New vs already held:** an article records `firstRunId`/`firstSeenAt` when a run stores it for the first time.
 - **Run summary** (Batches → Summary; `/api/run-summary`): client, molecule, dates, the date basis read from the executed search, who ran it; expected, stored, new, already held, linked, missing, unavailable and unfinished windows; a plain explanation of every difference; Resume import, Retry missing PMIDs and Retry evidence; the unresolved PMIDs to copy; every window with its exact search, state, counts, attempts and error.
+
+## Release 1, milestone 1.2: evidence queue status and recovery
+
+- **Batches → Evidence queue** (managers; `/api/evidence-status`): citation XML, full text and snapshot as separate stages (stored, waiting, failed, no open copy, blocked), how many articles still wait, the age of the oldest, the last background pass (recorded as `evidenceQueue` after each pass) and warnings that each name their action.
+- **Retry per stage** (`/api/evidence-stage-retry`, `stage` = `fulltext` or `snapshot`, optionally `runId`): only the failed items of that stage are queued again; the other stage is untouched; audited.

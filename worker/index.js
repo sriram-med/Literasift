@@ -5175,6 +5175,7 @@ async function collectEvidence(baseEnv, ids, opts = {}) {
     if (intake.created.length) await audit(env, { by:"system", action:"case.intake", target:intake.created.length + " cases", detail:{ cases:intake.created.join(", "), source:"automatic, articles with stored full text" } });
   }
   const queued = articles.filter(a=>needsFullText(a) || needsScreen(a) || needsRetraction(a) || needsOa(a) || needsEntities(a) || needsLinks(a) || needsPdfText(a) || needsSmpc(a) || needsDetect(a)).length;
+  if (!ids) await write(env, d => { d.evidenceQueue = { lastPassAt:new Date().toISOString(), processed:pending.length, queued }; });
   return {processed:pending.length, queued, unattempted:articles.filter(a=>!a.evidenceAttempt).length,
     screenshotConfigured:enabled, unpaywallConfigured:Boolean(env.UNPAYWALL_EMAIL), grobidConfigured:Boolean(env.GROBID_URL)};
 }
@@ -7305,6 +7306,35 @@ async function apiCore(request, env, path) {
         precise:precise?.count ?? null, site:site?.count ?? null, allTime:allTime?.count ?? null, checked:Boolean(ids), stored:ids ? ids.length - missing.length : held.size, missing:missing ? missing.length : null, missingSample:(missing || []).slice(0, 10), linked:linked.length, link:"https://pubmed.ncbi.nlm.nih.gov/?term=" + encodeURIComponent(termOf(spec.query)) });
     }
     return json({ from:allDates ? "" : from, to:allDates ? "" : to, allDates, dateField:basis, dateBasisLabel:DATE_BASIS_LABEL[basis], filters:filters || {}, saved:!body.searchMode && !filters, mode:modeOf(body.searchMode) || "saved", rows });
+  }
+  if ((path === "/api/evidence-status" || path === "/api/evidence-stage-retry") && viewer) {
+    // The evidence queue on its own: citation XML, full text and snapshot are separate stages with their own counts, the age of the oldest waiting article,
+    // the last background pass, and a retry for each stage. Pulls never wait for it.
+    if (!manager) return json({ error:"Manager access required." }, 403);
+    const held = [...new Set(state.assignments.map(a => a.pmid))].map(id => state.articles[id]).filter(a => a && a.source !== "Social media");
+    if (path === "/api/evidence-stage-retry") {
+      const stage = String(body.stage || ""); if (!["fulltext", "snapshot"].includes(stage)) return json({ error:"Choose full text or snapshot." }, 400);
+      const runIds = body.runId ? new Set((state.runs.find(r => r.id === body.runId)?.ids || []).map(String)) : null;
+      let reset = 0;
+      await write(env, data => { for (const a of Object.values(data.articles)) { if (runIds && !runIds.has(a.id)) continue; const st = evidenceStatus(a);
+        if (stage === "fulltext" && st.fulltext === "failed") { delete a.fullTextStatus; delete a.evidenceAttempt; reset++; }
+        if (stage === "snapshot" && ["failed", "blocked"].includes(st.screenshot)) { delete a.screenshotStatus; delete a.evidenceAttempt; reset++; } } });
+      await audit(env, { by:email, action:"evidence.stage-retry", target:stage, detail:{ reset, run:body.runId || "all" } });
+      return json({ ok:true, stage, reset });
+    }
+    const count = (k, v) => held.filter(a => evidenceStatus(a)[k] === v).length, waiting = held.filter(a => !isFinalEvidence(evidenceStatus(a)));
+    const oldest = waiting.map(a => a.firstSeenAt || a.pullAt || "").filter(Boolean).sort()[0] || "", q = state.evidenceQueue || {};
+    const passAge = q.lastPassAt ? Math.round((Date.now() - Date.parse(q.lastPassAt)) / 60000) : null, enabled = Boolean(env.SCREENSHOT_FN || (env.SCREENSHOT_ENDPOINT && env.SCREENSHOT_TOKEN));
+    const warnings = [];
+    if (waiting.length && (passAge === null || passAge > 30)) warnings.push({ text:"The evidence queue has not run for " + (passAge === null ? "a while" : passAge + " minutes") + " while " + waiting.length + " articles wait.", action:"Check the service log (runbook: Is it healthy?)" });
+    if (count("fulltext", "failed")) warnings.push({ text:count("fulltext", "failed") + " full texts failed and wait for a retry.", action:"Retry failed full texts" });
+    if (count("screenshot", "failed") + count("screenshot", "blocked")) warnings.push({ text:(count("screenshot", "failed") + count("screenshot", "blocked")) + " snapshots failed or were blocked.", action:"Retry failed snapshots" });
+    if (count("citation", "failed") + count("citation", "pending")) warnings.push({ text:(count("citation", "failed") + count("citation", "pending")) + " citations have no stored citation XML.", action:"Batches → Summary → Retry missing PMIDs for their run" });
+    return json({ articles:held.length, waiting:waiting.length, oldestWaiting:oldest, oldestWaitingHours:oldest ? Math.round((Date.now() - Date.parse(oldest)) / 3600000) : null, lastPassAt:q.lastPassAt || "", lastPassMinutes:passAge, lastProcessed:q.processed ?? null,
+      stages:{ citation:{ stored:count("citation", "available"), failed:count("citation", "failed"), waiting:count("citation", "pending") },
+        fullText:{ stored:count("fulltext", "available"), restricted:count("fulltext", "restricted"), noOpenCopy:count("fulltext", "missing"), failed:count("fulltext", "failed"), waiting:count("fulltext", "pending") },
+        snapshot:{ page:count("screenshot", "available"), citationSnapshot:count("screenshot", "citation_snapshot"), failed:count("screenshot", "failed"), blocked:count("screenshot", "blocked"), waiting:count("screenshot", "pending"), notConfigured:count("screenshot", "not_configured"), serviceConfigured:enabled } },
+      warnings });
   }
   // The date basis a search really used, read from its executed term (a run's stored label can name the ledger field, not the search field).
   const termBasis = term => { const t = String(term || ""); return /\[crdt\]/.test(t) && /\[dp\]/.test(t) ? "Either date: added to PubMed [crdt] or published [dp]" : /\[crdt\]/.test(t) ? "Date added to PubMed [crdt], like alerts" : /\[dp\]/.test(t) ? "Publication date [dp]" : ""; };
@@ -12441,6 +12471,14 @@ async function runSummaryOpen(runId){let d=$("runsumdlg");if(!d){d=document.crea
     const wins=table(["Window","State","Expected","Retrieved","Attempts","Exact search"],r.windows.map(w=>[esc(w.from)+(w.to!==w.from?" → "+esc(w.to):""),st(w.state)+(w.error?'<div class="sub" style="color:var(--red)">'+esc(w.error)+'</div>':""),w.expected==null?"":String(w.expected),w.retrieved==null?"":String(w.retrieved),String(w.attempts),'<code style="font-size:11px;word-break:break-all">'+esc(w.term)+'</code>']),"No windows.");
     d.innerHTML=head+tiles+why+acts+ev+idBox+'<h3 style="margin:14px 0 6px">Windows</h3>'+wins+(r.queryVersions.length?'<div class="sub" style="margin-top:6px">Saved search version '+r.queryVersions.join(", ")+'</div>':"");
   }catch(e){d.innerHTML='<div class="sub" style="color:var(--red)">'+esc(e.message)+'</div><button type="button" class="btn" data-rsclose="1">Close</button>';}}
+async function loadEvidenceQueue(){const box=$("evqbox");if(!box)return;
+  try{const r=await api("evidence-status",{}),S=r.stages,cell=(l,n,c)=>'<div class="qstat"><span class="sub">'+l+'</span><b'+(n&&c?' style="color:var(--'+c+')"':'')+'>'+n+'</b></div>';
+    box.innerHTML='<div class="sub" style="margin-bottom:8px">'+r.waiting+' of '+r.articles+' articles still have evidence waiting'+(r.oldestWaitingHours!=null?' · oldest '+r.oldestWaitingHours+' h':'')+' · last pass '+(r.lastPassMinutes==null?'not recorded yet':r.lastPassMinutes+' min ago'+(r.lastProcessed!=null?' ('+r.lastProcessed+' articles)':''))+'</div>'+
+      '<div class="qstrip">'+cell("Citation XML stored",S.citation.stored)+cell("Citation XML missing",S.citation.failed+S.citation.waiting,"amber")+cell("Full text stored",S.fullText.stored)+cell("Full text waiting",S.fullText.waiting,"amber")+cell("Full text failed",S.fullText.failed,"red")+cell("No open copy",S.fullText.noOpenCopy)+cell("Snapshot saved",S.snapshot.page+S.snapshot.citationSnapshot)+cell("Snapshot waiting",S.snapshot.waiting,"amber")+cell("Snapshot failed",S.snapshot.failed+S.snapshot.blocked,"red")+'</div>'+
+      (r.warnings.length?'<div class="card" style="padding:10px 12px;margin:8px 0">'+r.warnings.map(w=>'<div>'+esc(w.text)+' <span class="sub">→ '+esc(w.action)+'</span></div>').join("")+'</div>':'<div class="sub" style="margin:8px 0">'+badge("Nothing stuck","green")+'</div>')+
+      '<div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn outline sm" data-evstage="fulltext"'+(S.fullText.failed?"":" disabled")+'>Retry failed full texts ('+S.fullText.failed+')</button><button type="button" class="btn outline sm" data-evstage="snapshot"'+(S.snapshot.failed+S.snapshot.blocked?"":" disabled")+'>Retry failed snapshots ('+(S.snapshot.failed+S.snapshot.blocked)+')</button>'+(S.snapshot.serviceConfigured?"":'<span class="sub">The screenshot service is not configured: snapshots are citation snapshots made from the stored record.</span>')+'</div>';
+    box.onclick=async ev=>{const t=ev.target.closest("[data-evstage]");if(!t)return;t.disabled=true;try{const x=await api("evidence-stage-retry",{stage:t.dataset.evstage});message(x.reset+" queued again; the background queue fetches them within a few minutes.");loadEvidenceQueue();}catch(e){message(e.message,true);t.disabled=false;}};
+  }catch(e){box.innerHTML='<div class="sub">'+esc(e.message)+'</div>';}}
 async function loadDictionaries(){
   const box=$("dictbox");if(!box)return;
   const dicts=data.dictionaries||{};
@@ -13759,7 +13797,7 @@ function render() {
   if(tab==="Screened")html='<div id="scbox"><div class="skel"></div><div class="skel"></div></div>';
   if(tab==="Line Listing")html='<div id="llbox"><div class="skel"></div><div class="skel"></div></div>';
   if(tab==="Team")html=teamHtml();
-  if(tab==="Batches") html=clientPullHtml("Backfill a client","Import a date range for every molecule of a client. Tick the molecules to include.","pdat")+
+  if(tab==="Batches") html=(data.viewer.role==="manager"?panel("Evidence queue",'<div id="evqbox"><div class="sub">Loading…</div></div>',"Citation XML, full text and snapshot are fetched after the pull, in their own queue. A pull never waits for them."):"")+clientPullHtml("Backfill a client","Import a date range for every molecule of a client. Tick the molecules to include.","pdat")+
     panel("Batch archive",'<form data-route="evidence" style="margin:0 0 8px"><button class="btn outline">Process pending evidence</button></form>'+clientSections(data.runs,r=>wClient(r.portfolio,r.molecule),list=>table(["Molecule","Date range","Citations","Status","Manifest"],list.map(r=>[esc(r.molecule||r.portfolio)+'<div class="sub">'+esc(r.portfolio)+'</div>',esc(r.from)+" → "+esc(r.to),r.count,badge(r.error||r.status,r.status==="Imported"?"green":"red"),r.status==="Imported"?'<button class="btn outline sm" data-export="'+esc(r.id)+'">CSV</button> <button class="btn outline sm" data-pdfrun="'+esc(r.id)+'">PDF</button> <button class="btn outline sm" data-zip="'+esc(r.id)+'">ZIP</button>':""]),"No batches yet."),"No batches yet."));
   if(tab==="Batches"){
     html=clientBar("data-btclient")+panel("Scheduler and missed windows",'<div id="schedbox"><div class="empty">Loading…</div></div>',"The unattended scheduler leaves a heartbeat every time it runs. A day only counts as covered when its search window was reconciled.")+(data.viewer.role==="manager"?panel("Clear pulled articles",'<div class="row"><span>Delete pulled articles, and optionally the cases, to free space.</span><button type="button" class="btn outline" data-clearpulled="1">Clear pulled articles…</button></div>'):"")+panel("Import coverage and batch readiness",'<div id="batchcov"><div class="empty">Loading…</div></div>',"Each import is cut into date windows. A window is reconciled when the number of unique PMIDs retrieved equals the count PubMed reported for it. Windows that are not reconciled stay listed as gaps until they are resolved. Evidence readiness counts the citation XML, full text and snapshot of every matched PMID.")+html;
@@ -13785,7 +13823,7 @@ function render() {
     const query=e.query.value.trim(),authors=e.authors.value,topics=e.topics.value;if(!query&&!authors.trim()&&!topics.trim())return message("Type a PubMed query, or authors and topics.",true);if(!e.portfolio.value.trim())return message("Choose a client.",true);
     const label=e.label.value.trim()||"PubMed query";runPullJobs($("qpullgo"),[{key:"q",name:label}],()=>({...st,query,authors,topics,portfolio:e.portfolio.value.trim(),label}),"pull-query");};
   if(tab==="Clients"&&$("pullstats"))loadPullStats();
-  if(tab==="Batches"&&$("batchcov"))loadBatches();
+  if(tab==="Batches"&&$("batchcov"))loadBatches();if(tab==="Batches"&&$("evqbox"))loadEvidenceQueue();
   if(tab==="Batches"&&$("schedbox"))loadScheduler();
   if(tab==="Screened"&&$("scbox"))loadScreened();
   if(tab==="Allocation"&&$("alcbox"))loadAllocation();

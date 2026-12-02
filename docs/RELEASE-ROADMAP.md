@@ -14,14 +14,15 @@ Legend: **Exists** (code and a test), **Partial**, **Missing**. Defects are list
 | F4 | `/api/state` sends every visible article and assignment on each refresh: about 0.9 KB per article (5,000 articles: 4.5 MB raw, 131 KB gzip, 350–380 ms server time in memory). It grows linearly and is the main cost on phones. | Measured, not yet a defect | Release 5 starts from this baseline. |
 | F5 | Notifications are not deduplicated (`pushNote` appends every event). | Code fact; user impact is a *hypothesis* | Release 2. |
 | F7 | A scheduled run is labelled "Create Date" while its executed search uses either date (`[crdt] OR [dp]`); the label comes from the ledger field, not the search. | **Confirmed defect** (display; seen in the run summary rehearsal) | Summary now reads the basis from the executed term (1.1); the stored label is left unchanged. |
+| F8 | Pushing to `claude/vigilant-planck-42pjio` deploys to production within about 3 minutes (`deploy/enable-autoupdate.sh` timer is active): commit `a4b2ca2` went live at 13:4x IST on 2 Dec without an explicit deploy request. | **Confirmed** (healthz changed from `c2750cea9a0d` to `a4b2ca24daed`) | Process risk. No further pushes to this branch until D-6 is decided. |
 | F6 | A client pack is audited but not stored: it cannot be reproduced or revised as an identified version. | Code fact | Release 4. |
 
 ## Status of Release 1
 
 | Milestone | State | Evidence |
 |---|---|---|
-| 1.1 Intake fixes and run summary | **Done, not deployed** | F2 and F3 fixed; `/api/run-summary` and Batches → Summary; `test/release1-rehearsal.test.mjs` 6/6; full suite 364/364 |
-| 1.2 Evidence status and recovery | Next | — |
+| 1.1 Intake fixes and run summary | **Done; deployed automatically on push** (production `a4b2ca24daed`, see F8) | F2 and F3 fixed; `/api/run-summary` and Batches → Summary; rehearsal 6/6; full suite 364/364 |
+| 1.2 Evidence status and recovery | **Done, committed locally, not pushed** (waiting for D-6) | `/api/evidence-status`, `/api/evidence-stage-retry`, Batches → Evidence queue; rehearsal #7 |
 | 1.3 Bulk change previews | Planned | — |
 | 1.4 Release gate | Planned | gate items already covered by rehearsal #2, #3 and #6 |
 
@@ -132,4 +133,4 @@ Dependency: Stitch access for prototypes (the landing page was built there; not 
 | D-3 | Reporting clock days per client and seriousness (placeholders 15/90 today) | Release 3 clocks | **Open** — client owner must confirm |
 | D-4 | Export format per client (Word layout, workbook columns, CIOMS/E2B use) | Release 3 exports, Release 4 templates | **Open** — client owner must confirm |
 | D-5 | Pilot clients and their approval; production write access for the pilot | Release 6 | Open |
-| D-6 | Deployment: only on explicit request; who approves a release | Every release | Standing rule |
+| D-6 | Deployment: only on explicit request. The production branch auto-deploys on every push (F8). Choose: (a) switch the VPS timer off (`systemctl disable --now literasift-update.timer`) and deploy with `sudo literasift-update` on request, or (b) allow review work on a separate branch (for example `release/1.x`) that is merged into the production branch only when a deploy is requested | Every release | **Open — blocks pushing milestone 1.2** |
