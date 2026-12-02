@@ -13,7 +13,7 @@ Mode: Persuade. Audience: PV and drug-safety prospects at pharma companies and C
 
 THESIS: The page is a stack of brass test sieves. Each tier is a real stage of the weekly loop and keeps back what should not pass; one amber dot reaches the pan. Refuses the split hero with a dark gradient story panel and three equal feature cards.
 
-OWN-WORLD: Graphite ground (#22211e), spun-brass rims drawn as horizontal bands with machined highlights, woven-mesh texture (SVG pattern) inside each tier, engraved rim plates in condensed caps with aperture-style numerals (No. 1 to No. 5), paper-white label plates, a single signal amber (#e8a317) for the dot and the primary action. No cards, no gradients-as-decoration.
+OWN-WORLD: Graphite ground (#1c1b19), spun-brass rims drawn as horizontal bands with machined highlights, woven-mesh texture (SVG pattern) inside each tier, engraved rim plates in condensed caps with aperture-style numerals (No. 1 to No. 5), paper-white label plates, a single signal amber (#f0b429, the logo dot, per PRODUCT.md brand commitment) for the dot and the primary action. No cards, no gradients-as-decoration.
 
 STORY: A visitor sees in one glance that LiteraSift takes everything PubMed publishes for a client and narrows it, stage by named stage, to the cases and client pack that leave on time, with a person and a record at each mesh. Team members sign in on the lid.
 
