@@ -7035,6 +7035,49 @@ async function apiCore(request, env, path) {
     const des = Object.values(per).map(x => ({ ...x, accuracy:x.checked ? Math.round(x.agreed / x.checked * 100) : null, codes:top(x.codes), reasons:top(x.reasons) })).sort((p, q) => (p.accuracy ?? 101) - (q.accuracy ?? 101) || q.checked - p.checked);
     return json({ weeks, from, to, des, qcs:Object.values(qcs).sort((p, q) => q.decided - p.decided), codes:top(codes).concat([]).length ? Object.entries(codes).sort((p, q) => q[1] - p[1]).map(([label, n]) => ({ label, n })) : [], codeList:QC_CODES, caseCodeList:CASE_QC_CODES });
   }
+  if (path === "/api/calibration" && viewer) {
+    const action = body.action || "list", exercises = state.calibrationExercises || [];
+    if (action === "list") return json({ exercises:exercises.filter(x => manager || x.reviewers.includes(email)).slice(-50).reverse().map(x => ({
+      id:x.id,title:x.title,assigned:x.reviewers.includes(email),closed:!!x.closedAt,guidance:x.closedAt ? x.guidance : "",reviewerCount:x.reviewers.length,
+      items:x.items.map(item => ({ ...item,mine:x.responses.find(r => r.item === item.id && r.by === email),
+        ...(manager && x.closedAt ? { responses:x.responses.filter(r => r.item === item.id) } : {}) }))
+    })) });
+    if (action === "create") {
+      if (!manager) return json({ error:"Manager access required." },403);
+      const title = String(body.title || "").trim().slice(0,120);
+      const reviewers = uniq((Array.isArray(body.reviewers) ? body.reviewers : []).map(v => String(v).trim().toLowerCase())).slice(0,20);
+      const items = (Array.isArray(body.items) ? body.items : []).slice(0,10).map(v => String(v).trim().slice(0,1800)).filter(Boolean).map(text=>({ id:crypto.randomUUID(),text }));
+      if (!title || !items.length || reviewers.length < 2 || reviewers.some(e => !activeEmail(state,e)))
+        return json({ error:"Enter a title, at least one synthetic citation, and at least two active reviewers." },400);
+      const id = crypto.randomUUID();
+      const created = await write(env,d=>{
+        const all=d.calibrationExercises ||= [];
+        if(all.length>=200)return false;
+        all.push({id,title,reviewers,items,responses:[],by:email,at:new Date().toISOString()});
+        return true;
+      });
+      return created ? json({id}) : json({error:"The training exercise limit was reached."},409);
+    }
+    const exercise = exercises.find(x=>x.id===body.id && (manager || x.reviewers.includes(email)));
+    if (!exercise) return json({error:"Exercise not found."},404);
+    if (action === "close" && !manager) return json({error:"Manager access required."},403);
+    if (action === "submit" && !exercise.reviewers.includes(email)) return json({error:"You are not assigned to this exercise."},403);
+    const reason = String(body.reason || "").trim().slice(0,600);
+    const guidance = String(body.guidance || "").trim().slice(0,1500);
+    const decisions = ["excluded","aggregate_safety","potential_icsr","full_text_needed"];
+    if (action === "close" ? !guidance : action !== "submit" || !decisions.includes(body.decision) || !reason)
+      return json({error:"Enter a decision and reason, or guidance when closing the exercise."},400);
+    const result = await write(env,d=>{
+      const x=(d.calibrationExercises||[]).find(row=>row.id===exercise.id);
+      if(!x || x.closedAt)return false;
+      const at=new Date().toISOString();
+      if(action==="close"){x.closedAt=at;x.closedBy=email;x.guidance=guidance;return true;}
+      if(!x.items.some(item=>item.id===body.item) || x.responses.some(r=>r.item===body.item && r.by===email))return false;
+      x.responses.push({item:body.item,by:email,decision:body.decision,reason,at});
+      return true;
+    });
+    return result ? json({ok:true}) : json({error:"The exercise closed, or this citation already has your decision."},409);
+  }
   if (["/api/pack-readiness","/api/issued-pack"].includes(path) && viewer) {
     if (!manager) return json({ error:"Manager access required." },403);
     const client = (state.clients || []).find(c => c.id === body.client);
@@ -10797,6 +10840,34 @@ async function loadDeskDash(){
       '<div class="dbars slim">'+r.days.map(d=>'<button type="button" class="dbar" data-plday="'+d.date+'" title="'+esc(d.date)+'"><i style="height:'+Math.round((d.count+d.late)/maxD*100)+'%"'+(d.late?' class="hot"':"")+'></i><b>'+(d.count+d.late)+'</b><span>'+d.date.slice(5)+'</span></button>').join("")+'</div></div></section>';
   }catch(e){box.innerHTML="";}
 }
+const CAL_DECISIONS = [["excluded","Exclude"],["aggregate_safety","Aggregate safety"],["potential_icsr","Potential ICSR"],["full_text_needed","Full text needed"]];
+async function openCalibration(){
+  const d=document.createElement("dialog");d.style.width="min(760px,94vw)";
+  d.innerHTML='<h2>Screening calibration</h2><p class="sub">Use synthetic training citations. Reviewers submit independently, and the lead shares guidance when the exercise closes.</p><div data-cal-content></div><p role="alert" data-cal-error></p><form method="dialog"><button class="btn outline" type="submit">Close</button></form>';
+  const content=d.querySelector("[data-cal-content]"), err=d.querySelector("[data-cal-error]");
+  const draw=async()=>{
+    const {exercises}=await api("calibration",{}), manager=data.viewer.role==="manager";
+    const managerForm=manager?'<details><summary>Create an exercise</summary><form class="grid" data-cal-action="create"><label>Title<input name="title" required maxlength="120"></label><label>Active reviewers<select name="reviewers" multiple required>'+data.people.map(p=>'<option value="'+esc(p.email)+'">'+esc(p.name||p.email)+'</option>').join("")+'</select></label><label class="wide">Synthetic citations, one per line<textarea name="items" rows="4" required></textarea></label><div class="wide"><button class="btn">Create exercise</button></div></form></details>':"";
+    content.innerHTML=managerForm+(exercises.map(x=>'<section><header><h2>'+esc(x.title)+'</h2><p>'+x.reviewerCount+' assigned reviewers · '+(x.closed?"Closed":"Open")+'</p></header><div class="body">'+
+      x.items.map(item=>'<div style="margin-bottom:16px"><p><b>'+esc(item.text)+'</b></p>'+
+      (item.mine?'<p class="sub">Your decision: '+esc(CAL_DECISIONS.find(c=>c[0]===item.mine.decision)?.[1]||item.mine.decision)+' · '+esc(item.mine.reason)+'</p>':"")+
+      (item.responses?'<p>'+item.responses.length+' of '+x.reviewerCount+' responses · '+(new Set(item.responses.map(r=>r.decision)).size>1?"Disagreement":"No disagreement recorded")+'</p><ul>'+item.responses.map(r=>'<li>'+esc(r.by)+' · '+esc(CAL_DECISIONS.find(c=>c[0]===r.decision)?.[1]||r.decision)+' · '+esc(r.reason)+'</li>').join("")+'</ul>':"")+
+      (!x.closed&&!item.mine&&x.assigned?'<form class="grid" data-cal-action="submit" data-cal-id="'+esc(x.id)+'" data-cal-item="'+esc(item.id)+'"><label>Decision<select name="decision" required><option value="">Choose a decision</option>'+CAL_DECISIONS.map(c=>'<option value="'+c[0]+'">'+c[1]+'</option>').join("")+'</select></label><label>Reason<input name="reason" maxlength="600" required></label><div class="wide"><button class="btn sm">Submit decision</button></div></form>':"")+'</div>').join("")+
+      (x.closed?'<p><b>Lead guidance</b> '+esc(x.guidance)+'</p>':manager?'<form class="grid" data-cal-action="close" data-cal-id="'+esc(x.id)+'"><label class="wide">Guidance to share with reviewers<textarea name="guidance" maxlength="1500" required></textarea></label><div class="wide"><button class="btn outline sm">Close and share guidance</button></div></form>':"")+'</div></section>').join("")||'<p class="sub">No exercises available.</p>');
+  };
+  content.onsubmit=async e=>{
+    e.preventDefault();
+    const f=e.target, fields=new FormData(f), action=f.dataset.calAction, submit=f.querySelector("button");
+    const payload={...Object.fromEntries(fields),action,id:f.dataset.calId,item:f.dataset.calItem};
+    if(action==="create"){payload.reviewers=fields.getAll("reviewers");payload.items=String(payload.items||"").split(NL);}
+    submit.disabled=true;err.textContent="";
+    try{await api("calibration",payload);await draw();}catch(error){err.textContent=error.message;submit.disabled=false;}
+  };
+  d.addEventListener("close",()=>d.remove(),{once:true});
+  document.body.append(d);d.showModal();
+  try{await draw();}catch(error){err.textContent=error.message;}
+}
+document.addEventListener("click",e=>{if(e.target.closest("[data-cal-open]"))openCalibration();});
 async function loadDeskQueues(){
   const box=$("deskq"); if(!box)return;
   try{
@@ -13155,7 +13226,7 @@ function deskHtml(){
     const todo=data.assignments.filter(a=>a.reviewer===me&&a.status!=="Complete"&&!a.disposition);
     articles='<h3 class="cg-title" style="margin-top:22px">Articles waiting for your screening <span class="sub">'+todo.length+'</span></h3>'+(todo.length?'<div class="acards flat">'+todo.slice(0,12).map(a=>{const ar=data.articles[a.pmid]||{},late=a.dueAt&&a.dueAt<todayStr();return '<article class="acard"><div class="ac-main"><div class="ac-title" style="-webkit-line-clamp:2">'+esc(ar.title||"PMID "+a.pmid)+'</div><div class="ac-meta">PMID '+esc(a.pmid)+' · '+esc((a.molecules||[]).join(", "))+'</div>'+irdLine(a.ird,a.dueAt,a.wdLeft,"Screen by")+'</div><div class="ac-side"><div class="sub"'+(late?' style="color:var(--red);font-weight:600"':"")+'>'+(a.dueAt?(late?"Overdue · ":"Due ")+esc(a.dueAt):"no date")+'</div><button type="button" class="btn outline sm" data-review="'+esc(a.id)+'">Screen</button></div></article>';}).join("")+'</div>'+(todo.length>12?'<div class="sub" style="padding:8px 4px">Showing 12 of '+todo.length+'. Open My Queue for all.</div>':""):'<div class="empty">Nothing waiting. New articles appear here when they are assigned to you.</div>');
   }
-  return '<div id="deskq"></div>'+tiles+'<div id="deskdash"></div>'+(deskTab!=="medical_review"?deskVisual(base):"")+'<p class="sub" style="margin:4px 2px 14px">'+esc(f[4])+'</p>'+body+articles;
+  return '<div style="margin-bottom:12px"><button type="button" class="btn outline sm" data-cal-open>Screening calibration</button></div><div id="deskq"></div>'+tiles+'<div id="deskdash"></div>'+(deskTab!=="medical_review"?deskVisual(base):"")+'<p class="sub" style="margin:4px 2px 14px">'+esc(f[4])+'</p>'+body+articles;
 }
 function molTable(list,removable,selectable){
   const people=(data.profiles||[]).filter(p=>p.active), wk=w=>encodeURIComponent(w.portfolio)+"|"+encodeURIComponent(w.molecule||"");

@@ -1,0 +1,31 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { MANAGER, SCREENER, SCREENER2, QC, makeEnv } from "./helpers.mjs";
+
+test("calibration decisions stay blind and do not modify production screening or cases", async () => {
+  const profiles = [MANAGER,SCREENER,SCREENER2,QC].map(email=>({email,name:email,active:true,role:email===MANAGER?"manager":"reviewer"}));
+  const t = await makeEnv({profiles,assignments:[{id:"live",pmid:"1",portfolio:"P",reviewer:SCREENER,status:"Pending"}],articles:{"1":{id:"1",title:"Existing citation"}}});
+  const call = (who,body) => t.call(who,"/api/calibration",body);
+  const create = {action:"create",title:"Week 1 training",items:["Synthetic sample"],reviewers:[SCREENER,SCREENER2]};
+  assert.equal((await call(SCREENER,create)).status,403);
+  const opened = await call(MANAGER,create);
+  assert.equal(opened.status,200);
+  const id = opened.body.id;
+  assert.deepEqual((await call(QC,{})).body.exercises,[]);
+  const item=(await call(SCREENER,{})).body.exercises[0].items[0].id;
+  const first={action:"submit",id,item,decision:"excluded",reason:"No event described"};
+  assert.equal((await call(SCREENER,first)).status,200);
+  assert.equal((await call(SCREENER,first)).status,409);
+  assert.equal((await call(SCREENER2,{})).body.exercises[0].items[0].responses,undefined);
+  assert.equal((await call(MANAGER,{})).body.exercises[0].items[0].responses,undefined);
+  assert.equal((await call(SCREENER2,{...first,decision:"full_text_needed",reason:"See full text"})).status,200);
+  assert.equal((await call(SCREENER,{action:"close",id,guidance:"Use the written rules"})).status,403);
+  assert.equal((await call(MANAGER,{action:"close",id,guidance:"Use the written rules"})).status,200);
+  assert.equal((await call(MANAGER,{})).body.exercises[0].items[0].responses.length,2);
+  assert.equal((await call(SCREENER2,{})).body.exercises[0].guidance,"Use the written rules");
+  assert.equal((await call(SCREENER2,{})).body.exercises[0].items[0].responses,undefined);
+  const stored = await t.state();
+  assert.equal(stored.assignments[0].disposition,undefined);
+  assert.equal((stored.cases || []).length,0);
+  assert.equal((stored.issuedPacks || []).length,0);
+});
