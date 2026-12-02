@@ -1048,3 +1048,12 @@ Two causes were found. (1) Articles pasted without a molecule were counted under
 - **Why the automatic pull could stall:** every scheduled call also worked the full-text/snapshot backlog, and the host kept calling until that backlog was empty. With a large backlog one scheduled run lasted hours and the next hourly pull was skipped as "already running". The scheduled call now takes at most 4 backlog items and the host stops when no watchlist work remains; the backlog has its own queue (every 2 minutes) that waits while a pull runs.
 - **Watchlists → Defaults** (managers; top of the Watchlists page): start time (India time) and rhythm for every client that has none of its own, the first day to pull from, whether new molecules pull by themselves, how articles are counted (either date / added to PubMed / publication date), how overlapping searches are counted and the search style. A client or molecule with its own setting keeps it; **Save and use for every client** also sets every client to the defaults. Route `/api/watch-defaults`.
 - A date-dependent test (a case dated the day the tests ran) was moved to a fixed future date.
+
+## Release 1, milestone 1.1: intake fixes and run summary
+
+See `docs/RELEASE-ROADMAP.md` for the full plan. Rehearsed with a synthetic client in `test/release1-rehearsal.test.mjs` (scheduled pull with overlapping molecules, interrupted pull repeated three ways after a decision, delayed evidence, pasted import with duplicates/held/unknown/title-less PMIDs, alert e-mail reconciliation, run summary).
+
+- **Pull now after an outage:** a manager's "Pull now" (`/api/scheduled` with `force`) retries a failed window at once instead of waiting for the automatic back-off; the unattended tick still waits.
+- **Pasted PMIDs use the pull's retrieval:** `importPmidList` now calls `fetchCitations`, so a record whose summary has no title is read from its full record, the EFetch XML is stored as evidence, and a PMID PubMed lists without any record is reported as `unavailable`.
+- **New vs already held:** an article records `firstRunId`/`firstSeenAt` when a run stores it for the first time.
+- **Run summary** (Batches → Summary; `/api/run-summary`): client, molecule, dates, the date basis read from the executed search, who ran it; expected, stored, new, already held, linked, missing, unavailable and unfinished windows; a plain explanation of every difference; Resume import, Retry missing PMIDs and Retry evidence; the unresolved PMIDs to copy; every window with its exact search, state, counts, attempts and error.
