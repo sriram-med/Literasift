@@ -64,63 +64,148 @@ const security = { "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-r
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const html = { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" };
 const json = { "Content-Type": "application/json", "Cache-Control": "no-store" };
-const page = (title, inner, { styles = "", bodyClass = "" } = {}) => `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} · LiteraSift</title><link rel="icon" type="image/svg+xml" href="${worker.FAVICON}"><style>
-*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#fafafa;color:#09090b;font:14px/1.5 ui-sans-serif,system-ui,sans-serif}
-@media(prefers-color-scheme:dark){body:not(.landing){background:#09090b;color:#fafafa}body:not(.landing) :is(form,.box){background:#111113;border-color:#27272a}body:not(.landing) input{background:#111113;border-color:#27272a;color:#fafafa}}
-form,.box{width:min(380px,92vw);background:#fff;border:1px solid #e4e4e7;border-radius:12px;padding:28px;display:grid;gap:14px}h1{margin:0;font-size:20px;letter-spacing:-.02em}h1.lg{display:block}h1.lg svg{width:210px;height:auto;display:block;color:#0e3b35}@media(prefers-color-scheme:dark){h1.lg svg{color:#fff}}p{margin:0;color:#71717a}
-label{display:grid;gap:5px;font-weight:500}input{padding:9px 10px;border:1px solid #e4e4e7;border-radius:8px;font:inherit}input:focus{outline:2px solid #0f766e55;border-color:#0f766e}
-button{background:#0f766e;color:#fff;border:0;border-radius:8px;padding:10px;font:inherit;font-weight:600;cursor:pointer}.err{color:#dc2626}.ok{color:#15803d}a{color:#0f766e}small{color:#71717a}${styles}</style><body class="${esc(bodyClass)}">${inner}</body></html>`;
+// Public pages (sign-in landing, password recovery, invitations) share one world: a stack of brass test sieves on graphite.
+const FONT_FILES = new Set(["barlow-400-latin", "barlow-500-latin", "barlow-600-latin", "barlow-condensed-500-latin", "barlow-condensed-700-latin"]);
+const fontFaces = [["Barlow", 400, "barlow-400-latin"], ["Barlow", 500, "barlow-500-latin"], ["Barlow", 600, "barlow-600-latin"], ["Barlow Condensed", 500, "barlow-condensed-500-latin"], ["Barlow Condensed", 700, "barlow-condensed-700-latin"]]
+  .map(([family, weight, file]) => `@font-face{font-family:"${family}";font-style:normal;font-weight:${weight};font-display:swap;src:url("/fonts/${file}.woff2") format("woff2")}`).join("");
+// Woven mesh drawn as an SVG tile; a smaller pitch reads as a finer sieve.
+const mesh = pitch => `url('data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${pitch}" height="${pitch}"><path d="M0 ${pitch / 2}H${pitch}M${pitch / 2} 0V${pitch}" stroke="#a49f93" stroke-opacity=".34" stroke-width="1"/><path d="M0 ${pitch / 2 - 1}H${pitch / 2}M${pitch / 2 + 1} 0V${pitch / 2}" stroke="#e6dcc4" stroke-opacity=".14" stroke-width="1"/></svg>`).replace(/'/g, "%27")}')`;
+const page = (title, inner, { styles = "", bodyClass = "" } = {}) => `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark"><meta name="theme-color" content="#1c1b19"><title>${esc(title)} · LiteraSift</title><link rel="icon" type="image/svg+xml" href="${worker.FAVICON}"><link rel="preload" href="/fonts/barlow-condensed-700-latin.woff2" as="font" type="font/woff2" crossorigin><style>${fontFaces}
+:root{--ground:#1c1b19;--ground-2:#25241f;--ink:#f1ede3;--ink-2:#c3bcac;--ink-3:#9d968a;--brass:#b98b3e;--brass-hi:#ecc77d;--brass-lo:#6e5020;--plate:#efe9db;--plate-ink:#24221d;--amber:#f0b429;--alert:#ffb4a6;--good:#b4e3b0;--cond:"Barlow Condensed","Arial Narrow",sans-serif;--body:"Barlow",system-ui,sans-serif}
+*{box-sizing:border-box}html{background:var(--ground);scrollbar-color:var(--brass-lo) var(--ground)}
+body{margin:0;min-height:100vh;background:var(--ground);color:var(--ink);font:16px/1.55 var(--body);-webkit-font-smoothing:antialiased}
+::selection{background:var(--amber);color:var(--plate-ink)}
+a{color:var(--brass-hi);text-underline-offset:4px;text-decoration-thickness:1px}a:hover{color:var(--amber)}
+:focus-visible{outline:2px solid var(--amber);outline-offset:3px;border-radius:2px}
+.rim{position:relative;background:linear-gradient(180deg,var(--brass-hi) 0,#d3a95c 14%,var(--brass) 46%,#8f6a2c 82%,var(--brass-lo) 100%);box-shadow:inset 0 1px 0 #fff3d055,inset 0 -1px 0 #0006,0 10px 22px -14px #000}
+.plate{display:inline-flex;align-items:baseline;gap:10px;background:var(--plate);color:var(--plate-ink);font:700 15px/1 var(--cond);letter-spacing:.12em;text-transform:uppercase;padding:7px 12px 6px;border-radius:2px;box-shadow:inset 0 1px 2px #0003,0 1px 0 #fff6}
+.plate b{font-weight:500;letter-spacing:.08em;color:#5d5546}
+label{display:grid;gap:6px;font:600 13px/1.2 var(--cond);letter-spacing:.14em;text-transform:uppercase;color:var(--plate-ink)}
+input{width:100%;min-height:46px;padding:10px 12px;border:1px solid #8a7f68;border-radius:2px;background:#fbf8f1;color:var(--plate-ink);font:500 16px/1.3 var(--body);letter-spacing:0;text-transform:none;box-shadow:inset 0 2px 3px #0000001f}
+input:focus{outline:2px solid var(--plate-ink);outline-offset:1px;border-color:var(--plate-ink)}
+input::placeholder{color:#6f6656}
+button{min-height:46px;padding:0 22px;border:0;border-radius:2px;background:var(--amber);color:var(--plate-ink);font:700 17px/1 var(--cond);letter-spacing:.12em;text-transform:uppercase;cursor:pointer;box-shadow:inset 0 -2px 0 #0003,0 6px 14px -8px #000;transition:background .2s,transform .2s cubic-bezier(.16,1,.3,1)}
+button:hover{background:#ffc94d}button:active{transform:translateY(1px)}button:focus-visible{outline:2px solid var(--plate-ink);outline-offset:2px;box-shadow:0 0 0 5px var(--amber)}
+.msg{margin:0;font:500 15px/1.4 var(--body);padding:9px 12px;border-radius:2px}.err{background:#3b1f1a;color:var(--alert);border:1px solid #7a3a2e}.ok{background:#1f3320;color:var(--good);border:1px solid #3f6b3c}
+.solo{min-height:100vh;display:grid;place-items:center;padding:24px}
+.solo-lid{width:min(460px,100%)}
+.solo-lid>.rim{height:18px;border-radius:3px 3px 0 0}
+.solo-lid form,.solo-lid .box{display:grid;gap:16px;background:${mesh(10)},var(--ground-2);padding:28px;border:1px solid #3a372f;border-top:0}
+.solo-lid .sheet .plate{justify-self:start}
+.solo-lid .sheet{display:grid;gap:14px;background:var(--plate);color:var(--plate-ink);padding:22px;border-radius:2px;box-shadow:0 18px 40px -24px #000}
+.solo-lid h1{margin:0;font:700 34px/1 var(--cond);letter-spacing:.02em;text-transform:uppercase}
+.solo-lid p{margin:0;color:#4e4738}
+.solo-lid a{color:#6b4a12}.solo-lid a:hover{color:#2b1d05}
+.solo-brand{display:block;margin:0 0 18px}.solo-brand svg{width:170px;height:auto;display:block;color:var(--ink)}
+.solo-brand svg tspan:last-child{fill:var(--brass-hi)}
+${styles}</style><body class="${esc(bodyClass)}">${inner}</body></html>`;
+const brand = () => `<a class="solo-brand" href="/login" aria-label="LiteraSift sign in">${worker.logoLockup("")}</a>`;
+const solo = (title, body) => page(title, `<main class="solo"><div class="solo-lid">${brand()}<div class="rim" aria-hidden="true"></div>${body}</div></main>`);
+
+// Sample week shown on the landing page. Synthetic: no client, product or person is real.
+const tiers = [
+  { no: 1, name: "Pull", out: "412 stored · 0 missing", pitch: 16, title: "Every client's PubMed searches run on schedule.",
+    text: "Saved searches run per client and molecule at the client's own start time and date basis, and missed days are caught up. The client's alert e-mails are reconciled PMID by PMID against what was pulled.",
+    held: "Already in the library", heldN: "23", rows: [["Expected", "412"], ["Stored", "412"], ["New", "389"], ["Already held", "23"], ["Missing", "0"], ["Unavailable", "0"]] },
+  { no: 2, name: "Screen", out: "37 kept for safety review", pitch: 12, title: "A screener decides. Suggestions only suggest.",
+    text: "Each article gets serious or non-serious and IME tags, with an automatic label check against the SmPC. Citation XML, open full text and snapshots are captured in their own queue.",
+    held: "No safety information for the product", heldN: "375", items: [["PMID 39000118", "Animal study only"], ["PMID 39000274", "Product not named in full text"]] },
+  { no: 3, name: "QC", out: "37 agreed · 2 sent back", pitch: 9, title: "QC agrees or sends it back, with a reason.",
+    text: "Every routing step and every bulk change carries a named person, a reason and an audit record.",
+    held: "Returned to the screener, corrected", heldN: "2", items: [["PMID 39000391", "Seriousness missing"], ["PMID 39000507", "Second suspect drug not tagged"]] },
+  { no: 4, name: "Medical review", out: "6 cases prepared", pitch: 6, title: "Cases built from the source, clocks running.",
+    text: "Patient-specific drafts carry their source evidence. Duplicates and follow-ups are linked, reporting clocks run from the receipt date, and cases leave as Word, CIOMS and E2B(R3).",
+    held: "No identifiable patient, reported without a case", heldN: "31" }
+];
+const pan = ["Rejected articles report", "Safety-present report", "Article workbook", "Count image", "Client pack (ZIP)", "CIOMS and E2B(R3)"];
 const landingStyles = `
-.landing{display:block;place-items:normal;background:#faf8f3;color:#172c29}
-.landing-bar{display:flex;justify-content:space-between;align-items:center;gap:16px;min-height:76px;padding:15px clamp(20px,5vw,76px);border-bottom:1px solid #dedfd6}
-.landing-brand svg{width:150px;height:auto;display:block;color:#0e3b35}
-.landing-bar span{font-size:12px;color:#465b53}
-.landing-main{display:grid;grid-template-columns:1.15fr 1fr;min-height:calc(100svh - 76px)}
-.landing-story{display:grid;align-content:center;gap:24px;background:radial-gradient(ellipse at 12% 80%,#163a37,#0b1f20 68%);color:#f4f6ef;padding:clamp(40px,7vw,110px)}
-.landing-story h1{font:500 clamp(42px,5.4vw,83px)/.99 Georgia,serif;letter-spacing:-.055em;max-width:13ch;margin:0}
-.landing-story h1 span{color:#91d9c6}
-.landing-story>p{font-size:16px;line-height:1.65;color:#bdd2ca;max-width:43ch}
-.landing-feed{margin:8px 0 0;max-width:450px;border:1px solid #52706a;border-radius:10px;background:#0d2525;color:#cae0d7;font:12px/1.5 ui-monospace,monospace}
-.landing-feed figcaption{color:#99d8c7;padding:12px 16px;border-bottom:1px solid #405c56}
-.landing-feed ul{list-style:none;margin:0;padding:4px 16px 8px}
-.landing-feed li{display:flex;justify-content:space-between;gap:10px;padding:8px 0}
-.landing-feed li+li{border-top:1px solid #334c47}
-.landing-feed li span:last-child{color:#a0c5b9;text-align:right}
-.landing-access{display:grid;place-items:center;padding:clamp(20px,5vw,74px)}
-.landing-access form{width:min(100%,420px);padding:clamp(20px,4vw,36px);gap:17px;border-color:#d9dfd6;border-radius:14px;box-shadow:0 24px 70px -48px #25433f80}
-.landing-access h2{font:500 35px/1.1 Georgia,serif;letter-spacing:-.03em;margin:0 0 6px}
-.landing-access p{color:#465b53}
-.landing-access input{min-height:44px;width:100%;color:#172c29;border-color:#aebdb5}
-.landing-access button{min-height:46px;background:#0d534a}
-.landing-access a{color:#0d534a;text-underline-offset:3px}
-.landing-access .err{color:#a32125}.landing-access .ok{color:#176138}
-.landing :focus-visible{outline:2px solid #127064;outline-offset:3px}
-@media(max-width:760px){.landing-main{grid-template-columns:1fr;min-height:0}.landing-access{grid-row:1;padding-block:30px}.landing-story{padding:36px 24px}.landing-bar{min-height:64px}.landing-bar span{display:none}}
+.landing{overflow-x:hidden}
+.ls-bar{display:flex;justify-content:space-between;align-items:center;gap:20px;padding:18px clamp(20px,5vw,72px)}
+.ls-bar .brand svg{width:158px;height:auto;display:block;color:var(--ink)}.ls-bar .brand svg tspan:last-child{fill:var(--brass-hi)}
+.ls-bar nav{display:flex;gap:26px;font:600 14px/1 var(--cond);letter-spacing:.16em;text-transform:uppercase}
+.ls-bar nav a{color:var(--ink-2);text-decoration:none;padding:8px 0}.ls-bar nav a:hover{color:var(--ink)}
+.ls-wrap{width:min(1240px,100% - 2*clamp(20px,5vw,72px));margin-inline:auto}
+.ls-head{display:grid;grid-template-columns:minmax(0,8fr) minmax(0,4fr);gap:clamp(24px,4vw,64px);align-items:end;padding:clamp(28px,6vh,72px) 0 clamp(26px,4vh,44px)}
+.ls-head h1{margin:0;font:700 clamp(50px,7.4vw,104px)/.86 var(--cond);letter-spacing:-.01em;text-transform:uppercase;text-wrap:balance}
+.ls-head h1 em{font-style:normal;color:var(--brass-hi)}
+.ls-head p{margin:0;max-width:40ch;color:var(--ink-2);font-size:17px}
+.lid{border-radius:4px 4px 0 0;padding:16px clamp(16px,2.4vw,28px)}
+.lid form{display:grid;grid-template-columns:auto minmax(0,1fr) minmax(0,1fr) auto;gap:14px 18px;align-items:end}
+.lid .plate{align-self:center}
+.lid .links{grid-column:2/-1;display:flex;justify-content:space-between;gap:12px;font:500 14px/1.3 var(--body);color:#2f2615}
+.lid .links a{color:#2b1d05;font-weight:600}
+.lid .msg{grid-column:2/-1}
+.stack{position:relative;padding-bottom:clamp(60px,10vh,120px)}
+.tier{position:relative}
+.tier>.rim{display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:54px;padding:8px clamp(16px,2.4vw,28px)}
+.tier .out{font:600 15px/1.2 var(--cond);letter-spacing:.08em;text-transform:uppercase;color:#231a08;font-variant-numeric:tabular-nums}
+.tier .dot{width:14px;height:14px;border-radius:50%;background:#3a2a0e;box-shadow:inset 0 1px 2px #000a;flex:none;transition:background .5s,box-shadow .5s}
+.tier.on .dot{background:var(--amber);box-shadow:0 0 0 3px #f0b42933,inset 0 -2px 2px #0003}
+.bed{display:grid;grid-template-columns:minmax(0,7fr) minmax(0,5fr);gap:clamp(20px,4vw,56px);padding:clamp(26px,4vw,46px) clamp(16px,2.4vw,28px) clamp(34px,5vw,60px);border-inline:1px solid #34322b}
+.bed>div:first-child{align-self:start;background:var(--ground);box-shadow:0 0 0 14px var(--ground)}
+.bed h2{margin:0 0 12px;font:700 clamp(28px,3vw,40px)/1 var(--cond);letter-spacing:.01em;text-transform:uppercase;text-wrap:balance}
+.bed p{margin:0;max-width:60ch;color:var(--ink-2)}
+.held{align-self:start;background:#1c1b19e8;border:1px solid #4a463c;padding:16px 18px;display:grid;gap:10px;backdrop-filter:blur(1px)}
+.held h3{margin:0;display:flex;justify-content:space-between;gap:12px;font:600 14px/1.25 var(--cond);letter-spacing:.12em;text-transform:uppercase;color:var(--ink-2)}
+.held h3 span{color:var(--brass-hi);font-size:22px;letter-spacing:0;font-variant-numeric:tabular-nums}
+.held ul,.held dl{margin:0;padding:0;list-style:none;display:grid;gap:6px}
+.held li{display:flex;justify-content:space-between;gap:12px;font-size:14px;border-top:1px solid #3a372f;padding-top:6px}
+.held li span:first-child{white-space:nowrap;font-variant-numeric:tabular-nums;color:var(--ink)}.held li span:last-child{color:var(--ink-2);text-align:right}
+.held dl{grid-template-columns:repeat(3,1fr);gap:8px}
+.held dl div{border-top:1px solid #3a372f;padding-top:6px}
+.held dt{font:600 12px/1.2 var(--cond);letter-spacing:.12em;text-transform:uppercase;color:var(--ink-3)}
+.held dd{margin:2px 0 0;font:700 24px/1 var(--cond);font-variant-numeric:tabular-nums}
+.sample{font:600 12px/1.2 var(--cond);letter-spacing:.14em;text-transform:uppercase;color:var(--ink-3)}
+.pan{border-radius:0 0 48px 48px;padding:30px clamp(16px,2.4vw,28px) 40px;display:grid;grid-template-columns:auto minmax(0,1fr);gap:18px 34px;align-items:center}
+.pan .well{width:96px;height:96px;border-radius:50%;background:radial-gradient(circle at 50% 40%,#3a2a0e,#1b1305 70%);box-shadow:inset 0 6px 14px #000c,0 1px 0 #fff4;display:grid;place-items:center}
+.pan .well i{width:22px;height:22px;border-radius:50%;background:var(--amber);box-shadow:0 0 0 5px #f0b42933}
+.pan h2{margin:0 0 10px;font:700 clamp(30px,3.4vw,46px)/1 var(--cond);text-transform:uppercase;color:#1d1406}
+.pan ul{margin:0;padding:0;list-style:none;display:flex;flex-wrap:wrap;gap:8px}
+.pan li{background:var(--plate);color:var(--plate-ink);font:600 14px/1 var(--cond);letter-spacing:.1em;text-transform:uppercase;padding:8px 10px;border-radius:2px}
+.pan p{margin:0;color:#2b200c;font-weight:500;max-width:62ch}
+.ls-foot{display:flex;flex-wrap:wrap;justify-content:space-between;gap:16px;padding:28px 0 40px;border-top:1px solid #34322b;color:var(--ink-3);font-size:14px}
+.tier .bed{background:var(--mesh),var(--ground)}
+@keyframes shake{0%,100%{transform:translateX(0)}20%{transform:translateX(-3px)}40%{transform:translateX(3px)}60%{transform:translateX(-2px)}80%{transform:translateX(1px)}}
+.tier.shake>.bed{animation:shake .5s cubic-bezier(.16,1,.3,1)}
+@keyframes land{0%{transform:translateY(-60px);opacity:0}70%{transform:translateY(4px);opacity:1}100%{transform:translateY(0)}}
+.pan.on .well i{animation:land .8s cubic-bezier(.16,1,.3,1) both}
+@media(prefers-reduced-motion:reduce){.tier.shake>.bed,.pan.on .well i{animation:none}}
+@media(max-width:900px){.ls-head{grid-template-columns:1fr;align-items:start}.lid form{grid-template-columns:1fr 1fr}.lid .plate{grid-column:1/-1;justify-self:start}.lid button{grid-column:1/-1}.lid .links,.lid .msg{grid-column:1/-1}.bed{grid-template-columns:1fr}.held dl{grid-template-columns:repeat(3,1fr)}}
+@media(max-width:560px){.ls-bar nav a[href="#stack"]{display:none}.lid form{grid-template-columns:1fr}.tier>.rim{flex-wrap:wrap}.tier .out{width:100%;order:3}.pan{grid-template-columns:1fr;border-radius:0 0 32px 32px}.pan .well{width:72px;height:72px}}
 `;
-const loginPage = (error = "", notice = "") => page("Sign in", `<header class="landing-bar">
-<div class="landing-brand" aria-label="LiteraSift" role="img">${worker.logoLockup("")}</div><span>Literature screening workspace</span></header>
-<main class="landing-main">
-<section class="landing-story" aria-labelledby="landing-heading">
-<h1 id="landing-heading">Published evidence. <span>Ready for review.</span></h1>
-<p>Monitor the literature, screen safety findings, and follow cases through review in one workspace.</p>
-<figure class="landing-feed"><figcaption>Sample screening workflow</figcaption><ul>
-<li><span>PubMed search</span><span>Citations pulled</span></li>
-<li><span>Article screening</span><span>Ready for review</span></li>
-<li><span>Case handoff</span><span>Assigned to QC</span></li>
-</ul></figure></section>
-<section class="landing-access" aria-labelledby="sign-in-heading">
-<form method="post" action="/login">
-<div><h2 id="sign-in-heading">Sign in</h2><p>Use your LiteraSift account to continue.</p></div>
-${error ? `<p class="err" role="alert">${esc(error)}</p>` : ""}${notice ? `<p class="ok" role="status">${esc(notice)}</p>` : ""}
+const tierHtml = t => `<section class="tier" id="tier-${t.no}" style="--mesh:${mesh(t.pitch)}" aria-labelledby="tier-${t.no}-h">
+<div class="rim"><span class="plate">No. ${t.no} <b>${esc(t.name)}</b></span><span class="out"><span class="sr">Sample week: </span>${esc(t.out)}</span><span class="dot" aria-hidden="true"></span></div>
+<div class="bed"><div><h2 id="tier-${t.no}-h">${esc(t.title)}</h2><p>${esc(t.text)}</p></div>
+<aside class="held" aria-label="Held back at this stage, sample week"><h3>${t.rows ? "Run summary" : "Held back: " + esc(t.held)}<span>${t.rows ? "" : esc(t.heldN)}</span></h3>
+${t.rows ? `<dl>${t.rows.map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join("")}</dl>` : t.items ? `<ul>${t.items.map(([a, b]) => `<li><span>${a}</span><span>${b}</span></li>`).join("")}</ul>` : ""}
+<span class="sample">Sample week · synthetic data</span></aside></div></section>`;
+const loginPage = (error = "", notice = "") => page("Sign in", `<header class="ls-bar ls-wrap">
+<a class="brand" href="/login" aria-label="LiteraSift">${worker.logoLockup("")}</a><nav aria-label="Page"><a href="#stack">How it sifts</a><a href="#lid">Sign in</a></nav></header>
+<main>
+<div class="ls-wrap">
+<div class="ls-head"><h1>Everything PubMed publishes. <em>Sifted to what you must report.</em></h1>
+<p>LiteraSift runs each client's literature searches on schedule and passes every article through screening, QC and medical review. Each stage holds back what should not pass, with a person, a reason and a record.</p></div>
+<div class="lid rim" id="lid"><form method="post" action="/login" aria-labelledby="lid-h">
+<span class="plate" id="lid-h">Team sign-in</span>
 <label>Email<input name="email" type="email" autocomplete="username" required></label>
 <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
-<button type="submit">Sign in</button><small><a href="/forgot">Forgot your password?</a></small>
-</form></section></main>`, { styles:landingStyles, bodyClass:"landing" });
-const forgotPage = (message = "") => page("Reset password", `<form method="post" action="/forgot"><h1>Reset your password</h1><p>Enter your account email and we'll send a reset link.</p>${message ? `<p class="ok" role="status">${esc(message)}</p>` : ""}
-<label>Email<input name="email" type="email" autocomplete="username" required autofocus></label><button>Send reset link</button><small><a href="/login">Back to sign in</a></small></form>`);
-const resetPage = (token, invite, error = "") => page(invite ? "Set your password" : "Choose a new password", `<form method="post" action="/reset"><h1>${invite ? "Welcome to LiteraSift" : "Choose a new password"}</h1><p>${invite ? "Set a password to finish creating your account." : "Pick a new password for your account."} Use at least 12 characters.</p>${error ? `<p class="err" role="alert">${esc(error)}</p>` : ""}
-<input type="hidden" name="token" value="${esc(token)}"><label>New password<input name="password" type="password" autocomplete="new-password" minlength="12" required autofocus></label><label>Confirm password<input name="confirm" type="password" autocomplete="new-password" minlength="12" required></label><button>${invite ? "Create account" : "Save password"}</button></form>`);
-const invalidLink = () => page("Link expired", `<div class="box"><h1>This link has expired</h1><p>Request a new one with "Forgot your password?", or ask a manager to send you another.</p><a href="/forgot">Reset your password</a></div>`);
+<button type="submit">Sign in</button>
+${error ? `<p class="msg err" role="alert">${esc(error)}</p>` : ""}${notice ? `<p class="msg ok" role="status">${esc(notice)}</p>` : ""}
+<div class="links"><a href="/forgot">Forgot your password?</a><span>Accounts are created by invitation from your manager.</span></div>
+</form></div>
+<div class="stack" id="stack">${tiers.map(tierHtml).join("")}
+<section class="pan rim" id="pan" aria-labelledby="pan-h"><div class="well" aria-hidden="true"><i></i></div>
+<div><h2 id="pan-h">The client pack leaves on time.</h2><ul>${pan.map(p => `<li>${esc(p)}</li>`).join("")}</ul>
+<p style="margin-top:14px">The same selection feeds every output, so the counts in the reports match the counts in the workbook.</p></div></section></div>
+<footer class="ls-foot"><span>LiteraSift · literature screening for pharmacovigilance</span><span>Sample figures on this page are synthetic.</span></footer>
+</div></main>
+<script>(()=>{const els=[...document.querySelectorAll(".tier,.pan")];if(!("IntersectionObserver" in window)){els.forEach(t=>t.classList.add("on"));return}
+const io=new IntersectionObserver(es=>es.forEach(x=>{if(x.isIntersecting&&!x.target.classList.contains("on")){x.target.classList.add("on","shake");setTimeout(()=>x.target.classList.remove("shake"),600);io.unobserve(x.target)}}),{rootMargin:"0px 0px -35% 0px"});els.forEach(t=>io.observe(t))})();</script>`, { styles: landingStyles + ".sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}", bodyClass: "landing" });
+const forgotPage = (message = "") => solo("Reset password", `<form method="post" action="/forgot"><div class="sheet"><span class="plate">Password</span><h1>Reset your password</h1><p>Enter your account email and we'll send a reset link.</p>${message ? `<p class="msg ok" role="status">${esc(message)}</p>` : ""}
+<label>Email<input name="email" type="email" autocomplete="username" required autofocus></label><button>Send reset link</button><a href="/login">Back to sign in</a></div></form>`);
+const resetPage = (token, invite, error = "") => solo(invite ? "Set your password" : "Choose a new password", `<form method="post" action="/reset"><div class="sheet"><span class="plate">${invite ? "Invitation" : "Password"}</span><h1>${invite ? "Welcome to LiteraSift" : "Choose a new password"}</h1><p>${invite ? "Set a password to finish creating your account." : "Pick a new password for your account."} Use at least 12 characters.</p>${error ? `<p class="msg err" role="alert">${esc(error)}</p>` : ""}
+<input type="hidden" name="token" value="${esc(token)}"><label>New password<input name="password" type="password" autocomplete="new-password" minlength="12" required autofocus></label><label>Confirm password<input name="confirm" type="password" autocomplete="new-password" minlength="12" required></label><button>${invite ? "Create account" : "Save password"}</button></div></form>`);
+const invalidLink = () => solo("Link expired", `<div class="box"><div class="sheet"><span class="plate">Link</span><h1>This link has expired</h1><p>Request a new one with "Forgot your password?", or ask a manager to send you another.</p><a href="/forgot">Reset your password</a></div></div>`);
 
 const failures = new Map();
 const blocked = (key, limit = 8) => (failures.get(key) || []).filter(t => t > Date.now() - 900000).length >= limit;
@@ -149,6 +234,11 @@ async function sendAccountMail(kind, to, link, inviter) {
 
 async function handler(req, res) {
   const url = new URL(req.url, "http://localhost"), path = url.pathname;
+  if (path.startsWith("/fonts/") && req.method === "GET") {
+    const name = path.slice(7).replace(/\.woff2$/, "");
+    if (!FONT_FILES.has(name)) return send(res, 404, "Not found", { "Content-Type": "text/plain" });
+    return send(res, 200, await readFile(new URL("./fonts/" + name + ".woff2", import.meta.url)), { "Content-Type": "font/woff2", "Cache-Control": "public, max-age=31536000, immutable" });
+  }
   if (path === "/healthz") return send(res, 200, "ok " + await deployedVersion(), { "Content-Type": "text/plain" });
   const ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0].trim();
   const form = async () => new URLSearchParams((await readBody(req, 10000)).toString());
