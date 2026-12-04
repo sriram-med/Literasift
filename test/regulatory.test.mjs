@@ -49,11 +49,12 @@ test("DME list and EU actions (PSUSA, PRAC/CMDh referrals, DHPCs) are read from 
   const made = await t.call(MANAGER, "/api/pader", { action:"create", client:"syn", molecule:"leflunomide", from:"2026-07-01", to:"2026-12-31", repeat:true, meta:{ product:"Leflunomide Tablets", reportStatus:"Annual" } });
   assert.equal(made.status, 200, JSON.stringify(made.body));
   const rep = made.body.report;
-  assert.equal(rep.counts.dme, 1); assert.match(rep.parts.s11.text, /1 is on the EMA Designated Medical Event \(DME\) list \(EMA\/999999\/2026\): Stevens-Johnson syndrome/);
-  assert.match(rep.parts.s21.rows[0][9], /DME/); assert.match(rep.parts.s23.tables.su[0][1], /\[DME\]/);
+  assert.equal(rep.counts.dme, 1); assert.match(rep.parts.soc.fields.text, /One \(01\) event is on the EMA Designated Medical Event \(DME\) list \(EMA\/999999\/2026\): Stevens-Johnson syndrome/);
+  assert.ok(rep.parts.a3.tables.rows.some(r => /Stevens-Johnson syndrome \[DME\]/.test(r[1])));
   assert.deepEqual(rep.euActions.map(a => [a.kind, a.date]), [["referral", "2026-09-20"], ["psusa", "2026-09-15"], ["dhpc", "2026-10-01"]].sort((a, b) => a[1].localeCompare(b[1]) || a[0].localeCompare(b[0])), "only leflunomide actions in the period");
-  assert.match(rep.parts.s3.text, /3 EU regulatory actions concerning the active substance were published/);
-  assert.equal(rep.parts.s3.rows.length, 3); assert.match(rep.parts.s3.rows.find(x => /107i/.test(x[1]))[1], /CMDh position 09\/20\/2026/);
+  assert.match(rep.parts.actions.fields.foreign, /Three \(03\) foreign safety-related actions concerning the active substance were published/);
+  assert.match(rep.parts.actions.fields.newinfo, /Direct Healthcare Professional Communication/);
+  assert.equal(rep.parts.actions.tables.eu.length, 3); assert.match(rep.parts.actions.tables.eu.find(x => /107i/.test(x[1]))[1], /CMDh position 09\/20\/2026/);
 
   // a schedule was saved; when its period ends the next draft is made automatically and managers are told
   list = (await t.call(MANAGER, "/api/pader", { action:"list" })).body;

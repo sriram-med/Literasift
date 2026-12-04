@@ -4780,9 +4780,8 @@ async function paderAutomation(env) {
   const ctx = { dme:await loadDme(env), eu:await loadEuActions(env) }; let made = 0;
   for (const sc of due) {
     if ((state.paderReports || []).some(r => r.scheduleId === sc.id && r.from === sc.next.from && r.to === sc.next.to)) { await write(env, d => { const x = (d.paderSchedules || []).find(y => y.id === sc.id); if (x) x.next = nextPaderPeriod(sc.next.from, sc.next.to, sc.status); }); continue; }
-    const rep = { id:crypto.randomUUID(), engine:"pader-form-1", client:sc.client, clientName:sc.clientName, molecule:sc.molecule, from:sc.next.from, to:sc.next.to, createdAt:new Date().toISOString(), by:"system", auto:true, scheduleId:sc.id,
-      meta:{ ...sc.meta, reportStatus:sc.status, reportDate:today, ordinal:String((parseInt(sc.meta.ordinal, 10) || 1) + (state.paderReports || []).filter(r => r.scheduleId === sc.id).length) + "th" }, parts:{} };
-    rep.meta.ordinal = rep.meta.ordinal.replace(/^(\d*1)th$/, (m0, n) => n.endsWith("11") ? n + "th" : n + "st").replace(/^(\d*2)th$/, (m0, n) => n.endsWith("12") ? n + "th" : n + "nd").replace(/^(\d*3)th$/, (m0, n) => n.endsWith("13") ? n + "th" : n + "rd");
+    const rep = { id:crypto.randomUUID(), engine:PADER_ENGINE2, client:sc.client, clientName:sc.clientName, molecule:sc.molecule, from:sc.next.from, to:sc.next.to, createdAt:new Date().toISOString(), by:"system", auto:true, scheduleId:sc.id,
+      meta:{ ...paderMetaDefaults(state, sc), ...sc.meta, reportStatus:sc.status, reportDate:today, ordinal:String((parseInt(sc.meta.ordinal, 10) || 1) + (state.paderReports || []).filter(r => r.scheduleId === sc.id).length) }, parts:{} };
     paderFill(state, rep, new Set(), ctx);
     await write(env, d => { d.paderReports = [rep, ...(d.paderReports || [])].slice(0, 80); const x = (d.paderSchedules || []).find(y => y.id === sc.id); if (x) x.next = nextPaderPeriod(sc.next.from, sc.next.to, sc.status);
       for (const m of d.profiles || []) if (m.role === "manager" && m.active) pushNote(d, m.email, { kind:"work", title:"PADER draft ready: " + (rep.meta.product || rep.molecule || "product"), text:rep.from + " to " + rep.to + " · " + rep.counts.cases + " cases · due to FDA " + paderDue(rep.to, rep.meta.reportStatus) }); });
@@ -4791,95 +4790,8 @@ async function paderAutomation(env) {
   }
   return made;
 }
-// ---- PADER (Periodic Adverse Drug Experience Report) in the layout of the company form: cover, contents, 1.1 summary overview, 2 analysis of the
-// 15-day alert reports (initial and follow-up case write-ups), 2.1 line listing, 2.2 cases sent under another application, 2.3 tabulations by System Organ
-// Class (serious/non-serious x unexpected/expected), 3 history of actions taken, 4 index line listing with Table 5, 5 FDA 3500A / E2B acknowledgement numbers.
-// Figures are counted from the cases; every narrative and every table can be edited in the app; AI may draft any narrative and its numbers are checked
-// against the counts; a person approves each part before the report is issued in Word or PDF.
-const PADER_PARTS = [
-  ["cover", "Cover page and report details"], ["s11", "1.1 Summary overview"], ["s2", "2. Analysis of the 15-day alert reports"],
-  ["s21", "2.1 Line listing of the 15-day reports"], ["s22", "2.2 Cases sent as FDA 3500As under another application"], ["s23", "2.3 Summary tabulations by System Organ Class"],
-  ["s3", "3. History of actions taken"], ["s4", "4. Index line listing"], ["s5", "5. FDA 3500A / E2B acknowledgement numbers for non-expedited reactions"]
-];
-const PADER_SOC_TABLES = [["su", "Table 1: Serious, Unexpected Events"], ["se", "Table 2: Serious, Expected Events"], ["nu", "Table 3: Non-serious, Unexpected Events"], ["ne", "Table 4: Non-serious, Expected Events"]];
-const PADER_T5 = ["Spontaneous domestic Serious listed", "Spontaneous domestic Non-serious unlisted", "Spontaneous domestic Non-serious listed"];
-const PADER_21_HEAD = ["Report No", "Country", "Source", "Age/ Sex", "Daily dose", "Treatment duration", "Date of ADR", "Reported event", "PT (MedDRA version)", "Type of event", "Outcome", "Date sent to FDA"];
 const usDate = iso => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso || "")); return m ? m[2] + "/" + m[3] + "/" + m[1] : String(iso || ""); };
 const isDomestic = c => /^(us|usa|united states)/i.test(v(normalizeCase(c.data).patient.country) || v(normalizeCase(c.data).reporter.country) || "");
-const paderMetaDefaults = (state, opts) => ({ product:opts.molecule || "", strength:"", appType:"ANDA", appNumber:"", approvalDate:"", reportStatus:"Annual", ordinal:"1st",
-  reportDate:day(), company:state.settings?.senderOrg || opts.clientName || "", address:"", meddraVersion:state.meddra?.version || "", esgDate:"", watermark:"" });
-// Every count the form states, from the cases of the period; the classification is the case's own (serious, and listed only when confirmed listed).
-function paderFormData(state, list, dme = null) {
-  const norm = c => normalizeCase(c.data), cls = c => caseClass(c), fifteen = list.filter(c => cls(c).serious && cls(c).listedness !== "listed"), other = list.filter(c => !fifteen.includes(c));
-  const events = list.flatMap(c => norm(c).events.filter(e => hasVal(e.verbatim)).map(e => ({ c, e })));
-  const soc = { su:[], se:[], nu:[], ne:[] }, bucket = new Map();
-  for (const { c, e } of events) {
-    const serious = Object.values(e.seriousness || {}).some(Boolean) || cls(c).serious, listed = /^listed|expected/i.test(v(e.listedness) || v(e.expectedness) || "") && !/unlisted|unexpected/i.test(v(e.listedness) || v(e.expectedness) || "");
-    const key = (serious ? "s" : "n") + (listed ? "e" : "u"), row = [key, v(e.soc) || "SOC not coded", v(e.pt) || v(e.verbatim), v(e.meddra_version) || ""].join("\u0000");
-    const r = bucket.get(row) || bucket.set(row, { table:key, soc:v(e.soc) || "SOC not coded", pt:v(e.pt) || v(e.verbatim), version:v(e.meddra_version) || "", dme:isDmeTerm(dme, v(e.pt), v(e.verbatim)), n:0, cases:new Set() }).get(row); r.n++; r.cases.add(c.number);
-  }
-  for (const r of bucket.values()) soc[r.table].push({ soc:r.soc, pt:r.pt + (r.version ? " (" + r.version + ")" : "") + (r.dme ? " [DME]" : ""), n:r.n, cases:[...r.cases] });
-  for (const k of Object.keys(soc)) soc[k].sort((a, b) => a.soc.localeCompare(b.soc) || b.n - a.n || a.pt.localeCompare(b.pt));
-  const dom = other.filter(isDomestic), t5 = [dom.filter(c => cls(c).serious), dom.filter(c => !cls(c).serious && cls(c).listedness !== "listed"), dom.filter(c => !cls(c).serious && cls(c).listedness === "listed")];
-  const sentAt = c => String(c.handoffs?.[0]?.at || "").slice(0, 10);
-  const row21 = c => { const d = norm(c), p = d.products.find(x => x.role === "suspect") || d.products[0] || {}, ev = d.events.filter(e => hasVal(e.verbatim));
-    const dur = hasVal(p.start_date) || hasVal(p.stop_date) ? [usDate(v(p.start_date)) || "?", usDate(v(p.stop_date)) || "ongoing"].join(" to ") : "";
-    return [c.number, v(d.patient.country) || v(d.reporter.country), "Literature" + (c.followUpOf ? " (follow-up)" : ""), [ageText(d.patient), (v(d.patient.sex) || "").slice(0, 1).toUpperCase()].filter(Boolean).join(" / "),
-      [v(p.dose), v(p.frequency)].filter(Boolean).join(" "), dur || v(ev[0]?.time_to_onset), usDate(v(ev[0]?.onset_date)), ev.map(e => v(e.verbatim)).join("; "),
-      ev.map(e => (v(e.pt) || v(e.verbatim)) + (v(e.meddra_version) ? " (" + v(e.meddra_version) + ")" : "")).join("; "),
-      "Serious, unlisted" + (ev.some(e => e.seriousness?.death) ? " (death)" : "") + (ev.some(e => isDmeTerm(dme, v(e.pt), v(e.verbatim))) ? "; DME" : ""), ev.map(e => v(e.outcome)).filter(Boolean).join("; "), usDate(sentAt(c))]; };
-  const dmeEvents = events.filter(({ e }) => isDmeTerm(dme, v(e.pt), v(e.verbatim)));
-  return { fifteen, other, events, soc, t5, dom, dmeEvents, dmeTerms:uniq(dmeEvents.map(({ e }) => v(e.pt) || v(e.verbatim))),
-    initial:fifteen.filter(c => !c.followUpOf), followup:fifteen.filter(c => c.followUpOf),
-    rows21:fifteen.map(row21), ack:dom.map(c => [c.number, usDate(sentAt(c))]) };
-}
-function paderFormText(part, rep, f) {
-  const m = rep.meta, P = usDate(rep.from), Q = usDate(rep.to), co = m.company || "the company", app = (m.appType || "ANDA") + " Number " + (m.appNumber || "______");
-  if (part === "s11") return "This report is the " + (m.ordinal || "1st") + " " + (m.reportStatus || "Annual") + " Periodic Adverse Drug Experience Report (PADER) for " + (m.product || "______") + " which was approved under " + app + " as " + (m.strength || "______") + " on " + (usDate(m.approvalDate) || "______") + ". This report summarizes the safety data received by " + co + " from " + P + " to " + Q + ".\n\n" +
-    "For tabulation by System Organ Class of all events coded as per MedDRA Version " + (m.meddraVersion || "___") + ", see the tables in section 2.3 titled \"Summary Tabulations by Body System (System Organ Class) of 15-Day and non-15-day reports\".\n\n" +
-    "This PADER report includes " + rep.counts.cases + " total number of cases and " + rep.counts.events + " total number of events: " + rep.counts.fifteen + " 15-day reports (serious unlisted from all sources) submitted and " + rep.counts.other + " non-15-day reports (domestic spontaneous, serious listed, non-serious unlisted and listed) received during this period.\n\n" +
-    "15 Day Alert Reports: " + rep.counts.fifteen + " serious unlisted initial and follow-up case report" + (rep.counts.fifteen === 1 ? "" : "s") + " from all sources submitted to the FDA as 15-day alert reports.\n\n" +
-    (rep.counts.dme ? "Of the " + rep.counts.events + " events, " + rep.counts.dme + " " + (rep.counts.dme === 1 ? "is" : "are") + " on the EMA Designated Medical Event (DME) list" + (rep.dmeVersion ? " (" + rep.dmeVersion + ")" : "") + ": " + (f.dmeTerms || []).join(", ") + ".\n\n" : "No event in this period is on the EMA Designated Medical Event (DME) list" + (rep.dmeVersion ? " (" + rep.dmeVersion + ")" : "") + ".\n\n") +
-    "Non-15 Day reports: " + rep.counts.other + " non-15-day alert report" + (rep.counts.other === 1 ? "" : "s") + " (serious listed, non-serious unlisted and listed) whether initial or follow-up from sources domestic spontaneous.";
-  if (part === "s2") return "During this period from " + P + " to " + Q + ", " + co + " had submitted " + rep.counts.fifteen + " serious unlisted case report" + (rep.counts.fifteen === 1 ? "" : "s") + ". These reviews were divided into a) initial case reports " + rep.counts.initial + (rep.counts.followup ? " and b) follow-up case reports " + rep.counts.followup : "") + ".";
-  if (part === "s22") return "During the reporting period of this PADER, where product " + (m.product || "XXXX") + " (" + (m.appType || "ANDA") + ": " + (m.appNumber || "xxxxx") + ") was one of the suspect drugs but the cases were submitted for another " + co + " or its subsidiary application number suspect drug, the application number of the primary suspect drug along with the manufacturer control numbers are mentioned below.";
-  if (part === "s23") return "Summary of PTs describing different event reactions with product " + (m.product || "______") + " is presented below.";
-  if (part === "s3") { const eu = rep.euActions || [];
-    return "During this reporting period from " + P + " to " + Q + ", " + co + " has not received any adverse drug experiences which relate to the product labeling changes or studies initiated or any other communications. " +
-      (eu.length ? eu.length + " EU regulatory action" + (eu.length === 1 ? " concerning the active substance was" : "s concerning the active substance were") + " published by the European Medicines Agency for PRAC and the CMDh during the period (PSUSA outcomes, referrals and Direct Healthcare Professional Communications); they are listed below for assessment of their relevance to the US labeling."
-        : "No EU regulatory action (PSUSA outcome, PRAC/CMDh referral or Direct Healthcare Professional Communication) concerning the active substance was published by the European Medicines Agency during the period" + (rep.euCheckedAt ? " (checked " + usDate(rep.euCheckedAt) + ")" : "") + "."); }
-  if (part === "s3c") return "No new safety concern was identified for " + (m.product || "the product") + " during the reporting period.";
-  if (part === "s4") return "Information from the FDA Form 3500As included in this report is contained in this section. \"" + rep.counts.t5total + " Non-15 Day reports (domestic spontaneous serious listed, non-serious listed and non-serious unlisted)\" were received by " + co + " and included during the period from " + P + " to " + Q + ".";
-  if (part === "s5") return "During the reporting period from " + P + " to " + Q + ", there were " + rep.counts.t5total + " ADE report" + (rep.counts.t5total === 1 ? "" : "s") + " received from US that did not meet the criteria for reporting to FDA as 15-day alerts as per 21 CFR 314.80. " + co + " successfully submitted these non-15-day ICSRs electronically to the FDA via ESG on " + (m.esgDate ? usDate(m.esgDate) : "DD-MMM-YYYY") + ".";
-  return "";
-}
-// Builds the parts from the cases. "keep" holds parts a person has already edited; those are left as they are.
-function paderFill(state, rep, keep = new Set(), ctx = {}) {
-  const list = paderCases(state, { client:rep.client, molecule:rep.molecule, from:rep.from, to:rep.to }), f = paderFormData(state, list, ctx.dme);
-  if (ctx.dme) rep.dmeVersion = ctx.dme.version || "EMA DME list";
-  if (ctx.eu) { const w = state.watches.find(x => String(x.molecule || "").toLowerCase() === String(rep.molecule || "").toLowerCase()), names = [rep.molecule, ...(w?.names || []), String(rep.meta?.product || "").split(/[\s,]+/)[0]];
-    rep.euActions = euActionsFor(ctx.eu, names, rep.from, rep.to); rep.euCheckedAt = Object.values(ctx.eu.fetchedAt || {}).sort().pop() || ""; }
-  rep.counts = { dme:f.dmeEvents.length, cases:list.length, events:f.events.length, fifteen:f.fifteen.length, other:f.other.length, initial:f.initial.length, followup:f.followup.length, t5:f.t5.map(x => x.length), t5total:f.t5.reduce((n, x) => n + x.length, 0),
-    soc:Object.fromEntries(Object.entries(f.soc).map(([k, rows]) => [k, rows.reduce((n, r) => n + r.n, 0)])) };
-  const blank = () => ({ review:{ status:"pending" }, source:"rules" }), p = rep.parts ||= {};
-  for (const [k] of PADER_PARTS) p[k] ||= blank();
-  const set = (k, fn) => { if (!keep.has(k)) { Object.assign(p[k], fn(), { source:"rules", review:{ status:"pending" } }); } };
-  set("s11", () => ({ text:paderFormText("s11", rep, f) }));
-  set("s2", () => ({ text:paderFormText("s2", rep, f), cases:[...f.initial.map(c => ({ caseNo:c.number, kind:"initial", narrative:c.data?.narrative?.text || buildNarrative(c).text, discussion:"" })), ...f.followup.map(c => ({ caseNo:c.number, kind:"follow-up", narrative:c.data?.narrative?.text || buildNarrative(c).text, discussion:"" }))] }));
-  set("s21", () => ({ rows:f.rows21 }));
-  set("s22", () => ({ text:paderFormText("s22", rep, f), rows:p.s22.rows || [] }));
-  set("s23", () => ({ text:paderFormText("s23", rep, f), tables:Object.fromEntries(Object.entries(f.soc).map(([k, rows]) => [k, rows.map(r => [r.soc, r.pt, String(r.n)])])) }));
-  set("s3", () => ({ text:paderFormText("s3", rep, f), conclusion:paderFormText("s3c", rep, f), rows:(rep.euActions || []).map(euActionRow) }));
-  set("s4", () => ({ text:paderFormText("s4", rep, f), rows:PADER_T5.map((label, i) => [label, String(f.t5[i].length)]) }));
-  set("s5", () => ({ text:paderFormText("s5", rep, f), rows:f.ack }));
-  rep.caseVersions = list.map(c => c.number + "@" + (c.editRevision || c.updatedAt || ""));
-  return rep;
-}
-// The numbers a narrative may state: the counts, the dates and identifiers of the report details, and (for a case write-up) the case's own values.
-function paderAllowed(rep, extra = "") {
-  const m = rep.meta || {}, src = [JSON.stringify(rep.counts || {}), rep.from, rep.to, usDate(rep.from), usDate(rep.to), m.appNumber, m.strength, m.approvalDate, usDate(m.approvalDate), m.meddraVersion, m.reportDate, usDate(m.reportDate), m.esgDate, usDate(m.esgDate), m.ordinal, "15 314.80 3500 3500A 2.3 1.5 21", extra].join(" ");
-  return new Set(paderNumbers(src));
-}
 // Dates count as one token (2026-12-31 or 12/31/2026), so the parts of a date cannot pass for a count.
 const paderNumbers = text => [...String(text).matchAll(/\d{4}-\d{2}-\d{2}|\d{1,2}\/\d{1,2}\/\d{4}|\d+(?:[.,]\d+)*/g)].map(x => x[0].replace(/,/g, ""));
 const paderUnsupported = (text, allowed) => uniq(paderNumbers(text).filter(x => !allowed.has(x)));
@@ -4930,142 +4842,390 @@ function paderGrounding(text, ev) {
   const unsupported = uniq([...String(text).matchAll(/\d+(?:[.,]\d+)*/g)].map(m => m[0].replace(/,/g, "")).filter(x => !allowed.has(x)));
   return { ok:!unsupported.length, unsupported };
 }
-// The report as a list of blocks, shared by the Word and PDF writers so both follow the form exactly.
+// ---- PADER on the FDA ANDA template (21 CFR 314.80(c)(2)): cover with the report details, contents, Overview of Adverse Drug Experiences, Narrative Summary and
+// Analysis (15-day alert reports by source, SOC tabulations, non-most suspect drug reports, narrative summary and clinical significance of every 15-day report,
+// cases with fatal outcome), Actions Taken Since Last Report (labeling, studies, foreign actions, new safety information), non-expedited ICSRs submitted to
+// FDA-ESG, Conclusion, and Appendices 1-6 (overview tables, 15-day line listing, SOC x PT tabulation by source/seriousness/labeledness, non-most suspect drug
+// reports, index listing of serious labeled and non-serious reports, U.S. labeling). Every count and table comes from the cases; every text is editable and can
+// be drafted by AI (numbers checked); a person approves every part; Word and PDF follow the template.
+const PADER_ENGINE2 = "pader-fda-2";
+const PADER_SPEC = [
+  { key:"cover", title:"Cover page and report details", meta:true },
+  { key:"overview", title:"Overview of adverse drug experiences", fields:[["text", "Overview"]] },
+  { key:"n15", title:"Narrative: 15-day alert reports", fields:[["text", "15-day alert reports"]] },
+  { key:"soc", title:"Narrative: summary tabulations by SOC", fields:[["text", "Summary tabulations of ADE terms by SOC"]] },
+  { key:"nms", title:"Narrative: non-most suspect drug reports", fields:[["text", "Non-most suspect drug reports"]] },
+  { key:"clin", title:"Narrative summary and clinical significance", fields:[["intro", "Introduction"], ["fatal", "Cases with fatal outcome"], ["count", "15-day alert reports"]], reports:true },
+  { key:"actions", title:"Actions taken since last report", fields:[["labeling", "Labeling changes"], ["studies", "Investigational studies"], ["foreign", "Foreign actions"], ["newinfo", "New safety information"]], tables:[["eu", "Foreign actions published in the EU (EMA, PRAC, CMDh)", ["Date", "Type", "Procedure", "Outcome", "Source"]]] },
+  { key:"esg", title:"Non-expedited ICSRs submitted to FDA-ESG", fields:[["text", "Text"]], tables:[["rows", "Non-expedited ICSRs", ["Manufacturer's Report ID", "Adverse Experience (PT)", "Submission Date"]]] },
+  { key:"conclusion", title:"Conclusion", fields:[["text", "Conclusion"]] },
+  { key:"a1", title:"Appendix 1: Overview of adverse drug experiences", fields:[["text", "Text"]], tables:[["byType", "By report type", ["Case", "15-Day Cases", "Serious Labeled", "Non-Serious Labeled", "Non-Serious Unlabeled"]], ["bySource", "Geographic source", ["Case", "15-Day Cases", "Serious Labeled", "Non-Serious Labeled", "Non-Serious Unlabeled"]]] },
+  { key:"a2", title:"Appendix 2: Line listing of 15-day alert reports", fields:[["text", "Text"]], tables:[["rows", "15-day alert reports", ["Source", "Manufacturer's Report ID", "Adverse Experience (PT)", "Submission Date"]]] },
+  { key:"a3", title:"Appendix 3: Summary tabulations of ADE terms by SOC", fields:[["text", "Text"]], tables:[["rows", "SOC x PT", ["SOC", "ADR Term", "Spont. S-U", "Spont. S-L", "Spont. NS-U", "Spont. NS-L", "Study S-U", "Study S-L", "Study NS-U", "Study NS-L", "Lit. S-U", "Lit. S-L", "Lit. NS-U", "Lit. NS-L"]]] },
+  { key:"a4", title:"Appendix 4: Non-most suspect drug reports", fields:[["text", "Text"]], tables:[["rows", "Non-most suspect drug reports", ["Manufacturer's Report ID", "Adverse Experience (PT)", "Serious", "Labeled", "Date Received"]]] },
+  { key:"a5", title:"Appendix 5: Index listing of serious labeled and non-serious reports", fields:[["text", "Text"]], tables:[["rows", "Index listing", ["Manufacturer's Report ID", "Date Received", "Adverse Experience (PT)", "Serious", "Labeled", "Source"]]] },
+  { key:"a6", title:"Appendix 6: U.S. labeling", fields:[["text", "U.S. labeling"]] }
+];
+const PADER_PARTS = PADER_SPEC.map(s => [s.key, s.title]);
+const MONS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const dmy = iso => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso || "")); return m ? m[3] + " " + MONS[+m[2] - 1] + " " + m[1] : String(iso || ""); };
+const NUMW = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty"];
+const nw = n => (NUMW[n] || String(n)) + " (" + (n === 0 ? "0" : String(n).padStart(2, "0")) + ")";
+const pad2 = n => n === 0 ? "0" : String(n).padStart(2, "0");
+const ordWord = n => { const k = Number(n) || 1, s = k % 100 >= 11 && k % 100 <= 13 ? "th" : ["th", "st", "nd", "rd"][k % 10] || "th"; return k + s; };
+const joinAnd = list => { const l = list.filter(Boolean); return l.length <= 1 ? (l[0] || "") : l.slice(0, -1).join(", ") + " and " + l[l.length - 1]; };
+const paderMetaDefaults = (state, opts) => ({ product:opts.molecule ? opts.molecule.replace(/^\w/, c => c.toUpperCase()) : "", strength:"", appType:"ANDA", appNumber:"", indication:"", approvalDate:"", reportStatus:"Annual", ordinal:"1",
+  reportDate:day(), company:state.settings?.senderOrg || opts.clientName || "", address:"", meddraVersion:state.meddra?.version || "", esgDate:"", rsi:"the current U.S. prescribing information",
+  confidentiality:"", logo:"" });
+const paderConfidential = m => String(m.confidentiality || "").trim() || "This Periodic Adverse Drug Experience Report is a confidential document for the sole information and use by the regulatory authorities. It may not be forwarded, reproduced, disclosed or otherwise used without prior written permission from " + (m.company || "the company") + ", or its affiliates.";
+const productLine = m => (m.product || "Product") + (m.strength && !String(m.product || "").includes(m.strength) ? ", " + m.strength : "");
+// One row per case: source (spontaneous / study / literature), domestic or foreign, initial or follow-up, serious, labeled, 15-day, and whether the product is the most suspect drug.
+function paderCaseFacts(state, c, molecule) {
+  const d = normalizeCase(c.data), k = caseClass(c), mol = String(molecule || "").toLowerCase(), prod = mol ? d.products.find(p => String(v(p.name)).toLowerCase().includes(mol)) : d.products.find(p => p.role === "suspect");
+  const src = /study|trial/i.test(c.data?.report_type || c.reportType || "") ? "Study" : d.source_type === "social" ? "Spontaneous" : "Literature";
+  return { c, d, k, src, domestic:isDomestic(c), followUp:Boolean(c.followUpOf), serious:k.serious, labeled:k.listedness === "listed", fifteen:k.serious && k.listedness !== "listed", mostSuspect:!prod || prod.role === "suspect",
+    events:d.events.filter(e => hasVal(e.verbatim)), fatal:d.events.some(e => e.seriousness?.death) || /fatal|died|death/i.test(d.events.map(e => v(e.outcome)).join(" ")), sent:String(c.handoffs?.[0]?.at || "").slice(0, 10), received:paderDate(c) };
+}
+const ptOf = e => v(e.pt) || v(e.verbatim);
+const paderWho = p => { const desc = [v(p.age) ? v(p.age) + "-year-old" : "", (v(p.sex) || "").toLowerCase()].filter(Boolean).join(" "); return desc ? (/^(8\d?|11|18)\b|^[aeiou]/i.test(desc) && !/^1\d\d/.test(desc) ? "an " : "a ") + desc + " patient" : "a patient of unreported age and sex"; };
+// The narrative of one 15-day report, in the wording the template uses.
+function paderCaseNarrative(f, molecule) {
+  const { d } = f, p = d.patient, who = paderWho(p);
+  const sus = d.products.filter(x => x.role === "suspect" && hasVal(x.name)), main = sus.find(x => String(v(x.name)).toLowerCase().includes(String(molecule || "").toLowerCase())) || sus[0] || {}, co = sus.filter(x => x !== main), conc = d.products.filter(x => x.role === "concomitant" && hasVal(x.name));
+  const evs = f.events.map(e => v(e.verbatim)), hist = (p.medical_history || []).map(v).filter(Boolean), outcomes = uniq(f.events.map(e => v(e.outcome)).filter(Boolean));
+  const kind = f.src === "Literature" ? "literature" : f.src === "Study" ? "study" : "spontaneous";
+  return "This " + kind + " case was identified on " + (dmy(v(d.dates?.awareness) || d.receipt_date || f.received) || "an unreported date") + " and it refers to " + who + " who experienced " + (joinAnd(evs) || "the reported events") + " while receiving " + (v(main.name) || molecule || "the suspect drug") + (hasVal(main.indication) ? " for " + v(main.indication) : "") + ". " +
+    (hist.length ? "The patient's medical history included " + joinAnd(hist) + ". " : "The patient's medical history was not reported. ") +
+    (conc.length ? "Concomitant medications included " + joinAnd(conc.map(x => v(x.name))) + ". " : "") + (co.length ? "Co-suspect drugs included " + joinAnd(co.map(x => v(x.name) + (hasVal(x.indication) ? " for " + v(x.indication) : ""))) + ". " : conc.length ? "" : "Concomitant and co-suspect drugs were not reported. ") +
+    (hasVal(main.action_taken) ? "The action taken with the suspect drug was " + v(main.action_taken).toLowerCase() + " for " + (evs.length > 1 ? "all the events" : "the event") + ". " : "The action taken with the suspect drug was not reported. ") +
+    (outcomes.length === 1 ? "The outcome of " + (evs.length > 1 ? "all the events" : "the event") + " was " + outcomes[0].toLowerCase() + ". " : outcomes.length ? "The outcomes of the events were " + joinAnd(f.events.filter(e => hasVal(e.outcome)).map(e => v(e.outcome).toLowerCase() + " for " + v(e.verbatim))) + ". " : "The outcome of the events was unknown. ") +
+    (hasVal(main.dechallenge) ? "De-challenge: " + v(main.dechallenge).replace(/\.$/, "") + ". " : "") + (hasVal(main.rechallenge) ? "Re-challenge: " + v(main.rechallenge).replace(/\.$/, "") + ". " : (!hasVal(main.dechallenge) ? "Hence, de-challenge and re-challenge were not applicable for all the events. " : "")) +
+    "The case outcome was " + (outcomes.find(o => /fatal|death/i.test(o)) || outcomes.find(o => /not recovered/i.test(o)) || outcomes.find(o => /recovering/i.test(o)) || outcomes[0] || "unknown").toLowerCase() + " at the time of this report.";
+}
+function paderClinicalSignificance(f, molecule, rsi) {
+  const { d } = f, p = d.patient, who = paderWho(p);
+  const sus = d.products.find(x => x.role === "suspect" && String(v(x.name)).toLowerCase().includes(String(molecule || "").toLowerCase())) || d.products.find(x => x.role === "suspect") || {};
+  const name = e => v(e.verbatim) + (v(e.pt) && v(e.pt).toLowerCase() !== v(e.verbatim).toLowerCase() ? " (" + v(e.pt) + ")" : " (" + v(e.verbatim) + ")");
+  const lst = e => /^listed|expected/i.test(v(e.listedness) || v(e.expectedness) || "") && !/unlisted|unexpected/i.test(v(e.listedness) || v(e.expectedness) || ""), ser = e => Object.values(e.seriousness || {}).some(Boolean);
+  const unl = f.events.filter(e => !lst(e)).map(e => v(e.verbatim)), lis = f.events.filter(lst).map(e => v(e.verbatim)), s = f.events.filter(ser).map(e => v(e.verbatim)), ns = f.events.filter(e => !ser(e)).map(e => v(e.verbatim));
+  const caus = new Map(); for (const e of f.events) { const val = v(e.causality_reviewer) || Object.values(e.product_causality || {}).map(x => v(x?.causality_reviewer)).find(Boolean) || ""; (caus.get(val || "not assessed") || caus.set(val || "not assessed", []).get(val || "not assessed")).push(v(e.verbatim)); }
+  const conf = (d.confounders || []).map(x => x.text || x.type || "").filter(Boolean), hist = (p.medical_history || []).map(v).filter(Boolean);
+  if (!f.events.length) return "No event was recorded for this case.";
+  return "This case refers to " + who + " who experienced " + joinAnd(f.events.map(name)) + " while receiving " + (v(sus.name) || molecule || "the suspect drug") + (hasVal(sus.indication) ? " for " + v(sus.indication) : "") + ". " +
+    "We are considering " + (unl.length ? "the event" + (unl.length > 1 ? "s " : " ") + joinAnd(unl) + " as unlisted" : "") + (unl.length && lis.length ? " and " : "") + (lis.length ? "the event" + (lis.length > 1 ? "s " : " ") + joinAnd(lis) + " as listed" : "") + " as per " + (rsi || "the RSI") + ". " +
+    (s.length ? "The event" + (s.length > 1 ? "s " : " ") + joinAnd(s) + (s.length > 1 ? " are" : " is") + " considered serious" + (ns.length ? " and " + joinAnd(ns) + " as non-serious" : "") + ". " : "The event" + (ns.length > 1 ? "s are" : " is") + " considered non-serious. ") +
+    [...caus].map(([val, evs]) => "The causality for " + (caus.size === 1 && evs.length > 1 ? "all the events" : joinAnd(evs)) + " was assessed as " + val.toLowerCase() + (/possible|probable|certain|related/i.test(val) ? " based on the temporal relationship and the case details" : "")).join("; ") + ". " +
+    (conf.length ? "However, " + joinAnd(conf) + " could be confounding factors. " : hist.length ? "However, underlying conditions such as " + joinAnd(hist.slice(0, 4)) + " could be confounding factors. " : "") +
+    "The event" + (f.events.length > 1 ? "s " : " ") + joinAnd(f.events.map(e => v(e.verbatim))) + " will be further evaluated through routine pharmacovigilance activities.";
+}
+function paderStats(state, rep, dme) {
+  const list = paderCases(state, { client:rep.client, molecule:rep.molecule, from:rep.from, to:rep.to }), F = list.map(c => paderCaseFacts(state, c, rep.molecule));
+  const most = F.filter(f => f.mostSuspect), nms = F.filter(f => !f.mostSuspect), fifteen = most.filter(f => f.fifteen).sort((a, b) => a.c.number.localeCompare(b.c.number));
+  const cat = f => f.fifteen ? 0 : f.serious ? 1 : f.labeled ? 2 : 3, count = (set, i) => set.filter(f => cat(f) === i).length;
+  const byType = [["Initial", most.filter(f => !f.followUp)], ["Follow-up", most.filter(f => f.followUp)], ["Total Cases", most]].map(([l, s]) => [l, ...[0, 1, 2, 3].map(i => pad2(count(s, i)))]);
+  const SRC = [["Domestic Spontaneous", "Spontaneous", true], ["Foreign Spontaneous", "Spontaneous", false], ["Domestic Study", "Study", true], ["Foreign Study", "Study", false], ["Domestic Literature", "Literature", true], ["Foreign Literature", "Literature", false]];
+  const bySource = [...SRC.map(([l, src, dom]) => [l, ...[0, 1, 2, 3].map(i => pad2(count(most.filter(f => f.src === src && f.domestic === dom), i)))]), ["Total Cases", ...[0, 1, 2, 3].map(i => pad2(count(most, i)))]];
+  const g15 = ["Domestic Literature", "Domestic Spontaneous", "Foreign Spontaneous", "Foreign Literature", "Domestic Study", "Foreign Study"].map(l => { const [src, dom] = [l.split(" ")[1], l.startsWith("Domestic")]; return [l, fifteen.filter(f => f.src === src && f.domestic === dom)]; });
+  const a2 = fifteen.map(f => [(f.domestic ? "Domestic " : "Foreign ") + f.src, f.c.number, uniq(f.events.map(ptOf)).join("; "), dmy(f.sent)]);
+  const mat = new Map(); for (const f of most) for (const e of f.events) { const soc = v(e.soc) || "SOC not coded", pt = ptOf(e) + (isDmeTerm(dme, v(e.pt), v(e.verbatim)) ? " [DME]" : ""), key = soc + "\u0000" + pt, row = mat.get(key) || mat.set(key, { soc, pt, n:Array(12).fill(0) }).get(key);
+    const anyEv = f.events.some(x => Object.values(x.seriousness || {}).some(Boolean)), ser = Object.values(e.seriousness || {}).some(Boolean) || (f.serious && !anyEv), lv = v(e.listedness) || v(e.expectedness) || "", lab = lv ? /^listed|expected/i.test(lv) && !/unlisted|unexpected/i.test(lv) : f.labeled;
+    row.n[["Spontaneous", "Study", "Literature"].indexOf(f.src) * 4 + (ser ? 0 : 2) + (lab ? 1 : 0)]++; }
+  const a3 = [...mat.values()].sort((a, b) => a.soc.localeCompare(b.soc) || a.pt.localeCompare(b.pt)).map(r => [r.soc, r.pt, ...r.n.map(pad2)]);
+  const nonExp = most.filter(f => !f.fifteen && f.domestic);
+  return { list, F, most, nms, fifteen, byType, bySource, g15, a2, a3, a3events:a3.reduce((n, r) => n + r.slice(2).reduce((m, x) => m + (Number(x) || 0), 0), 0),
+    a4:nms.map(f => [f.c.number, uniq(f.events.map(ptOf)).join("; "), f.serious ? "Yes" : "No", f.labeled ? "Yes" : "No", dmy(f.received)]),
+    a5:nonExp.map(f => [f.c.number, dmy(f.received), uniq(f.events.map(ptOf)).join("; "), f.serious ? "Yes" : "No", f.labeled ? "Yes" : "No", (f.domestic ? "Domestic " : "Foreign ") + f.src]),
+    esg:nonExp.filter(f => f.sent).map(f => [f.c.number, uniq(f.events.map(ptOf)).join("; "), dmy(f.sent)]), fatal:most.filter(f => f.fatal),
+    dmeEvents:most.flatMap(f => f.events.filter(e => isDmeTerm(dme, v(e.pt), v(e.verbatim))).map(e => ptOf(e))) };
+}
+function paderTexts(rep, S) {
+  const m = rep.meta, P = dmy(rep.from), Q = dmy(rep.to), co = m.company || "the company", prod = productLine(m), app = (m.appType || "ANDA") + " " + (m.appNumber || "______"), n = x => nw(x);
+  const t = S.byType, num = (row, col) => Number(row[col]) || 0, init = t[0], fu = t[1], n15 = S.fifteen.length, n15i = S.fifteen.filter(f => !f.followUp).length, n15f = n15 - n15i;
+  const cap = x => x.replace(/^\w/, c => c.toUpperCase()), lines15 = S.g15.filter(([l, set]) => !/Study/.test(l) || set.length).map(([l, set]) => cap(nw(set.length)) + " case report" + (set.length === 1 ? " was" : "s were") + " received from " + l.toLowerCase() + ".").join("\n");
+  const dmeLine = S.dmeEvents.length ? " " + n(S.dmeEvents.length).replace(/^\w/, c => c.toUpperCase()) + " event" + (S.dmeEvents.length === 1 ? " is" : "s are") + " on the EMA Designated Medical Event (DME) list" + (rep.dmeVersion ? " (" + rep.dmeVersion + ")" : "") + ": " + joinAnd(uniq(S.dmeEvents)) + "." : "";
+  const eu = rep.euActions || [];
+  return {
+    overview:{ text:"This is the " + ordWord(m.ordinal) + " " + (m.reportStatus || "Annual") + " Periodic Adverse Drug Experience Report (PADER) for " + prod + ", " + app + ". This report summarizes the safety information received by " + co + " for the period of " + P + " to " + Q + ".\n\n" +
+      "During this reporting period, " + n(num(init, 3)) + " non-serious labeled initial reports, " + n(num(fu, 3)) + " non-serious labeled follow-up reports, " + n(num(init, 4)) + " non-serious unlabeled initial reports, " + n(num(fu, 4)) + " non-serious unlabeled follow-up reports, " + n(num(init, 2)) + " serious labeled initial reports, and " + n(num(fu, 2)) + " serious labeled follow-up reports were received. Index listing is provided in Appendix 5.\n\n" +
+      (n15 ? "There " + (n15 === 1 ? "was " : "were ") + n(n15) + " case report" + (n15 === 1 ? "" : "s") + " received as serious unlabeled adverse drug experiences and submitted as 15-Day alert reports (" + pad2(n15i) + " initial, " + pad2(n15f) + " follow-up) to the FDA during this reporting period. Line Listing is provided in Appendix 2." : "There were zero (0) case reports received as serious unlabeled adverse drug experiences submitted as 15-Day alert reports to the FDA during this reporting period.") + "\n\n" +
+      "The summary count of submitted 15-Day alert reports to the FDA during this reporting period and count of all US domestic, spontaneous serious labeled and non-serious adverse event cases received during this reporting period are provided in Appendix 1.\n\n" +
+      "List of non-expedited ICSRs submitted as XML files to FDA-ESG (Electronic Submissions Gateway) if any are included in this report. " + (S.esg.length ? n(S.esg.length).replace(/^\w/, c => c.toUpperCase()) + " case report" + (S.esg.length === 1 ? " was" : "s were") + " submitted during the reporting period." : "No case reports were submitted during the reporting period.") },
+    n15:{ text:"During this reporting period, there " + (n15 === 1 ? "was " : "were ") + n(n15) + " report" + (n15 === 1 ? "" : "s") + " of adverse drug experiences received. A listing of 15-Day alert reports submitted to the FDA during this reporting period is presented in Appendix 2:\n\n" + lines15 },
+    soc:{ text:"During this reporting period, there " + (S.most.length === 1 ? "was " : "were ") + n(S.most.length) + " report" + (S.most.length === 1 ? "" : "s") + " of adverse drug experiences received. Summary tabulations of adverse experiences received during this reporting period are provided in Appendix 3 by System Organ Class (SOC), and events are reflected in MedDRA Preferred Term (PT)" + (m.meddraVersion ? " version " + m.meddraVersion : "") + "." + dmeLine },
+    nms:{ text:"During this reporting period, there " + (S.nms.length === 1 ? "was " : "were ") + n(S.nms.length) + " report" + (S.nms.length === 1 ? "" : "s") + " of adverse drug experiences received in which " + (m.product || "the product") + " was not the most suspect drug. (Appendix 4)." },
+    clin:{ intro:"This section provides the narrative summaries and discussions of the clinical significance of the serious unlabeled adverse drug experiences submitted as 15-Day alert reports during this reporting period. Presentation of summary and analysis for the submitted cases are organized in alphanumeric order per case ID followed by the adverse event terms in MedDRA PT.\n\nThere " + (n15 === 1 ? "was " : "were ") + n(n15) + " 15-Day alert report" + (n15 === 1 ? "" : "s") + " submitted to the FDA during this reporting period.",
+      fatal:S.fatal.length ? "There " + (S.fatal.length === 1 ? "was " : "were ") + n(S.fatal.length) + " case report" + (S.fatal.length === 1 ? "" : "s") + " with fatal outcome during this reporting period: " + joinAnd(S.fatal.map(f => f.c.number)) + "." : "There were no fatal case reports submitted during this reporting period.",
+      count:"During this reporting period, there " + (n15 === 1 ? "was " : "were ") + n(n15) + " report" + (n15 === 1 ? "" : "s") + " of adverse drug experiences received." },
+    actions:{ labeling:"There were no safety-related labeling changes made during this reporting period.", studies:"There were no investigational studies initiated, on-going or completed during this reporting period.",
+      foreign:eu.length ? n(eu.length).replace(/^\w/, c => c.toUpperCase()) + " foreign safety-related action" + (eu.length === 1 ? " concerning the active substance was" : "s concerning the active substance were") + " published by the European Medicines Agency for PRAC and the CMDh during this reporting period (PSUSA outcomes, referrals and Direct Healthcare Professional Communications). They are listed below and were assessed for their relevance to the U.S. labeling." : "There were no important foreign safety-related actions that occurred during this reporting period" + (rep.euCheckedAt ? " (EU actions published by EMA for PRAC and the CMDh checked on " + dmy(rep.euCheckedAt) + ")" : "") + ".",
+      newinfo:eu.some(x => x.kind === "dhpc") ? "New safety information was communicated in the EU during this reporting period (Direct Healthcare Professional Communication; see Foreign Actions). No new safety information was communicated in the U.S. (e.g. Dear Doctor Letter) during this reporting period." : "No new safety information was communicated (e.g. Dear Doctor Letter) during this reporting period." },
+    esg:{ text:S.esg.length ? "There " + (S.esg.length === 1 ? "was " : "were ") + n(S.esg.length) + " non-expedited ICSR" + (S.esg.length === 1 ? "" : "s") + " submitted as XML files to the FDA-ESG" + (m.esgDate ? " on " + dmy(m.esgDate) : "") + ", listed below." : "There were zero (0) non-expedited ICSRs submitted as XML files to the FDA-ESG." },
+    conclusion:{ text:"Based upon the review of data for the time period covered by this report, the safety profile for " + prod + ", " + app + " remains unchanged and no issues have arisen that would recommend changes to the reference safety information." },
+    a1:{ text:"During this reporting period, there " + (S.most.length === 1 ? "was " : "were ") + n(S.most.length) + " report" + (S.most.length === 1 ? "" : "s") + " of adverse drug experiences received." },
+    a2:{ text:"There " + (n15 === 1 ? "was " : "were ") + n(n15) + " case" + (n15 === 1 ? "" : "s") + " submitted as 15-Day alert reports during this reporting period.\n\n" + S.g15.filter(([l, set]) => !/Study/.test(l) || set.length).map(([l, set]) => "15-Day alert report - " + l + " Reports- " + (set.length ? n(set.length) + " case" + (set.length === 1 ? " was" : "s were") + " found." : "No cases were found.")).join("\n") },
+    a3:{ text:"Spontaneous/authority, study, literature and other reports all serious and non-serious reactions." + (m.meddraVersion ? " MedDRA version " + m.meddraVersion + "." : "") + " U = unlabeled, L = labeled." },
+    a4:{ text:S.nms.length ? "The following " + (S.nms.length === 1 ? "case met" : "cases met") + " the criteria during this reporting period." : "No cases met the criteria during this reporting period." },
+    a5:{ text:S.a5.length ? "There " + (S.a5.length === 1 ? "was " : "were ") + n(S.a5.length) + " case" + (S.a5.length === 1 ? "" : "s") + " received during this reporting period." : "There were zero (0) cases received during this reporting period." },
+    a6:{ text:"The current U.S. labeling (prescribing information) for " + prod + " in effect during the reporting period is provided with this report." }
+  };
+}
+function paderFill(state, rep, keep = new Set(), ctx = {}) {
+  if (ctx.dme) rep.dmeVersion = ctx.dme.version || "EMA DME list";
+  if (ctx.eu) { const w = state.watches.find(x => String(x.molecule || "").toLowerCase() === String(rep.molecule || "").toLowerCase()), names = [rep.molecule, ...(w?.names || []), String(rep.meta?.product || "").split(/[\s,]+/)[0]];
+    rep.euActions = euActionsFor(ctx.eu, names, rep.from, rep.to); rep.euCheckedAt = Object.values(ctx.eu.fetchedAt || {}).sort().pop() || ""; }
+  const S = paderStats(state, rep, ctx.dme), T = paderTexts(rep, S), p = rep.parts ||= {};
+  rep.counts = { cases:S.list.length, mostSuspect:S.most.length, events:S.a3events, fifteen:S.fifteen.length, initial:S.fifteen.filter(f => !f.followUp).length, followup:S.fifteen.filter(f => f.followUp).length, nms:S.nms.length, fatal:S.fatal.length, esg:S.esg.length, index:S.a5.length, dme:S.dmeEvents.length };
+  for (const s of PADER_SPEC) p[s.key] ||= { fields:{}, tables:{}, review:{ status:"pending" }, source:"rules" };
+  const fresh = { overview:{ fields:T.overview }, n15:{ fields:T.n15 }, soc:{ fields:T.soc }, nms:{ fields:T.nms },
+    clin:{ fields:T.clin, reports:S.fifteen.map((f, i) => ({ caseNo:f.c.number, title:(state.articles[f.c.pmid]?.title || "PMID " + f.c.pmid).replace(/\.$/, ""), pmid:f.c.pmid, narrative:paderCaseNarrative(f, rep.molecule), author:String(f.d.reporter_comments || "").trim(), clinical:paderClinicalSignificance(f, rep.molecule, rep.meta.rsi) })) },
+    actions:{ fields:T.actions, tables:{ eu:(rep.euActions || []).map(euActionRow) } }, esg:{ fields:T.esg, tables:{ rows:S.esg } }, conclusion:{ fields:T.conclusion },
+    a1:{ fields:T.a1, tables:{ byType:S.byType, bySource:S.bySource } }, a2:{ fields:T.a2, tables:{ rows:S.a2 } }, a3:{ fields:T.a3, tables:{ rows:S.a3 } }, a4:{ fields:T.a4, tables:{ rows:S.a4 } }, a5:{ fields:T.a5, tables:{ rows:S.a5 } }, a6:{ fields:T.a6 } };
+  for (const [k, val] of Object.entries(fresh)) if (!keep.has(k)) p[k] = { ...p[k], fields:val.fields || {}, tables:val.tables || {}, ...(val.reports ? { reports:val.reports } : {}), source:"rules", review:{ status:"pending" } };
+  rep.caseVersions = S.list.map(c => c.number + "@" + (c.editRevision || c.updatedAt || ""));
+  return rep;
+}
+function paderAllowed(rep, extra = "") {
+  const m = rep.meta || {}, src = [JSON.stringify(rep.counts || {}), JSON.stringify(Object.values(rep.parts || {}).map(p => p.tables || {})), rep.from, rep.to, usDate(rep.from), usDate(rep.to), dmy(rep.from), dmy(rep.to), m.appNumber, m.strength, m.product, m.approvalDate, dmy(m.approvalDate), m.meddraVersion, m.reportDate, dmy(m.reportDate), m.esgDate, dmy(m.esgDate), m.ordinal, ordWord(m.ordinal), "15 314.80 3500 3500A 21 1 2 3 4 5 6", extra].join(" ");
+  return new Set(paderNumbers(src));
+}
+// Times-Roman and Times-Bold advance widths (Adobe metrics, characters 32-255), so PDF text can be justified like the Word file.
+const TIMES_W = [[250,333,408,500,500,833,778,180,333,333,500,564,250,333,250,278,500,500,500,500,500,500,500,500,500,500,278,278,564,564,564,444,921,722,667,667,722,611,556,722,722,333,389,722,611,889,722,722,556,722,667,556,611,722,722,944,722,722,611,333,278,333,469,500,333,444,500,444,500,444,333,500,500,278,278,500,278,778,500,500,500,500,333,389,278,500,500,722,500,500,444,480,200,480,541,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,250,333,500,500,500,500,200,500,333,760,276,500,564,333,760,333,400,564,300,300,333,500,453,250,333,300,310,500,750,750,750,444,722,722,722,722,722,722,889,667,611,611,611,611,333,333,333,333,722,722,722,722,722,722,722,564,722,722,722,722,722,722,556,500,444,444,444,444,444,444,667,444,444,444,444,444,278,278,278,278,500,500,500,500,500,500,500,564,500,500,500,500,500,500,500,500], [250,333,555,500,500,1000,833,278,333,333,500,570,250,333,250,278,500,500,500,500,500,500,500,500,500,500,333,333,570,570,570,500,930,722,667,722,722,667,611,778,778,389,500,778,667,944,722,778,611,778,722,556,667,722,722,1000,722,722,667,333,278,333,581,500,333,500,556,444,556,444,333,500,556,278,333,556,278,833,556,500,556,556,444,389,333,556,500,722,500,500,444,394,220,394,520,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,761,250,333,500,500,500,500,220,500,333,747,300,500,570,333,747,333,400,570,300,300,333,556,540,250,333,300,330,500,750,750,750,500,722,722,722,722,722,722,1000,722,667,667,667,667,389,389,389,389,722,722,778,778,778,778,778,570,778,722,722,722,722,722,611,556,500,500,500,500,500,500,722,444,444,444,444,444,278,278,278,278,500,556,500,500,500,500,500,570,500,556,556,556,556,500,556,500]];
+const timesW = (s, size, bold) => { let u = 0; for (const ch of latin(s)) { const c = ch.charCodeAt(0); u += c >= 32 && c <= 255 ? TIMES_W[bold ? 1 : 0][c - 32] : 500; } return u / 1000 * size; };
+const paderCaps = s => String(s || "").toUpperCase();
+const paderTypeLine = m => (m.reportStatus === "Quarterly" ? "Quarterly" : "Annual") + " PADER";
+// The report as blocks, shared by the Word and PDF writers so both follow the template: headings carry their contents level.
 function paderBlocks(rep) {
-  const m = rep.meta, p = rep.parts, B = [], P = usDate(rep.from) + " to " + usDate(rep.to);
-  const para = (text, o = {}) => String(text || "").split(/\n{2,}/).forEach(t => B.push({ t:"p", text:t.replace(/\n/g, " "), ...o }));
+  const m = rep.meta, p = rep.parts, B = [], F = k => p[k]?.fields || {}, T = (k, t) => p[k]?.tables?.[t] || [];
+  const para = (text, o = {}) => String(text || "").split(/\n+/).map(x => x.trim()).filter(Boolean).forEach(t => B.push({ t:"p", runs:[{ text:t }], ...o }));
+  const H = (level, text, o = {}) => B.push({ t:"h", level, text, ...o });
+  const num = c => /^\s*\d+\s*$/.test(String(c));
+  const grid = (head, rows, widths, o = {}) => B.push({ t:"table", head:[head], rows:rows.map(r => r.map((c, i) => ({ text:String(c ?? ""), center:i > 0 && (o.center || num(c)), b:o.boldTotal && /^Total/i.test(String(r[0])) }))), widths, size:o.size || 10 });
   B.push({ t:"cover" });
-  B.push({ t:"toc" });
-  B.push({ t:"h1", text:"1. NARRATIVE SUMMARY AND ANALYSIS OF INFORMATION IN THE REPORT" }, { t:"h2", text:"1.1 Summary Overview:" });
-  for (const chunk of String(p.s11.text || "").split(/\n{2,}/)) { const mm = /^(15 Day Alert Reports|Non-15 Day reports):\s*/.exec(chunk); if (mm) { B.push({ t:"h3", text:mm[1] + ":" }); para(chunk.slice(mm[0].length)); } else para(chunk); }
-  B.push({ t:"h1", text:"2. Analysis of the 15-Day Alert Reports:" }); para(p.s2.text);
-  for (const kind of ["initial", "follow-up"]) {
-    const list = (p.s2.cases || []).filter(c => c.kind === kind); if (!list.length) continue;
-    B.push({ t:"h3", text:(kind === "initial" ? "Initial" : "Follow-up") + " 15-Day Alert Reports:" });
-    for (const c of list) { B.push({ t:"kv", k:"Mfr No/Case No:", v:c.caseNo }, { t:"kv", k:"Narrative Summary:", v:c.narrative || "________" }, { t:"kv", k:"Clinical Discussion:", v:c.discussion || "________" }); }
+  H(1, "TABLE OF CONTENTS", { brk:true }); B.push({ t:"toc" });
+  H(1, "OVERVIEW OF ADVERSE DRUG EXPERIENCES", { brk:true }); para(F("overview").text);
+  H(1, "NARRATIVE SUMMARY AND ANALYSIS", { brk:true });
+  H(2, "15-DAY ALERT REPORTS"); para(F("n15").text);
+  H(2, "SUMMARY TABULATIONS OF ADE TERMS BY SOC"); para(F("soc").text);
+  H(2, "NON-MOST SUSPECT DRUG REPORTS"); para(F("nms").text);
+  H(2, "NARRATIVE SUMMARY AND CLINICAL SIGNIFICANCE"); para(F("clin").intro);
+  (p.clin?.reports || []).forEach((r, i) => {
+    B.push({ t:"p", runs:[{ text:"Report " + String(i + 1).padStart(2, "0") + ": " + [r.caseNo, r.title].filter(Boolean).join(" - ") + ":", b:true }], keep:true, before:8 });
+    para(r.narrative);
+    if (String(r.author || "").trim()) B.push({ t:"p", runs:[{ text:"Author's Comment: ", b:true }, { text:String(r.author).replace(/\s*\n+\s*/g, " ") }] });
+    if (String(r.clinical || "").trim()) B.push({ t:"p", runs:[{ text:"Clinical Significance: ", b:true }, { text:String(r.clinical).replace(/\s*\n+\s*/g, " ") }] });
+  });
+  H(3, "CASES WITH FATAL OUTCOME"); para(F("clin").fatal);
+  H(3, "15-DAY ALERT REPORTS"); para(F("clin").count);
+  H(1, "ACTIONS TAKEN SINCE LAST REPORT", { brk:true });
+  H(2, "LABELING CHANGES"); para(F("actions").labeling);
+  H(2, "INVESTIGATIONAL STUDIES"); para(F("actions").studies);
+  H(2, "FOREIGN ACTIONS"); para(F("actions").foreign);
+  if (T("actions", "eu").length) grid(["Date", "Type", "Procedure", "Outcome", "Source"], T("actions", "eu"), [0.8, 1.4, 2, 1.3, 1.5], { size:8.5 });
+  H(2, "NEW SAFETY INFORMATION"); para(F("actions").newinfo);
+  H(1, "NON-EXPEDITED ICSRs SUBMITTED AS XML FILES TO FDA-ESG", { brk:true }); para(F("esg").text, { center:!T("esg", "rows").length });
+  if (T("esg", "rows").length) grid(["Manufacturer's Report ID", "Adverse Experience (PT)", "Submission Date"], T("esg", "rows"), [1.4, 2.4, 1.1]);
+  H(1, "CONCLUSION", { brk:true }); para(F("conclusion").text);
+  H(1, "APPENDICES", { brk:true });
+  H(2, "APPENDIX 1: OVERVIEW OF ADVERSE DRUG EXPERIENCES"); para(F("a1").text);
+  const a1head = ["Case", "15-Day Cases", "Serious Labeled", "Non-Serious Labeled", "Non-Serious Unlabeled"];
+  grid(a1head, T("a1", "byType"), [1.2, 1, 1, 1, 1], { boldTotal:true, center:true });
+  B.push({ t:"p", runs:[{ text:"Geographic Source cases in this report" }], size:9.5 });
+  grid(a1head, T("a1", "bySource"), [1.6, 1, 1, 1, 1], { boldTotal:true, center:true });
+  H(2, "APPENDIX 2: LINE LISTING OF 15-DAY ALERT REPORTS", { brk:true }); para(F("a2").text);
+  const a2 = T("a2", "rows"), groups = uniq(a2.map(r => r[0]));
+  for (const g of groups.length ? groups : ["Domestic Literature"]) {
+    B.push({ t:"p", runs:[{ text:"15-Day Alert Reports - " + g + " Reports", b:true }], center:true, rule:true, keep:true });
+    grid(["Manufacturer's Report ID", "Adverse Experience (PT)", "Submission Date"], a2.filter(r => r[0] === g).map(r => r.slice(1)), [1.4, 2.6, 1.1]);
   }
-  B.push({ t:"h2", text:"2.1 Line listing of the 15-day reports submitted during the reporting period:" });
-  B.push({ t:"table", rotate:true, head:PADER_21_HEAD, rows:(p.s21.rows || []).length ? p.s21.rows : [PADER_21_HEAD.map(() => "")], widths:[1.1, 0.9, 0.9, 0.8, 0.8, 1, 0.8, 1.1, 1.1, 0.9, 0.9, 0.9] });
-  B.push({ t:"h2", text:"2.2 Cases sent as FDA 3500As under another ANDA:" }); para(p.s22.text);
-  B.push({ t:"table", head:[(m.appType === "ANDA" ? "ANDA/NDA/NDC/BLA" : m.appType || "ANDA/NDA/NDC/BLA") + " number", "Date of Submission to FDA", "Mfr.Control Number/Case ID/Transmission ID"], rows:(p.s22.rows || []).length ? p.s22.rows : [["None", "", ""]], widths:[1.4, 1, 2.4] });
-  B.push({ t:"h2", text:"2.3 Summary Tabulations by Body System (System Organ Class) of 15-Day and non15-day reports" }); para(p.s23.text);
-  for (const [k, title] of PADER_SOC_TABLES) {
-    const rows = (p.s23.tables?.[k] || []), total = rows.reduce((n, r) => n + (Number(r[2]) || 0), 0);
-    B.push({ t:"h3", text:title + ":" }, { t:"table", head:["SOC", "MedDRA Preferred term (Version)", "Number of events"], rows:[...(rows.length ? rows : [["None reported", "", "0"]]), [{ span:2, text:"Total Number of Events", right:true }, String(total)]], widths:[1.6, 2.3, 1] });
-  }
-  para("For tabulation by System Organ Class of all events, see the tables located in section 2.3 titled \"Tabulations by System Organ Class of 15-Day and non-15-Day reports\".");
-  B.push({ t:"h1", text:"3. HISTORY OF ACTIONS TAKEN" }); para(p.s3.text);
-  if ((p.s3.rows || []).length) B.push({ t:"h3", text:"EU regulatory actions published during the period (EMA, PRAC and CMDh):" }, { t:"table", head:["Date", "Type", "Procedure", "Outcome", "Source"], rows:p.s3.rows, widths:[0.8, 1.5, 1.8, 1.3, 1.6] });
-  B.push({ t:"kv", k:"Conclusion:", v:p.s3.conclusion || "________" });
-  B.push({ t:"h1", text:"4. INDEX LINE LISTING" }); para(p.s4.text); B.push({ t:"h3", text:"Table 5:" }, { t:"table", head:["Report Type", "Number of Reports"], rows:p.s4.rows || [], widths:[3.4, 1] });
-  B.push({ t:"break" }, { t:"h1", text:"5. FDA FORM 3500A Acknowledgement numbers/E2B FORM Acknowledgement numbers FOR NON-EXPEDITED REACTIONS" }); para(p.s5.text); B.push({ t:"p", text:"Details as presented below:" });
-  B.push({ t:"table", head:["Mfr.Control Number/Case ID/Transmission ID", "Date of Submission to FDA"], rows:(p.s5.rows || []).length ? p.s5.rows : [["None", ""]], widths:[2.6, 1.6] });
+  H(2, "APPENDIX 3: SUMMARY TABULATIONS OF ADE TERMS BY SOC"); para(F("a3").text, { size:10 });
+  const a3 = T("a3", "rows"), body = [], cell = (text, o = {}) => ({ text:String(text ?? ""), ...o });
+  let soc = null;
+  for (const r of a3) { if (r[0] !== soc) { soc = r[0]; body.push([cell(soc, { span:13, b:true })]); } body.push([cell(r[1]), ...r.slice(2, 14).map(x => cell(x, { center:true }))]); }
+  const sum = a3.reduce((n, r) => n + r.slice(2, 14).reduce((s, x) => s + (Number(x) || 0), 0), 0);
+  body.push([cell("Total # of AEs", { b:true }), cell(pad2(sum), { span:12, center:true, b:true })], [cell("Total # of Cases", { b:true }), cell(pad2(rep.counts?.mostSuspect ?? 0), { span:12, center:true, b:true })]);
+  B.push({ t:"table", size:7.5, widths:[2.2, ...Array(12).fill(0.55)], rows:body.length > 2 ? body : [[cell("No adverse drug experiences in this period.", { span:13 })], ...body],
+    head:[[cell("SOC", { rowspan:2 }), cell("Spontaneous", { span:4 }), cell("Study", { span:4 }), cell("Literature", { span:4 })],
+      [...Array(3)].flatMap(() => [cell("Serious", { span:2 }), cell("Non-serious", { span:2 })]),
+      [cell("ADR Terms", { left:true }), ...Array(6).fill(0).flatMap(() => [cell("U"), cell("L")])]] });
+  H(2, "APPENDIX 4: NON-MOST SUSPECT DRUG REPORTS"); para(F("a4").text, { center:!T("a4", "rows").length });
+  if (T("a4", "rows").length) grid(["Manufacturer's Report ID", "Adverse Experience (PT)", "Serious", "Labeled", "Date Received"], T("a4", "rows"), [1.4, 2.2, 0.7, 0.7, 1]);
+  H(2, "APPENDIX 5: INDEX LISTING OF SERIOUS LABELED AND NON-SERIOUS REPORTS", { brk:true }); para(F("a5").text, { center:!T("a5", "rows").length });
+  if (T("a5", "rows").length) grid(["Manufacturer's Report ID", "Date Received", "Adverse Experience (PT)", "Serious", "Labeled", "Source"], T("a5", "rows"), [1.3, 0.9, 2, 0.6, 0.6, 1.2], { size:9 });
+  H(2, "APPENDIX 6: U.S. LABELING", { brk:true }); para(F("a6").text);
   return B;
 }
-const paderToc = [["1.", "NARRATIVE SUMMARY AND ANALYSIS OF INFORMATION IN THE REPORT"], ["1.1", "Summary Overview"], ["2.", "Analysis of the 15-Day Alert Reports"], ["2.1", "Line listing of the 15-day reports submitted during the reporting period"],
-  ["2.2", "Cases sent as FDA 3500As under another ANDA"], ["2.3", "Summary Tabulations by Body System (System Organ Class) of 15-Day and non 15-day reports"], ["3.", "HISTORY OF ACTIONS TAKEN"], ["4.", "INDEX LINE LISTING"], ["5.", "FDA FORM 3500A FOR NON-EXPEDITED REACTIONS"]];
-const paderHeaderLeft = m => (m.reportStatus === "Quarterly" ? "Quarterly" : "Annual") + " PADER (" + (m.ordinal || "1st") + ")";
-const paderAppLine = m => (m.appType || "ANDA/NDA/NDC/BLA") + " " + (m.appNumber || "XXXXXX");
-// ---- Word (.docx): A4, Times New Roman 12, running header from page 2, "Page X of Y" footer, tables with the grey-blue header row of the form.
-function paderDocx(rep, { draft = false } = {}) {
-  const m = rep.meta, enc = new TextEncoder(), f = (name, text) => ({ name, data:enc.encode(text) });
+const paderCoverRows = (rep, m) => [[(m.appType || "ANDA") + " Number", m.appNumber || ""], ["Product Name", productLine(m)], ["Indication", m.indication || ""], ["Approval Date", dmy(m.approvalDate)],
+  ["Report Type", paderTypeLine(m)], ["Reporting Period", dmy(rep.from) + " to " + dmy(rep.to)], ["Date of This Report", dmy(m.reportDate)]];
+const paderHeadLines = m => ["CONFIDENTIAL", (m.appType || "ANDA") + "-Periodic Adverse Drug Experience Report (PADER)", productLine(m), "5.3.6- Reports of Post-Marketing Experience"];
+// ---- Word (.docx): US Letter, Times New Roman, the boxed running header (title lines and the company logo and name) and the page number under a grey rule
+// on every page, heading styles that feed a real table of contents (Word updates the page numbers when the file is opened).
+function paderDocx(rep, { draft = false, logo = null, pages = {} } = {}) {
+  const m = rep.meta, enc = new TextEncoder(), f = (name, data) => ({ name, data:typeof data === "string" ? enc.encode(data) : data });
   const x = s => String(s ?? "").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  const r = (text, o = {}) => "<w:r><w:rPr>" + (o.b ? "<w:b/>" : "") + (o.i ? "<w:i/>" : "") + (o.sz ? '<w:sz w:val="' + o.sz + '"/><w:szCs w:val="' + o.sz + '"/>' : "") + (o.color ? '<w:color w:val="' + o.color + '"/>' : "") + '</w:rPr><w:t xml:space="preserve">' + x(text) + "</w:t></w:r>";
-  const P = (runs, o = {}) => '<w:p><w:pPr>' + (o.style ? '<w:pStyle w:val="' + o.style + '"/>' : "") + (o.keep ? "<w:keepNext/>" : "") + (o.brk ? "<w:pageBreakBefore/>" : "") + '<w:spacing w:before="' + (o.before ?? 0) + '" w:after="' + (o.after ?? 120) + '" w:line="' + (o.line ?? 360) + '" w:lineRule="auto"/>' + (o.jc ? '<w:jc w:val="' + o.jc + '"/>' : "") + (o.ind ? '<w:ind w:left="' + o.ind + '"/>' : "") + (o.tabs ? '<w:tabs><w:tab w:val="right" w:leader="dot" w:pos="9020"/></w:tabs>' : "") + "</w:pPr>" + runs + "</w:p>";
-  const cell = (text, o = {}) => '<w:tc><w:tcPr><w:tcW w:w="' + o.w + '" w:type="dxa"/>' + (o.span ? '<w:gridSpan w:val="' + o.span + '"/>' : "") + (o.head ? '<w:shd w:val="clear" w:color="auto" w:fill="ACB9CA"/>' : "") + (o.rot ? '<w:textDirection w:val="btLr"/>' : "") + '<w:vAlign w:val="center"/></w:tcPr>' + P(r(text, { b:false, sz:o.small ? 18 : 22 }), { after:0, line:240, jc:o.right ? "right" : o.head && !o.rot ? "center" : "left" }) + "</w:tc>";
-  const table = blk => { const tw = 9026, total = blk.widths.reduce((a, b) => a + b, 0), ws = blk.widths.map(w => Math.round(w / total * tw)), small = blk.head.length > 6;
-    const border = '<w:tblBorders>' + ["top", "left", "bottom", "right", "insideH", "insideV"].map(s => '<w:' + s + ' w:val="single" w:sz="4" w:space="0" w:color="000000"/>').join("") + "</w:tblBorders>";
-    const head = '<w:tr><w:trPr><w:tblHeader/>' + (blk.rotate ? '<w:trHeight w:val="1500"/>' : "") + "</w:trPr>" + blk.head.map((h, i) => cell(h, { w:ws[i], head:true, rot:blk.rotate, small })).join("") + "</w:tr>";
-    const body = blk.rows.map(row => { let i = 0; return '<w:tr><w:trPr><w:trHeight w:val="560"/></w:trPr>' + row.map(c0 => { const c = typeof c0 === "object" && c0 ? c0 : { text:c0 }, span = c.span || 1, w = ws.slice(i, i + span).reduce((a, b) => a + b, 0); i += span; return cell(c.text, { w, span:span > 1 ? span : 0, right:c.right, small }); }).join("") + "</w:tr>"; }).join("");
-    return '<w:tbl><w:tblPr><w:tblW w:w="' + tw + '" w:type="dxa"/>' + border + '<w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid>' + ws.map(w => '<w:gridCol w:w="' + w + '"/>').join("") + "</w:tblGrid>" + head + body + "</w:tbl>" + P("", { after:120 }); };
-  let body = "";
-  for (const b of paderBlocks(rep)) {
-    if (b.t === "cover") body += P("", { before:1600, after:0 }) + P(r("PERIODIC ADVERSE DRUG EXPERIENCE REPORT", { b:true, sz:36 }), { jc:"center", after:360, line:480 }) + P(r((m.product || "Product Name") + (m.strength ? ", " + m.strength : ", Strength"), { b:true, sz:28 }), { jc:"center", after:60 }) + P(r(paderAppLine(m).replace(/ (\S+)$/, " Number: $1"), { b:true, sz:28 }), { jc:"center", after:480 })
-      + [[(m.appType || "ANDA/NDA/NDC/BLA") + " Approval date: ", usDate(m.approvalDate) || "MM/DD/YYYY"], ["Reporting Period: ", usDate(rep.from) + " to " + usDate(rep.to)], ["Report Status: ", m.reportStatus || "Annual"], ["Date of Report: ", usDate(m.reportDate) || "MM/DD/YYYY"]].map(([k, val]) => P(r(k + val), { ind:1600, after:0 })).join("")
-      + P("", { before:1600, after:0 }) + P(r(m.company || "Company name"), { jc:"center", after:0 }) + P(r("Address: " + (m.address || "")), { jc:"center", after:0 });
-    else if (b.t === "toc") body += P(r("TABLE OF CONTENTS:", { b:true, sz:26 }), { brk:true, after:240 }) + paderToc.map(([n, t]) => P(r(n + "  " + t), { tabs:true, ind:n.includes(".") && n.length > 2 ? 360 : 0, after:60, line:300 })).join("");
-    else if (b.t === "h1") body += P(r(b.text, { b:true, sz:24 }), { before:360, after:160, keep:true, brk:/^1\./.test(b.text) });
-    else if (b.t === "h2") body += P(r(b.text, { b:true }), { before:240, after:120, keep:true });
-    else if (b.t === "h3") body += P(r(b.text, { b:true }), { before:200, after:60, keep:true });
-    else if (b.t === "p") body += P(r(b.text), { jc:"both" });
-    else if (b.t === "kv") body += P(r(b.k + " ", { b:false }) + r(b.v), { jc:"both" });
+  const r = (text, o = {}) => "<w:r><w:rPr>" + (o.b ? "<w:b/><w:bCs/>" : "") + (o.caps ? "<w:smallCaps/>" : "") + (o.u ? '<w:u w:val="single"/>' : "") + (o.sp ? '<w:spacing w:val="' + o.sp + '"/>' : "") + (o.sz ? '<w:sz w:val="' + o.sz + '"/><w:szCs w:val="' + o.sz + '"/>' : "") + (o.color ? '<w:color w:val="' + o.color + '"/>' : "") + '</w:rPr><w:t xml:space="preserve">' + x(text) + "</w:t></w:r>";
+  const P = (runs, o = {}) => "<w:p><w:pPr>" + (o.style ? '<w:pStyle w:val="' + o.style + '"/>' : "") + (o.keep ? "<w:keepNext/>" : "") + (o.brk ? "<w:pageBreakBefore/>" : "") + (o.border ? "<w:pBdr>" + o.border + "</w:pBdr>" : "") + (o.tabs ? '<w:tabs><w:tab w:val="right" w:leader="dot" w:pos="9350"/></w:tabs>' : "") + '<w:spacing w:before="' + (o.before ?? 0) + '" w:after="' + (o.after ?? 160) + '" w:line="' + (o.line ?? 360) + '" w:lineRule="auto"/>' + (o.ind ? '<w:ind w:left="' + o.ind + '"/>' : "") + (o.jc ? '<w:jc w:val="' + o.jc + '"/>' : "") + "</w:pPr>" + runs + "</w:p>";
+  const bd = (side, sz, color = "000000", val = "single") => "<w:" + side + ' w:val="' + val + '" w:sz="' + sz + '" w:space="1" w:color="' + color + '"/>';
+  const CW = 9360, cellXml = (c, w, o) => '<w:tc><w:tcPr><w:tcW w:w="' + w + '" w:type="dxa"/>' + (c.span > 1 ? '<w:gridSpan w:val="' + c.span + '"/>' : "") + (c.vm ? '<w:vMerge w:val="' + c.vm + '"/>' : "") + (o.head ? '<w:shd w:val="clear" w:color="auto" w:fill="BFBFBF"/>' : "") + '<w:vAlign w:val="center"/></w:tcPr>' +
+    P(c.vm === "continue" ? "" : r(c.text, { b:o.head || c.b, sz:Math.round(o.size * 2) }), { after:0, before:0, line:240, jc:o.head && !c.left ? "center" : c.center ? "center" : "left" }) + "</w:tc>";
+  const table = b => {
+    const n = b.widths.length, tot = b.widths.reduce((a, c) => a + c, 0), ws = b.widths.map(w => Math.round(w / tot * CW)), border = "<w:tblBorders>" + ["top", "left", "bottom", "right", "insideH", "insideV"].map(s => bd(s, 4)).join("") + "</w:tblBorders>";
+    const hc = b.head.map(row => row.map(c => typeof c === "object" && c ? c : { text:String(c ?? "") })), occ = hc.map(() => Array(n).fill(null)), starts = new Map();
+    hc.forEach((row, ri) => { let ci = 0; for (const c of row) { while (occ[ri][ci]) ci++; const span = c.span || 1, rs = c.rowspan || 1; for (let k = 0; k < rs; k++) for (let s = 0; s < span; s++) if (occ[ri + k]) occ[ri + k][ci + s] = { c, ri, ci, span, rs }; starts.set(ri + ":" + ci, { c, span, rs }); ci += span; } });
+    const headRows = hc.map((row, ri) => { let out = "", ci = 0;
+      while (ci < n) { const st = starts.get(ri + ":" + ci), cov = occ[ri][ci], w = sp => ws.slice(ci, ci + sp).reduce((a, d) => a + d, 0);
+        if (st) { out += cellXml({ ...st.c, span:st.span, vm:st.rs > 1 ? "restart" : "" }, w(st.span), { head:true, size:b.size }); ci += st.span; }
+        else if (cov && cov.ci === ci) { out += cellXml({ text:"", span:cov.span, vm:"continue" }, w(cov.span), { head:true, size:b.size }); ci += cov.span; }
+        else { out += cellXml({ text:"" }, w(1), { head:true, size:b.size }); ci++; } }
+      return "<w:tr><w:trPr><w:tblHeader/><w:cantSplit/></w:trPr>" + out + "</w:tr>"; });
+    const bodyRows = b.rows.map(row => { let i = 0; return '<w:tr><w:trPr><w:cantSplit/><w:trHeight w:val="400"/></w:trPr>' + row.map(c0 => { const c = typeof c0 === "object" && c0 ? c0 : { text:c0 }, span = c.span || 1, w = ws.slice(i, i + span).reduce((a, d) => a + d, 0); i += span; return cellXml({ ...c, span }, w, { size:b.size }); }).join("") + "</w:tr>"; });
+    return '<w:tbl><w:tblPr><w:tblW w:w="' + CW + '" w:type="dxa"/><w:jc w:val="center"/>' + border + '<w:tblLayout w:type="fixed"/><w:tblCellMar><w:left w:w="80" w:type="dxa"/><w:right w:w="80" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>' + ws.map(w => '<w:gridCol w:w="' + w + '"/>').join("") + "</w:tblGrid>" + headRows.join("") + bodyRows.join("") + "</w:tbl>" + P("", { after:120, line:240 }); };
+  const blocks = paderBlocks(rep), heads = blocks.filter(b => b.t === "h"), tocEntries = [{ level:1, text:"PERIODIC ADVERSE DRUG EXPERIENCE REPORT", page:1 }, ...heads.map(h => ({ level:h.level, text:h.text, page:pages[h.text + "|" + h.level] || "" }))];
+  let body = "", bm = 0;
+  for (const b of blocks) {
+    if (b.t === "cover") {
+      body += P(r("PERIODIC ADVERSE DRUG EXPERIENCE REPORT", { b:true, sp:30 }), { style:"Heading1", border:bd("bottom", 12, "000000", "double"), after:240, jc:"center" });
+      body += '<w:tbl><w:tblPr><w:tblW w:w="' + CW + '" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="2300"/><w:gridCol w:w="7060"/></w:tblGrid>' + paderCoverRows(rep, m).map(([k, val]) =>
+        '<w:tr><w:tc><w:tcPr><w:tcW w:w="2300" w:type="dxa"/></w:tcPr>' + P(r(k, { b:true, caps:true, sz:20 }), { after:300, line:300 }) + '</w:tc><w:tc><w:tcPr><w:tcW w:w="7060" w:type="dxa"/></w:tcPr>' + P(r(val, { b:true, sz:20 }), { after:300, line:300, jc:"both" }) + "</w:tc></w:tr>").join("") + "</w:tbl>";
+      body += P(r("Name And Address Of Company", { b:true, caps:true, sz:20 }), { before:360, after:120 }) + P(r((m.company || "Company") + ",", { b:true, sz:20 }), { after:120 }) + String(m.address || "").split(/\n+/).filter(Boolean).map(l => P(r(l.trim(), { b:true, sz:20 }), { after:120 })).join("");
+      body += '<w:tbl><w:tblPr><w:tblW w:w="' + CW + '" w:type="dxa"/><w:tblBorders>' + ["top", "left", "bottom", "right"].map(s => bd(s, 6)).join("") + '</w:tblBorders><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="' + CW + '"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="' + CW + '" w:type="dxa"/></w:tcPr>' +
+        P(r("CONFIDENTIAL", { b:true, sz:20 }), { jc:"center", before:120, after:120, line:240 }) + P(r(paderConfidential(m), { sz:18 }), { jc:"center", after:120, line:260 }) + "</w:tc></w:tr></w:tbl>" + P("", { before:360 });
+    }
+    else if (b.t === "toc") {
+      const lines = tocEntries.map(e => P('<w:r><w:t xml:space="preserve">' + x(e.text) + '</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>' + x(e.page) + "</w:t></w:r>", { style:"TOC" + e.level, tabs:true, after:e.level === 1 ? 80 : 0, line:240 }));
+      lines[0] = lines[0].replace("</w:pPr>", '</w:pPr><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \\o "1-3" \\h \\z \\u </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>');
+      lines[lines.length - 1] = lines[lines.length - 1].replace(/<\/w:p>$/, '<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>');
+      body += lines.join("") + P("", { border:bd("bottom", 12), after:240 });
+    }
+    else if (b.t === "h") body += P('<w:bookmarkStart w:id="' + (++bm) + '" w:name="_Toc' + bm + '"/>' + r(b.text, { b:true, sp:b.level === 1 ? 30 : 0, sz:b.level === 3 ? 18 : 22 }) + '<w:bookmarkEnd w:id="' + bm + '"/>', { style:"Heading" + b.level, brk:b.brk, keep:true, before:b.level === 1 ? 0 : 280, after:b.level === 3 ? 80 : 200, line:240,
+      border:b.level === 1 ? bd("bottom", 18) : b.level === 2 ? bd("bottom", 6, "8B1A1A") : "", jc:b.level === 3 ? "left" : "center" });
+    else if (b.t === "p") body += P(b.runs.map(z => r(z.text, { b:z.b, sz:b.size ? Math.round(b.size * 2) : 0 })).join(""), { jc:b.center ? "center" : "both", keep:b.keep, before:b.before ? b.before * 20 : 0, border:b.rule ? bd("bottom", 6, "A6A6A6") : "" });
     else if (b.t === "table") body += table(b);
-    else if (b.t === "break") body += P("", { brk:true, after:0 });
   }
-  const tabs = '<w:tabs><w:tab w:val="right" w:pos="9026"/></w:tabs>', hp = (runs, o = {}) => '<w:p><w:pPr>' + tabs + '<w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>' + runs + "</w:p>";
-  const header = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">' + hp(r(paderHeaderLeft(m), { b:true, sz:20 }) + '<w:r><w:tab/></w:r>' + r("Reporting Period: " + usDate(rep.from) + " to " + usDate(rep.to), { sz:20 })) + hp(r((m.product || "Product Name") + (m.strength ? ", " + m.strength : ""), { sz:20 }) + '<w:r><w:tab/></w:r>' + r(paderAppLine(m), { b:true, sz:20 })) + (draft ? hp(r("DRAFT: not every part is approved", { sz:16, color:"B42318" })) : "") + "</w:hdr>";
+  const rels = [], imgXml = logo ? (() => { const ar = logo.w / logo.h, hEmu = Math.round(0.42 * 914400), wEmu = Math.round(Math.min(1.2 * 914400, hEmu * ar)), hh = Math.round(wEmu / ar);
+    rels.push('<Relationship Id="rIdLogo" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/logo.jpeg"/>');
+    return '<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><wp:extent cx="' + wEmu + '" cy="' + hh + '"/><wp:docPr id="1" name="Logo"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="1" name="logo.jpeg"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rIdLogo" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="' + wEmu + '" cy="' + hh + '"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>'; })() : "";
+  const hl = paderHeadLines(m), hp = (runs, o = {}) => P(runs, { after:0, line:240, ...o });
+  const header = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:tbl><w:tblPr><w:tblW w:w="' + CW + '" w:type="dxa"/><w:tblBorders>' + ["top", "left", "bottom", "right", "insideV"].map(s => bd(s, 6)).join("") + '</w:tblBorders><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="7300"/><w:gridCol w:w="2060"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="7300" w:type="dxa"/></w:tcPr>' +
+    hl.map(l => hp(r(l, { sz:18 }))).join("") + '</w:tc><w:tc><w:tcPr><w:tcW w:w="2060" w:type="dxa"/><w:vAlign w:val="bottom"/></w:tcPr>' + (imgXml ? hp(imgXml, { jc:"center" }) : "") + hp(r(paderCaps(m.company || ""), { b:true, sz:18 }), { jc:"center" }) + "</w:tc></w:tr></w:tbl>" +
+    (draft ? hp(r("DRAFT: not every part is approved", { sz:16, color:"B42318" }), { jc:"right" }) : hp("")) + "</w:hdr>";
   const fld = code => '<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ' + code + ' </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>';
-  const footer = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:pPr><w:jc w:val="center"/></w:pPr>' + r("Page ") + fld("PAGE") + r(" of ") + fld("NUMPAGES") + "</w:p></w:ftr>";
-  const styles = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman" w:eastAsia="Times New Roman"/><w:sz w:val="24"/><w:szCs w:val="24"/><w:lang w:val="en-US"/></w:rPr></w:rPrDefault><w:pPrDefault/></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>';
-  const settings = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:titlePg/><w:updateFields w:val="true"/></w:settings>';
-  const sect = '<w:sectPr><w:headerReference w:type="default" r:id="rIdH"/><w:footerReference w:type="default" r:id="rIdF"/><w:footerReference w:type="first" r:id="rIdF"/><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1300" w:left="1440" w:header="720" w:footer="600" w:gutter="0"/><w:titlePg/></w:sectPr>';
-  return zipFiles([
-    f("[Content_Types].xml", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/><Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/><Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/></Types>'),
+  const footer = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">' + P(fld("PAGE"), { border:bd("top", 6, "A6A6A6"), jc:"right", after:0, line:240 }) + "</w:ftr>";
+  const sty = (id, name, rpr, ppr = "") => '<w:style w:type="paragraph" w:styleId="' + id + '"><w:name w:val="' + name + '"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:qFormat/><w:pPr>' + ppr + "</w:pPr><w:rPr>" + rpr + "</w:rPr></w:style>";
+  const styles = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman" w:eastAsia="Times New Roman"/><w:sz w:val="22"/><w:szCs w:val="22"/><w:lang w:val="en-US"/></w:rPr></w:rPrDefault><w:pPrDefault/></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>' +
+    sty("Heading1", "heading 1", "<w:b/>", '<w:outlineLvl w:val="0"/>') + sty("Heading2", "heading 2", "<w:b/>", '<w:outlineLvl w:val="1"/>') + sty("Heading3", "heading 3", '<w:b/><w:sz w:val="18"/>', '<w:outlineLvl w:val="2"/>') +
+    sty("TOC1", "toc 1", '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:sz w:val="16"/>', '<w:spacing w:before="80"/>') + sty("TOC2", "toc 2", '<w:sz w:val="17"/>', '<w:ind w:left="240"/>') + sty("TOC3", "toc 3", '<w:sz w:val="14"/>', '<w:ind w:left="480"/>') + "</w:styles>";
+  const settings = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:updateFields w:val="true"/></w:settings>';
+  const sect = '<w:sectPr><w:headerReference w:type="default" r:id="rIdH"/><w:footerReference w:type="default" r:id="rIdF"/><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="2160" w:right="1440" w:bottom="1440" w:left="1440" w:header="560" w:footer="700" w:gutter="0"/></w:sectPr>';
+  const files = [
+    f("[Content_Types].xml", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="jpeg" ContentType="image/jpeg"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/><Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/><Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/></Types>'),
     f("_rels/.rels", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>'),
     f("word/_rels/document.xml.rels", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdS" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/><Relationship Id="rIdT" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/><Relationship Id="rIdH" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/><Relationship Id="rIdF" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/></Relationships>'),
+    f("word/_rels/header1.xml.rels", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + rels.join("") + "</Relationships>"),
     f("word/styles.xml", styles), f("word/settings.xml", settings), f("word/header1.xml", header), f("word/footer1.xml", footer),
-    f("word/document.xml", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>' + body + sect + "</w:body></w:document>")
-  ]);
+    f("word/document.xml", '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>' + body + sect + "</w:body></w:document>")];
+  if (logo) files.push(f("word/media/logo.jpeg", logo.bytes));
+  return zipFiles(files);
 }
-// ---- PDF: drawn directly (Times), A4, the same blocks, running header from page 2, "Page X of Y" on every page, a diagonal DRAFT mark until every part is approved.
-function paderPdf(rep, { draft = false } = {}) {
-  const m = rep.meta, [W, H] = pdfPage, L = 72, R = W - 72, TOP = H - 108, BOT = 70, pages = [];
-  const tw = (s, size, bold) => textWidth(s, size, bold) * 0.92;
+// ---- PDF: drawn directly in Times on US Letter with the same blocks: boxed running header with the logo, justified text, grey-header tables with merged
+// header cells, the contents with dot leaders and page numbers, page number under a grey rule, a diagonal DRAFT mark until every part is approved.
+function paderPdf(rep, { draft = false, logo = null, pagesOut = null } = {}) {
+  const m = rep.meta, W = 612, H = 792, L = 72, R = W - 72, TOP = H - 112, BOT = 78, pages = [];
+  const tw = timesW;
   const chop = (word, size, bold, width) => { const parts = []; let cur = ""; for (const ch of word) { if (cur && tw(cur + ch, size, bold) > width) { parts.push(cur); cur = ch; } else cur += ch; } if (cur) parts.push(cur); return parts; };
-  const wrapT = (s, size, bold, width) => { const out = []; for (const raw of String(s ?? "").split("\n")) { let line = ""; for (const w0 of latin(raw).split(/\s+/).filter(Boolean)) for (const word of tw(w0, size, bold) > width ? chop(w0, size, bold, width) : [w0]) { const t = line ? line + " " + word : word; if (line && tw(t, size, bold) > width) { out.push(line); line = word; } else line = t; } out.push(line); } return out.length ? out : [""]; };
   let pg, y;
-  const newPage = (cover = false) => { pg = { ops:[], cover }; pages.push(pg); y = cover ? H - 72 : TOP; };
-  const txt = (x, yy, s, size, bold, o = {}) => pg.ops.push("BT /F" + (bold ? 2 : 1) + " " + size + " Tf " + (o.rot ? "0 1 -1 0 " + x.toFixed(2) + " " + yy.toFixed(2) + " Tm" : "1 0 0 1 " + x.toFixed(2) + " " + yy.toFixed(2) + " Tm") + " (" + pdfEscape(s) + ") Tj ET");
+  const newPage = () => { pg = { ops:[] }; pages.push(pg); y = TOP; };
+  const put = (x, yy, s, size, bold, o = {}) => pg.ops.push("BT /F" + (bold ? 2 : 1) + " " + size + " Tf " + (o.tc || 0) + " Tc 1 0 0 1 " + x.toFixed(2) + " " + yy.toFixed(2) + " Tm (" + pdfEscape(s) + ") Tj ET");
   const need = h => { if (y - h < BOT) newPage(); };
-  const lines = (s, size, bold, o = {}) => { const width = (o.right ?? R) - (o.left ?? L); for (const ln of wrapT(s, size, bold, width)) { need(size * 1.6); const x = o.center ? (W - tw(ln, size, bold)) / 2 : (o.left ?? L); txt(x, y - size, ln, size, bold); y -= size * (o.lh ?? 1.65); } };
-  const table = b => {
-    const tot = b.widths.reduce((a, c) => a + c, 0), cw = b.widths.map(w => w / tot * (R - L)), size = b.head.length > 6 ? 7.5 : 10, pad = 4;
-    const drawRow = (cells, head) => {
-      const parts = []; let i = 0;
-      for (const c0 of cells) { const c = typeof c0 === "object" && c0 ? c0 : { text:c0 }, span = c.span || 1, w = cw.slice(i, i + span).reduce((a, d) => a + d, 0); parts.push({ x:L + cw.slice(0, i).reduce((a, d) => a + d, 0), w, c, ls:head && b.rotate ? [String(c.text)] : wrapT(c.text, size, head, w - 2 * pad) }); i += span; }
-      const h = head && b.rotate ? Math.max(70, ...parts.map(p => tw(p.c.text, size, true) + 10)) : Math.max(head ? 22 : 30, ...parts.map(p => p.ls.length * size * 1.25 + 2 * pad));
-      if (y - h < BOT) { newPage(); if (!head) drawRow(b.head, true); }
-      for (const p of parts) {
-        if (head) pg.ops.push("0.675 0.725 0.792 rg " + p.x.toFixed(2) + " " + (y - h).toFixed(2) + " " + p.w.toFixed(2) + " " + h.toFixed(2) + " re f 0 0 0 rg");
-        pg.ops.push("0.6 w " + p.x.toFixed(2) + " " + (y - h).toFixed(2) + " " + p.w.toFixed(2) + " " + h.toFixed(2) + " re S");
-        if (head && b.rotate) txt(p.x + p.w / 2 + size / 3, y - h + 5, p.c.text, size, false, { rot:true });
-        else p.ls.forEach((ln, k) => { const x = p.c.right ? p.x + p.w - pad - tw(ln, size, false) : head ? p.x + (p.w - tw(ln, size, false)) / 2 : p.x + pad; txt(x, y - pad - size - k * size * 1.25 + (head ? -2 : 0), ln, size, false); });
-      }
-      y -= h;
-    };
-    need(60); drawRow(b.head, true); for (const row of b.rows) drawRow(row, false); y -= 14;
+  const rule = (x1, x2, yy, w, gray = 0, color = null) => pg.ops.push((color || (gray + " " + gray + " " + gray)) + " RG " + w + " w " + x1.toFixed(2) + " " + yy.toFixed(2) + " m " + x2.toFixed(2) + " " + yy.toFixed(2) + " l S 0 0 0 RG");
+  // Rich wrapping: words keep their own weight; lines are justified by spreading the gaps, except the last line of a paragraph.
+  const layout = (runs, size, width) => { const words = []; for (const z of runs) for (const w0 of latin(z.text).split(/\s+/).filter(Boolean)) for (const w of tw(w0, size, z.b) > width ? chop(w0, size, z.b, width) : [w0]) words.push({ w, b:Boolean(z.b), wd:tw(w, size, z.b) });
+    const lines = []; let cur = [], cw = 0; const sp = tw(" ", size, false);
+    for (const wd of words) { const add = (cur.length ? sp : 0) + wd.wd; if (cur.length && cw + add > width) { lines.push(cur); cur = [wd]; cw = wd.wd; } else { cur.push(wd); cw += add; } }
+    if (cur.length) lines.push(cur); return lines; };
+  const drawLine = (ln, x0, yy, size, width, align, last) => { const total = ln.reduce((a, w) => a + w.wd, 0), sp = tw(" ", size, false), natural = total + sp * (ln.length - 1);
+    const gap = align === "justify" && !last && ln.length > 1 ? (width - total) / (ln.length - 1) : sp; let x = align === "center" ? x0 + (width - natural) / 2 : align === "right" ? x0 + width - natural : x0;
+    for (const w of ln) { put(x, yy, w.w, size, w.b); x += w.wd + gap; } };
+  const para = (runs, o = {}) => { const size = o.size || 11, lh = size * (o.lh || 1.75), width = R - L, ls = layout(runs, size, width);
+    if (o.keep) need(lh * Math.min(ls.length, 2) + 40); y -= o.before || 0;
+    ls.forEach((ln, i) => { need(lh); drawLine(ln, L, y - size, size, width, o.align || "justify", i === ls.length - 1); y -= lh; }); y -= o.after ?? 8; };
+  const spaced = (text, size, yy, tc) => { const w = tw(text, size, true) + tc * (latin(text).length - 1); put((W - w) / 2, yy, text, size, true, { tc }); };
+  const headingPage = {};
+  const heading = b => {
+    if (b.brk) newPage(); else { y -= b.level === 2 ? 14 : 8; need(b.level === 3 ? 40 : 70); }
+    headingPage[b.text + "|" + b.level] = pages.length;
+    if (b.level === 1) { spaced(b.text, 11, y - 11, 1.2); rule(L, R, y - 17, 1.6); y -= 34; }
+    else if (b.level === 2) { const ls = layout([{ text:b.text, b:true }], 10, R - L - 40); ls.forEach(ln => { drawLine(ln, L, y - 10, 10, R - L, "center", true); y -= 13; }); rule(L, R, y - 1, 0.7, 0, "0.55 0.1 0.1"); y -= 16; }
+    else { put(L, y - 8, b.text, 8, true); y -= 16; }
   };
-  let tocAt = null; const headingPage = {};
-  newPage(true);
+  const table = b => {
+    const n = b.widths.length, tot = b.widths.reduce((a, c) => a + c, 0), cw = b.widths.map(w => w / tot * (R - L)), xs = cw.map((_, i) => L + cw.slice(0, i).reduce((a, d) => a + d, 0)), size = b.size || 10, pad = 4, lh = size * 1.25;
+    const norm = c => typeof c === "object" && c ? c : { text:String(c ?? "") };
+    // header grid with merged cells
+    const occ = b.head.map(() => Array(n).fill(false)), cells = [];
+    b.head.forEach((row, ri) => { let ci = 0; for (const c0 of row) { const c = norm(c0); while (occ[ri][ci]) ci++; const span = c.span || 1, rs = c.rowspan || 1; for (let k = 0; k < rs; k++) for (let s = 0; s < span; s++) if (occ[ri + k]) occ[ri + k][ci + s] = true; cells.push({ c, ri, ci, span, rs }); ci += span; } });
+    const cellW = x => cw.slice(x.ci, x.ci + x.span).reduce((a, d) => a + d, 0);
+    const rowH = b.head.map((_, ri) => Math.max(16, ...cells.filter(x => x.ri === ri && x.rs === 1).map(x => layout([{ text:x.c.text, b:true }], size, cellW(x) - 2 * pad).length * lh + 2 * pad)));
+    const headH = rowH.reduce((a, d) => a + d, 0);
+    const drawHead = () => { cells.forEach(x => { const top = y - rowH.slice(0, x.ri).reduce((a, d) => a + d, 0), h = rowH.slice(x.ri, x.ri + x.rs).reduce((a, d) => a + d, 0), w = cellW(x), x0 = xs[x.ci];
+      pg.ops.push("0.749 0.749 0.749 rg " + x0.toFixed(2) + " " + (top - h).toFixed(2) + " " + w.toFixed(2) + " " + h.toFixed(2) + " re f 0 0 0 rg 0.6 w " + x0.toFixed(2) + " " + (top - h).toFixed(2) + " " + w.toFixed(2) + " " + h.toFixed(2) + " re S");
+      const ls = layout([{ text:x.c.text, b:true }], size, w - 2 * pad), th = ls.length * lh; ls.forEach((ln, k) => drawLine(ln, x0 + pad, top - (h - th) / 2 - size - k * lh + 1, size, w - 2 * pad, x.c.left ? "left" : "center", true)); }); y -= headH; };
+    need(headH + 30); drawHead();
+    for (const row0 of b.rows) {
+      let ci = 0; const parts = row0.map(c0 => { const c = norm(c0), span = c.span || 1, x0 = xs[ci], w = cw.slice(ci, ci + span).reduce((a, d) => a + d, 0); ci += span; return { c, x0, w, ls:layout([{ text:c.text, b:c.b }], size, w - 2 * pad) }; });
+      const h = Math.max(size * 2.2, ...parts.map(p0 => p0.ls.length * lh + 2 * pad));
+      if (y - h < BOT) { newPage(); drawHead(); }
+      for (const p0 of parts) { pg.ops.push("0.6 w " + p0.x0.toFixed(2) + " " + (y - h).toFixed(2) + " " + p0.w.toFixed(2) + " " + h.toFixed(2) + " re S"); const th = p0.ls.length * lh;
+        p0.ls.forEach((ln, k) => drawLine(ln, p0.x0 + pad, y - (h - th) / 2 - size - k * lh + 1, size, p0.w - 2 * pad, p0.c.center ? "center" : "left", true)); }
+      y -= h;
+    }
+    y -= 14;
+  };
+  let tocAt = null;
+  newPage();
   for (const b of paderBlocks(rep)) {
-    if (b.t === "cover") { y = H - 200; lines("PERIODIC ADVERSE DRUG EXPERIENCE", 20, true, { center:true, lh:1.9 }); lines("REPORT", 20, true, { center:true, lh:2.6 });
-      lines((m.product || "Product Name") + (m.strength ? ", " + m.strength : ", Strength"), 16, true, { center:true, lh:1.9 }); lines(paderAppLine(m).replace(/ (\S+)$/, " Number: $1"), 16, true, { center:true, lh:3 });
-      for (const [k, val] of [[(m.appType || "ANDA/NDA/NDC/BLA") + " Approval date: ", usDate(m.approvalDate) || "MM/DD/YYYY"], ["Reporting Period: ", usDate(rep.from) + " to " + usDate(rep.to)], ["Report Status: ", m.reportStatus || "Annual"], ["Date of Report: ", usDate(m.reportDate) || "MM/DD/YYYY"]]) lines(k + val, 12, false, { left:L + 70, lh:1.8 });
-      y -= 90; lines(m.company || "Company name", 12, false, { center:true, lh:1.5 }); lines("Address: " + (m.address || ""), 12, false, { center:true }); }
-    else if (b.t === "toc") { newPage(); lines("TABLE OF CONTENTS:", 13, true, { lh:2.4 }); tocAt = { page:pg, y }; y -= paderToc.length * 22; }
-    else if (b.t === "h1") { if (/^1\./.test(b.text)) newPage(); else { y -= 6; need(60); } headingPage[b.text.split(" ")[0]] = pages.length; lines(b.text, 12, true, { lh:1.9 }); }
-    else if (b.t === "h2") { y -= 4; need(50); headingPage[b.text.split(" ")[0]] ??= pages.length; lines(b.text, 11.5, true, { lh:1.8 }); }
-    else if (b.t === "h3") { need(40); lines(b.text, 11.5, true, { lh:1.6 }); }
-    else if (b.t === "p") { lines(b.text, 11.5, false); y -= 6; }
-    else if (b.t === "kv") { lines(b.k + " " + b.v, 11.5, false); y -= 4; }
+    if (b.t === "cover") {
+      spaced("PERIODIC ADVERSE DRUG EXPERIENCE REPORT", 10.5, y - 11, 1.2); rule(L, R, y - 16, 0.8); rule(L, R, y - 18.5, 0.8); y -= 46;
+      for (const [k, val] of paderCoverRows(rep, m)) { let x = L; for (const word of k.split(" ")) { put(x, y - 9, word[0].toUpperCase(), 9.5, true); const rest = word.slice(1).toUpperCase(); put(x + tw(word[0].toUpperCase(), 9.5, true), y - 9, rest, 7.6, true); x += tw(word[0].toUpperCase(), 9.5, true) + tw(rest, 7.6, true) + 3; }
+        const ls = layout([{ text:val || " ", b:true }], 9.5, R - L - 118); ls.forEach((ln, i) => drawLine(ln, L + 118, y - 9 - i * 14, 9.5, R - L - 118, "justify", i === ls.length - 1)); y -= Math.max(1, ls.length) * 14 + 22; }
+      y -= 18; let x = L; for (const word of "Name And Address Of Company".split(" ")) { put(x, y - 9, word[0], 9.5, true); put(x + tw(word[0], 9.5, true), y - 9, word.slice(1).toUpperCase(), 7.6, true); x += tw(word[0], 9.5, true) + tw(word.slice(1).toUpperCase(), 7.6, true) + 3; }
+      y -= 26; for (const l of [(m.company || "Company") + ",", ...String(m.address || "").split(/\n+/).map(s => s.trim()).filter(Boolean)]) { put(L, y - 9, l, 9.5, true); y -= 21; }
+      y -= 14; const ls = layout([{ text:paderConfidential(m) }], 8.5, R - L - 40), bh = ls.length * 11 + 38; pg.ops.push("0.8 w " + (L + 3) + " " + (y - bh).toFixed(2) + " " + (R - L - 3) + " " + bh + " re S");
+      spaced("CONFIDENTIAL", 9, y - 16, 0); ls.forEach((ln, i) => drawLine(ln, L + 20, y - 34 - i * 11, 8.5, R - L - 40, "center", true)); y -= bh + 10;
+    }
+    else if (b.t === "toc") { tocAt = { page:pg, y }; y -= 400; }
+    else if (b.t === "h") heading(b);
+    else if (b.t === "p") { para(b.runs, { align:b.center ? "center" : "justify", size:b.size || 11, keep:b.keep, before:b.before }); if (b.rule) { rule(L, R, y + 4, 0.6, 0.65); y -= 8; } }
     else if (b.t === "table") table(b);
-    else if (b.t === "break") newPage();
   }
-  if (tocAt) { let yy = tocAt.y; for (const [n0, t] of paderToc) { const label = n0 + "  " + t, x = L + (n0.length > 2 ? 14 : 0), num = String(headingPage[n0] || headingPage[n0.replace(/\.$/, "")] || ""), lw = tw(label, 10, false), nw = tw(num, 10, false), dots = Math.max(0, Math.floor((R - nw - 10 - (x + lw + 6)) / tw(".", 10, false) * 0.8));
-    tocAt.page.ops.push("BT /F1 10 Tf 1 0 0 1 " + x.toFixed(2) + " " + (yy - 10).toFixed(2) + " Tm (" + pdfEscape(label + " " + ".".repeat(dots)) + ") Tj ET", "BT /F1 10 Tf 1 0 0 1 " + (R - nw).toFixed(2) + " " + (yy - 10).toFixed(2) + " Tm (" + num + ") Tj ET"); yy -= 22; } }
-  const n = pages.length;
+  if (tocAt) {
+    const entries = [{ level:1, text:"PERIODIC ADVERSE DRUG EXPERIENCE REPORT", page:1 }, ...paderBlocks(rep).filter(b => b.t === "h").map(h => ({ level:h.level, text:h.text, page:headingPage[h.text + "|" + h.level] || "" }))];
+    let yy = tocAt.y; const ops = tocAt.page.ops;
+    for (const e of entries) { const size = e.level === 1 ? 8 : e.level === 2 ? 8.2 : 6.6, bold = e.level === 1, x = L + (e.level - 1) * 14, label = latin(e.text), num = String(e.page), nwd = tw(num, size, bold);
+      if (e.level === 1) yy -= 5;
+      const avail = R - nwd - 4 - x; let lab = label; while (tw(lab, size, bold) > avail - 10 && lab.length > 10) lab = lab.slice(0, -2);
+      const dots = Math.max(0, Math.floor((avail - tw(lab, size, bold) - 4) / tw(".", size, false)));
+      ops.push("BT /F" + (bold ? 2 : 1) + " " + size + " Tf 0 Tc 1 0 0 1 " + x.toFixed(2) + " " + (yy - size).toFixed(2) + " Tm (" + pdfEscape(lab) + ") Tj ET", "BT /F1 " + size + " Tf 0 Tc 1 0 0 1 " + (x + tw(lab, size, bold) + 2).toFixed(2) + " " + (yy - size).toFixed(2) + " Tm (" + ".".repeat(dots) + ") Tj ET", "BT /F" + (bold ? 2 : 1) + " " + size + " Tf 0 Tc 1 0 0 1 " + (R - nwd).toFixed(2) + " " + (yy - size).toFixed(2) + " Tm (" + num + ") Tj ET");
+      yy -= size + 4.5; }
+    ops.push("0 0 0 RG 1.6 w " + L + " " + (yy - 8).toFixed(2) + " m " + R + " " + (yy - 8).toFixed(2) + " l S");
+  }
+  if (pagesOut) Object.assign(pagesOut, headingPage);
+  const hl = paderHeadLines(m), boxTop = H - 30, boxH = 58, split = L + (R - L) * 0.78;
   pages.forEach((p, i) => {
-    if (i > 0) { const hl = paderHeaderLeft(m), hr = "Reporting Period: " + usDate(rep.from) + " to " + usDate(rep.to), pl = (m.product || "Product Name") + (m.strength ? ", " + m.strength : ""), pr = paderAppLine(m);
-      p.ops.unshift("BT /F2 10 Tf 1 0 0 1 " + L + " " + (H - 60) + " Tm (" + pdfEscape(hl) + ") Tj ET", "BT /F1 10 Tf 1 0 0 1 " + (R - tw(hr, 10, false)).toFixed(2) + " " + (H - 60) + " Tm (" + pdfEscape(hr) + ") Tj ET",
-        "BT /F1 10 Tf 1 0 0 1 " + L + " " + (H - 74) + " Tm (" + pdfEscape(pl) + ") Tj ET", "BT /F2 10 Tf 1 0 0 1 " + (R - tw(pr, 10, true)).toFixed(2) + " " + (H - 74) + " Tm (" + pdfEscape(pr) + ") Tj ET"); }
-    const foot = "Page " + (i + 1) + " of " + n; p.ops.push("BT /F1 10 Tf 1 0 0 1 " + ((W - tw(foot, 10, false)) / 2).toFixed(2) + " 40 Tm (" + foot + ") Tj ET");
-    if (draft) p.ops.unshift("q 0.88 0.88 0.88 rg BT /F2 72 Tf 0.7071 0.7071 -0.7071 0.7071 170 260 Tm (DRAFT) Tj ET Q");
+    const hops = ["0.8 w " + (L - 4) + " " + (boxTop - boxH) + " " + (R - L + 8) + " " + boxH + " re S " + split.toFixed(2) + " " + (boxTop - boxH) + " m " + split.toFixed(2) + " " + boxTop + " l S"];
+    hl.forEach((l, k) => hops.push("BT /F1 8.5 Tf 0 Tc 1 0 0 1 " + (L) + " " + (boxTop - 10 - k * 12).toFixed(2) + " Tm (" + pdfEscape(l) + ") Tj ET"));
+    const co = latin(paderCaps(m.company || "")), cwid = tw(co, 8, true), cx = split + (R + 4 - split - cwid) / 2;
+    hops.push("BT /F2 8 Tf 0 Tc 1 0 0 1 " + cx.toFixed(2) + " " + (boxTop - boxH + 6) + " Tm (" + pdfEscape(co) + ") Tj ET");
+    if (logo) { const lh = 30, lw = Math.min(R + 4 - split - 12, lh * logo.w / logo.h), lhh = lw * logo.h / logo.w; hops.push("q " + lw.toFixed(2) + " 0 0 " + lhh.toFixed(2) + " " + (split + (R + 4 - split - lw) / 2).toFixed(2) + " " + (boxTop - boxH + 18).toFixed(2) + " cm /Im1 Do Q"); }
+    p.ops.unshift(...hops);
+    p.ops.push("0.65 0.65 0.65 RG 0.6 w " + L + " 62 m " + R + " 62 l S 0 0 0 RG", "BT /F1 9 Tf 0 Tc 1 0 0 1 " + (R - tw(String(i + 1), 9, false)).toFixed(2) + " 48 Tm (" + (i + 1) + ") Tj ET");
+    if (draft) p.ops.unshift("q 0.88 0.88 0.88 rg BT /F2 80 Tf 0.7071 0.7071 -0.7071 0.7071 170 250 Tm (DRAFT) Tj ET Q");
   });
   const objs = [], add = s => { objs.push(s); return objs.length; };
   const cat = add(""), tree = add(""), f1 = add("<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman /Encoding /WinAnsiEncoding >>"), f2 = add("<< /Type /Font /Subtype /Type1 /BaseFont /Times-Bold /Encoding /WinAnsiEncoding >>");
-  const kids = pages.map(p => { const content = p.ops.join("\n"), c = add("<< /Length " + textBytes(content).length + " >>\nstream\n" + content + "\nendstream"); return add("<< /Type /Page /Parent " + tree + " 0 R /MediaBox [0 0 " + W + " " + H + "] /Resources << /Font << /F1 " + f1 + " 0 R /F2 " + f2 + " 0 R >> >> /Contents " + c + " 0 R >>"); });
+  const im = logo ? add("<< /Type /XObject /Subtype /Image /Width " + logo.w + " /Height " + logo.h + " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " + logo.bytes.length + " >>\nstream\n" + Array.from(logo.bytes, c => String.fromCharCode(c)).join("") + "\nendstream") : 0;
+  const kids = pages.map(p => { const content = p.ops.join("\n"), c = add("<< /Length " + content.length + " >>\nstream\n" + content + "\nendstream"); return add("<< /Type /Page /Parent " + tree + " 0 R /MediaBox [0 0 " + W + " " + H + "] /Resources << /Font << /F1 " + f1 + " 0 R /F2 " + f2 + " 0 R >>" + (im ? " /XObject << /Im1 " + im + " 0 R >>" : "") + " >> /Contents " + c + " 0 R >>"); });
   objs[cat - 1] = "<< /Type /Catalog /Pages " + tree + " 0 R >>"; objs[tree - 1] = "<< /Type /Pages /Kids [" + kids.map(k => k + " 0 R").join(" ") + "] /Count " + kids.length + " >>";
-  let out = "%PDF-1.4\n", offs = [];
+  let out = "%PDF-1.4\n"; const offs = [];
   objs.forEach((o, i) => { offs.push(out.length); out += (i + 1) + " 0 obj\n" + o + "\nendobj\n"; });   // every character is one byte (Latin-1)
   const xref = out.length;
   out += "xref\n0 " + (objs.length + 1) + "\n0000000000 65535 f \n" + offs.map(o => String(o).padStart(10, "0") + " 00000 n \n").join("") + "trailer\n<< /Size " + (objs.length + 1) + " /Root " + cat + " 0 R /Info << /Title (" + pdfEscape("PADER " + (m.product || "") + " " + rep.from + " to " + rep.to) + ") /Producer (LiteraSift) >> >>\nstartxref\n" + xref + "\n%%EOF";
@@ -8128,90 +8288,107 @@ async function apiCore(request, env, path) {
   }
   if (path === "/api/pader" && viewer) {
     if (viewer.role !== "manager") return json({ error:"Manager access required." }, 403);
-    const action = String(body.action || "list"), list = state.paderReports || [];
-    const isForm = r => r && r.engine === "pader-form-1", ctx = { dme:await loadDme(env), eu:await loadEuActions(env) };
-    if (action === "list") return json({ reports:list.filter(isForm).map(r => ({ id:r.id, product:r.meta.product, clientName:r.clientName, from:r.from, to:r.to, createdAt:r.createdAt, by:r.by, cases:r.counts.cases, status:r.meta.reportStatus,
-      due:paderDue(r.to, r.meta.reportStatus), issued:r.issuedAt || "", auto:Boolean(r.auto), dme:r.counts.dme || 0, eu:(r.euActions || []).length, approved:PADER_PARTS.filter(([k]) => r.parts[k].review.status === "approved").length, parts:PADER_PARTS.length })),
+    const action = String(body.action || "list"), ctx = { dme:await loadDme(env), eu:await loadEuActions(env) };
+    const isRep = r => r && (r.engine === PADER_ENGINE2 || r.engine === "pader-form-1"), specOf = k => PADER_SPEC.find(x => x.key === k);
+    // Reports made on the earlier form move to the FDA template: the report details are kept and the parts are filled again from the cases.
+    const upgrade = async id => { const r0 = (state.paderReports || []).find(r => r.id === id); if (!r0 || r0.engine !== "pader-form-1") return;
+      await write(env, d => { const x = (d.paderReports || []).find(y => y.id === id); if (!x || x.engine !== "pader-form-1") return; const old = x.meta || {};
+        x.engine = PADER_ENGINE2; x.meta = { ...paderMetaDefaults(state, x), ...Object.fromEntries(Object.entries(old).filter(([k]) => k in paderMetaDefaults(state, {}) && k !== "logo")), ordinal:String(parseInt(old.ordinal, 10) || 1) }; x.parts = {}; paderFill(state, x, new Set(), ctx); });
+      Object.assign(state, (await load(env)).state); };
+    if (body.id) await upgrade(String(body.id));
+    const list = state.paderReports || [];
+    if (action === "list") return json({ reports:list.filter(isRep).map(r => ({ id:r.id, product:r.meta.product, clientName:r.clientName, from:r.from, to:r.to, createdAt:r.createdAt, by:r.by, cases:r.counts.cases, status:r.meta.reportStatus,
+      due:paderDue(r.to, r.meta.reportStatus), issued:r.issuedAt || "", auto:Boolean(r.auto), dme:r.counts.dme || 0, eu:(r.euActions || []).length, fifteen:r.counts.fifteen || 0,
+      approved:r.engine === PADER_ENGINE2 ? PADER_SPEC.filter(s => r.parts[s.key]?.review?.status === "approved").length : 0, parts:PADER_SPEC.length })),
       schedules:(state.paderSchedules || []).filter(x => x.active).map(x => ({ id:x.id, product:x.meta.product, clientName:x.clientName, status:x.status, next:x.next, nextDue:paderDue(x.next.to, x.status) })),
       regulatory:{ dme:{ version:ctx.dme.version, date:ctx.dme.date, terms:ctx.dme.terms.length, builtIn:Boolean(ctx.dme.builtIn), fetchedAt:ctx.dme.fetchedAt || "" }, eu:{ records:(ctx.eu.items || []).length, fetchedAt:ctx.eu.fetchedAt || {} }, last:state.regulatory || null } });
     if (action === "regulatory_refresh") return json(await refreshRegulatory(env, { force:true }));
     if (action === "schedule_stop") { await write(env, d => { const x = (d.paderSchedules || []).find(y => y.id === body.id); if (x) x.active = false; }); await audit(env, { by:email, action:"pader.schedule_stop", target:String(body.id || "") }); return json({ ok:true }); }
-    const cleanMeta = (old, given) => { const out = { ...old }; for (const k of Object.keys(paderMetaDefaults(state, {}))) if (given && k in given) out[k] = String(given[k] ?? "").slice(0, k === "address" ? 400 : 160); if (!["Annual", "Quarterly"].includes(out.reportStatus)) out.reportStatus = "Annual"; return out; };
+    const limits = { address:600, indication:800, confidentiality:1500 };
+    const cleanMeta = (old, given) => { const out = { ...old }; for (const k of Object.keys(paderMetaDefaults(state, {}))) if (k !== "logo" && given && k in given) out[k] = String(given[k] ?? "").slice(0, limits[k] || 160);
+      if (!["Annual", "Quarterly"].includes(out.reportStatus)) out.reportStatus = "Annual"; out.ordinal = String(Math.min(99, Math.max(1, parseInt(out.ordinal, 10) || 1))); return out; };
     const saveRep = async (id, fn) => write(env, d => { const x = (d.paderReports || []).find(y => y.id === id); if (!x) return null; fn(x); x.updatedAt = new Date().toISOString(); return x; });
+    const logoOf = async r => { if (!r?.meta?.logo) return null; try { const o = await env.BUCKET.get(r.meta.logo); if (!o) return null; const j = JSON.parse(await o.text()); return { w:j.w, h:j.h, bytes:Uint8Array.from(atob(j.data), c => c.charCodeAt(0)) }; } catch { return null; } };
     if (action === "create") {
       const d = x => /^\d{4}-\d{2}-\d{2}$/.test(String(x || "")) ? String(x) : "";
       if (!d(body.from) || !d(body.to) || body.from > body.to) return json({ error:"Choose the reporting period (start and end dates)." }, 400);
       const client = (state.clients || []).find(c => c.id === body.client);
       if (body.client && !client) return json({ error:"That client does not exist." }, 400);
       const opts = { client:client?.id || "", clientName:client?.name || "", molecule:String(body.molecule || "").trim().slice(0, 120), from:d(body.from), to:d(body.to) };
-      const rep = { id:crypto.randomUUID(), engine:"pader-form-1", ...opts, createdAt:new Date().toISOString(), by:email, meta:cleanMeta(paderMetaDefaults(state, opts), body.meta), parts:{} };
+      const rep = { id:crypto.randomUUID(), engine:PADER_ENGINE2, ...opts, createdAt:new Date().toISOString(), by:email, meta:cleanMeta(paderMetaDefaults(state, opts), body.meta), parts:{} };
       paderFill(state, rep, new Set(), ctx);
       const sched = body.repeat === true ? { id:crypto.randomUUID(), client:opts.client, clientName:opts.clientName, molecule:opts.molecule, meta:{ ...rep.meta }, status:rep.meta.reportStatus, next:nextPaderPeriod(rep.from, rep.to, rep.meta.reportStatus), active:true, by:email, createdAt:rep.createdAt } : null;
       if (sched) rep.scheduleId = sched.id;
       await write(env, dd => { dd.paderReports = [rep, ...(dd.paderReports || [])].slice(0, 80); if (sched) dd.paderSchedules = [...(dd.paderSchedules || []), sched]; });
       await audit(env, { by:email, action:"pader.create", target:(rep.meta.product || "all products") + " " + rep.from + " to " + rep.to, detail:{ id:rep.id, cases:rep.counts.cases } });
-      return json({ report:rep, parts:PADER_PARTS });
+      return json({ report:rep, spec:PADER_SPEC });
     }
-    const rep = list.find(r => r.id === body.id && isForm(r));
+    const rep = list.find(r => r.id === body.id && isRep(r));
     if (!rep) return json({ error:"That report was not found." }, 404);
-    if (action === "get") return json({ report:rep, parts:PADER_PARTS, socTables:PADER_SOC_TABLES, head21:PADER_21_HEAD });
-    const part = String(body.part || ""), known = PADER_PARTS.some(([k]) => k === part);
+    if (action === "get") return json({ report:rep, spec:PADER_SPEC });
+    const part = String(body.part || ""), spec = specOf(part);
     if (action === "meta") {
-      const saved = await saveRep(rep.id, x => { x.meta = cleanMeta(x.meta, body.meta); x.parts.cover.review = { status:"pending" }; paderFill(state, x, new Set(PADER_PARTS.map(([k]) => k).filter(k => x.parts[k].source !== "rules")), ctx); });
+      const saved = await saveRep(rep.id, x => { x.meta = cleanMeta(x.meta, body.meta); x.parts.cover.review = { status:"pending" }; paderFill(state, x, new Set(PADER_SPEC.map(s => s.key).filter(k => x.parts[k]?.source !== "rules")), ctx); });
       return json({ report:saved });
+    }
+    if (action === "logo") {
+      // The company logo for the running header, sent by the browser as a JPEG (it converts any image it is given).
+      if (body.remove === true) { await saveRep(rep.id, x => { x.meta.logo = ""; }); return json({ ok:true }); }
+      const data = String(body.data || "").replace(/^data:image\/jpeg;base64,/, ""), w = Math.round(Number(body.w)), h = Math.round(Number(body.h));
+      if (!/^[A-Za-z0-9+/=]+$/.test(data) || data.length > 400000 || !(w > 0 && w <= 2000 && h > 0 && h <= 2000) || !atob(data.slice(0, 8)).startsWith("\xff\xd8")) return json({ error:"Choose a JPEG or PNG image under 300 KB." }, 400);
+      const key = "pader/logo/" + (await sha256(data)).slice(0, 32) + ".json";
+      await env.BUCKET.put(key, JSON.stringify({ data, w, h }));
+      await saveRep(rep.id, x => { x.meta.logo = key; x.parts.cover.review = { status:"pending" }; });
+      if (rep.scheduleId) await write(env, d => { const sc = (d.paderSchedules || []).find(y => y.id === rep.scheduleId); if (sc) sc.meta.logo = key; });
+      await audit(env, { by:email, action:"pader.logo", target:rep.id });
+      return json({ ok:true });
     }
     if (action === "refresh") {
       // Counts and tables again from the cases as they are now. Parts a person edited are kept unless they are named.
-      const saved = await saveRep(rep.id, x => paderFill(state, x, new Set(PADER_PARTS.map(([k]) => k).filter(k => x.parts[k].source !== "rules" && k !== part)), ctx));
+      const saved = await saveRep(rep.id, x => paderFill(state, x, new Set(PADER_SPEC.map(s => s.key).filter(k => x.parts[k]?.source !== "rules" && k !== part)), ctx));
       await audit(env, { by:email, action:"pader.refresh", target:rep.id, detail:{ part:part || "all unedited parts", cases:saved.counts.cases } });
       return json({ report:saved });
     }
     if (action === "save") {
-      if (!known || part === "cover") return json({ error:"Choose a part." }, 400);
-      const s = v0 => String(v0 ?? "").slice(0, 20000), rows = (r, n) => Array.isArray(r) ? r.slice(0, 2000).map(row => (Array.isArray(row) ? row : []).slice(0, n).map(c => String(c ?? "").slice(0, 2000))) : undefined;
-      const patch = {};
-      if ("text" in body) patch.text = s(body.text);
-      if ("conclusion" in body) patch.conclusion = s(body.conclusion);
-      if (part === "s21" && body.rows) patch.rows = rows(body.rows, 12);
-      if (part === "s22" && body.rows) patch.rows = rows(body.rows, 3);
-      if (part === "s4" && body.rows) patch.rows = rows(body.rows, 2);
-      if (part === "s3" && body.rows) patch.rows = rows(body.rows, 5);
-      if (part === "s5" && body.rows) patch.rows = rows(body.rows, 2);
-      if (part === "s23" && body.tables) patch.tables = Object.fromEntries(PADER_SOC_TABLES.map(([k]) => [k, rows(body.tables[k], 3) || []]));
-      if (part === "s2" && Array.isArray(body.cases)) patch.cases = body.cases.slice(0, 500).map(c => ({ caseNo:s(c?.caseNo).slice(0, 80), kind:c?.kind === "follow-up" ? "follow-up" : "initial", narrative:s(c?.narrative), discussion:s(c?.discussion) }));
-      const allowed = paderAllowed(rep, JSON.stringify(rep.parts[part] || {})), unsupported = paderUnsupported([patch.text, patch.conclusion].filter(Boolean).join(" "), allowed);
+      if (!spec || spec.meta) return json({ error:"Choose a part." }, 400);
+      const s = v0 => String(v0 ?? "").slice(0, 30000), patch = { fields:{ ...(rep.parts[part].fields || {}) }, tables:{ ...(rep.parts[part].tables || {}) } };
+      for (const [k] of spec.fields || []) if (body.fields && k in body.fields) patch.fields[k] = s(body.fields[k]);
+      for (const [k, , head] of spec.tables || []) if (body.tables && Array.isArray(body.tables[k])) patch.tables[k] = body.tables[k].slice(0, 3000).map(row => (Array.isArray(row) ? row : []).slice(0, head.length).map(c => String(c ?? "").slice(0, 2000)));
+      if (spec.reports && Array.isArray(body.reports)) patch.reports = body.reports.slice(0, 500).map(r => ({ caseNo:s(r?.caseNo).slice(0, 80), title:s(r?.title).slice(0, 600), pmid:s(r?.pmid).slice(0, 20), narrative:s(r?.narrative), author:s(r?.author), clinical:s(r?.clinical) }));
+      const text = [...Object.values(patch.fields), ...(patch.reports || []).flatMap(r => [r.narrative, r.clinical])].join(" ");
+      const unsupported = paderUnsupported(text, paderAllowed(rep, JSON.stringify(rep.parts[part] || {})));
       await saveRep(rep.id, x => { Object.assign(x.parts[part], patch, { source:"edited", review:{ status:"pending" }, editedBy:email, editedAt:new Date().toISOString() }); });
       return json({ ok:true, unsupported });
     }
     if (action === "ai") {
-      if (!known || part === "cover" || part === "s21") return json({ error:"Choose a narrative to write." }, 400);
-      const field = ["text", "conclusion", "narrative", "discussion"].includes(body.field) ? body.field : "text", idx = Number(body.index) || 0;
-      const sec = rep.parts[part], one = part === "s2" && (field === "narrative" || field === "discussion") ? (sec.cases || [])[idx] : null;
-      if ((field === "narrative" || field === "discussion") && !one) return json({ error:"Choose a case." }, 400);
+      if (!spec || spec.meta || /^a[1-5]$/.test(part)) return json({ error:"Choose a narrative to write." }, 400);
+      const idx = Number(body.index) || 0, rfield = ["narrative", "clinical"].includes(body.rfield) ? body.rfield : "", field = (spec.fields || []).some(([k]) => k === body.field) ? body.field : (spec.fields || [])[0]?.[0];
+      const one = rfield ? (rep.parts[part].reports || [])[idx] : null;
+      if (rfield && !one) return json({ error:"Choose a report." }, 400);
       const c = one ? (state.cases || []).find(x => x.number === one.caseNo) : null;
       if (one && !c) return json({ error:"That case is not in LiteraSift, so there is nothing to write from." }, 404);
-      const caseFacts = c ? (() => { const d = normalizeCase(c.data), k = caseClass(c); return { case:c.number, followUp:Boolean(c.followUpOf), serious:k.serious, listedness:k.listedness, patient:{ age:ageText(d.patient), sex:v(d.patient.sex), country:v(d.patient.country) },
+      const caseFacts = c ? (() => { const d = normalizeCase(c.data), k = caseClass(c); return { case:c.number, source:d.source_type === "social" ? "spontaneous" : "literature", identified:dmy(v(d.dates?.awareness) || d.receipt_date || paderDate(c)), followUp:Boolean(c.followUpOf), serious:k.serious, listedness:k.listedness,
+        patient:{ age:ageText(d.patient), sex:v(d.patient.sex), country:v(d.patient.country) }, history:(d.patient.medical_history || []).map(v).filter(Boolean).slice(0, 12),
         products:d.products.filter(p => hasVal(p.name)).map(p => ({ role:p.role, name:v(p.name), dose:v(p.dose), frequency:v(p.frequency), route:v(p.route), indication:v(p.indication), start:v(p.start_date), stop:v(p.stop_date), action:v(p.action_taken), dechallenge:v(p.dechallenge), rechallenge:v(p.rechallenge) })),
-        events:d.events.filter(e => hasVal(e.verbatim)).map(e => ({ reported:v(e.verbatim), pt:v(e.pt), soc:v(e.soc), onset:v(e.onset_date) || v(e.time_to_onset), outcome:v(e.outcome), seriousness:Object.entries(e.seriousness || {}).filter(([, on]) => on).map(([kk]) => kk.replace(/_/g, " ")), causality:v(e.causality_reviewer) || v(e.causality_reporter) })),
-        history:(d.patient.medical_history || []).map(v).filter(Boolean).slice(0, 10), narrative:d.narrative?.text || "" }; })() : null;
-      const counts = { ...rep.counts, period:[usDate(rep.from), usDate(rep.to)], product:rep.meta.product, strength:rep.meta.strength, application:paderAppLine(rep.meta), approval:usDate(rep.meta.approvalDate), company:rep.meta.company, meddraVersion:rep.meta.meddraVersion, reportStatus:rep.meta.reportStatus, ordinal:rep.meta.ordinal };
-      const goal = field === "narrative" ? "Write the narrative summary of this 15-day alert case for a PADER: patient, suspect drug with dose and indication, the reaction, onset, actions taken, dechallenge and outcome, in the past tense." :
-        field === "discussion" ? "Write a short clinical discussion of this 15-day alert case for a PADER: temporal relationship, dechallenge, alternative causes and confounders stated in the facts, and the company's assessment as recorded. Do not add facts." :
-        field === "conclusion" ? "Write the conclusion of section 3 (History of actions taken) of a PADER from the counts and the current section text." :
-        "Rewrite section " + PADER_PARTS.find(([k]) => k === part)[1] + " of a PADER in regulatory style, keeping its meaning and every count.";
-      const system = "You draft sections of an FDA Periodic Adverse Drug Experience Report (PADER). " + goal + " Use only the facts given. Copy every number and date exactly as given; never calculate, round or invent numbers, dates, causality, expectedness, signals or regulatory actions. Reply JSON {\"text\":\"...\"}.";
-      const user = JSON.stringify({ section:PADER_PARTS.find(([k]) => k === part)[1], current:one ? one[field] : sec[field] || "", counts, case:caseFacts });
-      const r = await aiChat(env, state, [{ role:"system", content:system }, { role:"user", content:user }], field === "narrative" || field === "discussion" ? 700 : 500, system.length + user.length, email, "pader.ai", rep.id, null, { mode:"manual", unlimited:true });
+        events:d.events.filter(e => hasVal(e.verbatim)).map(e => ({ reported:v(e.verbatim), pt:v(e.pt), soc:v(e.soc), onset:v(e.onset_date) || v(e.time_to_onset), outcome:v(e.outcome), listedness:v(e.listedness) || v(e.expectedness), seriousness:Object.entries(e.seriousness || {}).filter(([, on]) => on).map(([kk]) => kk.replace(/_/g, " ")), causality:v(e.causality_reviewer) || v(e.causality_reporter) })),
+        confounders:(d.confounders || []).map(x => x.text || x.type || "").filter(Boolean), authorComment:String(d.reporter_comments || "").slice(0, 3000), narrative:d.narrative?.text || "" }; })() : null;
+      const m = rep.meta, counts = { ...rep.counts, period:dmy(rep.from) + " to " + dmy(rep.to), product:productLine(m), application:(m.appType || "ANDA") + " " + m.appNumber, approval:dmy(m.approvalDate), company:m.company, meddraVersion:m.meddraVersion, reportType:paderTypeLine(m), ordinal:ordWord(m.ordinal), rsi:m.rsi };
+      const goal = rfield === "narrative" ? "Write the narrative of this 15-day alert report in the template's style: 'This literature case was identified on <date> and it refers to a <age>-year-old <sex> patient who experienced <events> while receiving <drug> for <indication>.' then medical history, concomitant medications, co-suspect drugs, the action taken with the suspect drug, the outcome of each event, de-challenge and re-challenge, and 'The case outcome was <outcome> at the time of this report.' Past tense, one paragraph." :
+        rfield === "clinical" ? "Write the Clinical Significance paragraph of this 15-day alert report: the events with their MedDRA PT, listed or unlisted as per the reference safety information, serious or non-serious, the causality as recorded, the confounding factors stated in the facts, and end with 'will be further evaluated through routine pharmacovigilance activities.' Do not add facts." :
+        "Rewrite the part '" + spec.title + "' (" + field + ") of an FDA PADER in regulatory style, keeping its meaning and every count. Counts are written as words with digits, e.g. 'seven (07)'.";
+      const system = "You draft parts of an FDA Periodic Adverse Drug Experience Report (PADER, 21 CFR 314.80(c)(2)). " + goal + " Use only the facts given. Copy every number and date exactly as given; never calculate, round or invent numbers, dates, causality, expectedness, signals or regulatory actions. Reply JSON {\"text\":\"...\"}.";
+      const user = JSON.stringify({ part:spec.title, field:rfield || field, current:one ? one[rfield] : rep.parts[part].fields?.[field] || "", counts, case:caseFacts });
+      const r = await aiChat(env, state, [{ role:"system", content:system }, { role:"user", content:user }], rfield ? 900 : 600, system.length + user.length, email, "pader.ai", rep.id, null, { mode:"manual", unlimited:true });
       if (r.error) return json({ error:r.error }, r.status || 502);
-      const text = String(r.json?.text || "").trim().slice(0, 8000);
+      const text = String(r.json?.text || "").trim().slice(0, 12000);
       if (!text) return json({ error:"The AI returned no text. Nothing was changed." }, 502);
       const unsupported = paderUnsupported(text, paderAllowed(rep, user));
-      if (unsupported.length) { await audit(env, { by:email, action:"pader.ai_rejected", target:rep.id, detail:{ part, field, unsupported:unsupported.join(", ") } }); return json({ rejected:true, unsupported, text, message:"The AI text states numbers that are not in the case or the counts (" + unsupported.join(", ") + "), so it was not used." }); }
-      await saveRep(rep.id, x => { const s2 = x.parts[part]; if (one) { const cc = (s2.cases || [])[idx]; if (cc) cc[field] = text; } else s2[field] = text; s2.source = "edited"; s2.aiBy = r.model; s2.review = { status:"pending" }; });
+      if (unsupported.length) { await audit(env, { by:email, action:"pader.ai_rejected", target:rep.id, detail:{ part, field:rfield || field, unsupported:unsupported.join(", ") } }); return json({ rejected:true, unsupported, text, message:"The AI text states numbers that are not in the case or the counts (" + unsupported.join(", ") + "), so it was not used." }); }
+      await saveRep(rep.id, x => { const sec = x.parts[part]; if (one) { const rr = (sec.reports || [])[idx]; if (rr) rr[rfield] = text; } else (sec.fields ||= {})[field] = text; sec.source = "edited"; sec.aiBy = r.model; sec.review = { status:"pending" }; });
       return json({ ok:true, text, tokens:r.tokens });
     }
     if (action === "review") {
-      if (!known) return json({ error:"Choose a part." }, 400);
+      if (!spec) return json({ error:"Choose a part." }, 400);
       const decision = body.decision === "approve" ? "approved" : body.decision === "flag" ? "flagged" : body.decision === "reopen" ? "pending" : "", note = String(body.note || "").trim().slice(0, 1000);
       if (!decision) return json({ error:"Approve, flag or reopen the part." }, 400);
       if (decision === "flagged" && note.length < 3) return json({ error:"Say what must change." }, 400);
@@ -8220,9 +8397,9 @@ async function apiCore(request, env, path) {
       return json({ ok:true });
     }
     if (action === "export") {
-      const all = PADER_PARTS.every(([k]) => rep.parts[k].review.status === "approved"), draft = body.draft === true || !all, fmt = ["docx", "pdf"].includes(body.format) ? body.format : "docx";
+      const all = PADER_SPEC.every(s => rep.parts[s.key]?.review?.status === "approved"), draft = body.draft === true || !all, fmt = ["docx", "pdf"].includes(body.format) ? body.format : "docx";
       if (!all && body.draft !== true) return json({ error:"Every part must be approved before the report is issued. Export a draft to read it meanwhile." }, 409);
-      const bytes = fmt === "pdf" ? paderPdf(rep, { draft }) : paderDocx(rep, { draft });
+      const logo = await logoOf(rep), pages = {}, pdf = paderPdf(rep, { draft, logo, pagesOut:pages }), bytes = fmt === "pdf" ? pdf : paderDocx(rep, { draft, logo, pages });
       await audit(env, { by:email, action:draft ? "pader.draft_export" : "pader.issued", target:rep.id, detail:{ format:fmt } });
       if (!draft && !rep.issuedAt) await saveRep(rep.id, x => { x.issuedAt = new Date().toISOString(); x.issuedBy = email; });
       const name = "PADER-" + safeName(rep.meta.product || "product").replace(/\s+/g, "-") + "-" + rep.from + "-to-" + rep.to + (draft ? "-DRAFT" : "") + "." + fmt;
@@ -11194,6 +11371,9 @@ html,body{max-width:100%;overflow-x:clip}main{min-width:0}
 .pdform label.check{display:flex;flex-direction:row;gap:8px;align-items:center;font-weight:500}.pdform label.check input{width:auto;margin:0}
 .pdreg{display:grid;grid-template-columns:1fr 1fr;gap:10px 18px;align-items:start;border:1px solid var(--border);border-radius:12px;padding:12px 14px;margin:0 0 14px;background:var(--bg)}.pdreg>div:last-child{grid-column:1/-1}
 .pdcase{border:1px solid var(--border);border-radius:12px;padding:12px 14px;margin:0 0 12px;background:var(--card)}.pdcaseh{display:flex;gap:10px;align-items:end;flex-wrap:wrap;margin-bottom:8px}.pdcaseh label{display:grid;gap:4px;font-size:13px}.pdh4{margin:16px 0 4px;font-size:14px}
+.pdnavsep{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);padding:12px 10px 2px}.pdcaseh label.grow{flex:1;min-width:260px}.pdcaseh label.grow input{width:100%}.pdtab-wide{min-width:1280px;table-layout:fixed}.pdtab-wide th{font-size:11px;padding:5px 3px;white-space:normal;text-transform:none;letter-spacing:0;line-height:1.25}.pdtab-wide th:nth-child(-n+2){width:200px}.pdtab-wide th:last-child{width:70px}.pdtab-wide td textarea{min-height:34px}.pdfield textarea{min-height:64px}.pdform label.wide textarea{min-height:58px}
+.pdlogo{display:flex;flex-direction:column;gap:6px;border:1px solid var(--border);border-radius:12px;padding:12px 14px;margin:4px 0 12px;background:var(--card)}.pdlogo>div{display:flex;gap:10px;align-items:center}.pdlogo label.btn{cursor:pointer}
+.pdform label.wide textarea{width:100%;font:inherit;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--card);color:var(--fg);resize:vertical}
 @media(max-width:900px){.pdbody{grid-template-columns:1fr}.pdside{flex-direction:row;overflow-x:auto;border-right:0;border-bottom:1px solid var(--border)}.pdnav{min-width:170px}}
 @media(max-width:900px){#cwpanelbtn{display:none!important}}
 @media(max-width:700px){#casedlg .cw-top{padding:12px 56px 8px 14px}#casedlg .cw-head{grid-template-columns:1fr}#casedlg .cw-actions{flex-direction:column;align-items:stretch}#casedlg .cw-go{justify-content:flex-end}}
@@ -14731,9 +14911,9 @@ async function loadPader(){const box=$("paderbox");if(!box)return;let list=[];
   const y=new Date().getFullYear(),cl=(data.clients||[]).slice().sort((a,b)=>a.name.localeCompare(b.name));
   const inp=(id,label,ph,type)=>'<label>'+label+'<input id="'+id+'"'+(type?' type="'+type+'"':"")+(ph?' placeholder="'+esc(ph)+'"':"")+'></label>';
   const form='<div class="pdform">'+'<label>Client<select id="pdclient"><option value="">All clients</option>'+cl.map(c=>'<option value="'+esc(c.id)+'">'+esc(c.name)+'</option>').join("")+'</select></label>'+inp("pdmol","Molecule (cases)","e.g. leflunomide")+
-    '<label>From<input type="date" id="pdfrom" value="'+(y-1)+'-01-01"></label><label>To<input type="date" id="pdto" value="'+(y-1)+'-12-31"></label>'+inp("pdproduct","Product name","Leflunomide Tablets")+inp("pdstrength","Strength","20 mg")+
-    '<label>Application<select id="pdapptype"><option>ANDA</option><option>NDA</option><option>NDC</option><option>BLA</option></select></label>'+inp("pdappno","Application number","XXXXXX")+'<label>Approval date<input type="date" id="pdappdate"></label>'+
-    '<label>Report status<select id="pdstatus"><option>Annual</option><option>Quarterly</option></select></label><label>Report number<select id="pdord"><option>1st</option><option>2nd</option><option>3rd</option><option>4th</option><option>5th</option><option>6th</option></select></label>'+inp("pdcompany","Company",(data.config&&data.config.senderOrg)||"")+
+    '<label>From<input type="date" id="pdfrom" value="'+(y-1)+'-01-01"></label><label>To<input type="date" id="pdto" value="'+(y-1)+'-12-31"></label>'+inp("pdproduct","Product name","Hydralazine Hydrochloride Injection, USP")+inp("pdstrength","Strength","20 mg/mL")+
+    '<label>Application<select id="pdapptype"><option>ANDA</option><option>NDA</option><option>BLA</option></select></label>'+inp("pdappno","Application number","XXXXXX")+'<label>Approval date<input type="date" id="pdappdate"></label>'+
+    '<label>Report status<select id="pdstatus"><option>Annual</option><option>Quarterly</option></select></label><label>Report number<input id="pdord" type="number" min="1" max="99" value="1"></label>'+inp("pdcompany","Company",(data.config&&data.config.senderOrg)||"")+
     '<label class="wide check"><input type="checkbox" id="pdrepeat"> Repeat every period: when a period ends, its draft is made automatically from the cases, the DME list and the EU actions, and managers are told the FDA due date</label>'+
     '<div class="wide"><button type="button" class="btn" data-pdcreate="1">Create PADER</button> <span class="sub">Counts, tables and narratives are filled from the cases; everything can be edited afterwards.</span></div></div>';
   const td=new Date().toISOString().slice(0,10),dueBadge=r=>r.issued?badge("Issued","green"):r.due<td?badge("Overdue since "+usD(r.due),"red"):badge("Due "+usD(r.due),Date.parse(r.due)-Date.now()<14*864e5?"amber":"blue");
@@ -14742,50 +14922,60 @@ async function loadPader(){const box=$("paderbox");if(!box)return;let list=[];
   const regHtml='<div class="pdreg"><div><b>EMA Designated Medical Event list</b><div class="sub">'+esc(dm.version||"")+(dm.date?" · "+esc(usD(dm.date)):"")+' · '+(dm.terms||0)+' terms · '+(dm.builtIn?"built-in copy":"downloaded "+esc(istT(dm.fetchedAt)))+'</div></div><div><b>EU safety actions (EMA, PRAC, CMDh)</b><div class="sub">'+(eu.records||0)+' records: PSUSA outcomes, referrals with PRAC recommendation and CMDh position, DHPCs'+(Object.keys(eu.fetchedAt||{}).length?" · updated "+esc(istT(Object.values(eu.fetchedAt).sort().pop())):" · not downloaded yet")+'</div></div>'+
     (last&&last.dme&&!last.dme.ok?'<div class="sub" style="color:var(--red)">Last EMA check: '+esc(last.dme.error||"")+'</div>':"")+'<div><button type="button" class="btn outline sm" data-pdregref="1">Update from EMA now</button> <span class="sub">Checked automatically once a day.</span></div></div>';
   const sch=(paderUi.schedules||[]);const schHtml=sch.length?'<h4 class="pdh4">Scheduled PADERs</h4><table class="tbl"><thead><tr><th>Product</th><th>Next period</th><th>FDA due</th><th></th></tr></thead><tbody>'+sch.map(x=>'<tr><td><b>'+esc(x.product||"Product")+'</b><div class="sub">'+esc(x.clientName||"All clients")+' · '+esc(x.status)+'</div></td><td>'+esc(usD(x.next.from))+' to '+esc(usD(x.next.to))+'</td><td>'+esc(usD(x.nextDue))+'</td><td><button type="button" class="linkbtn" data-pdschstop="'+esc(x.id)+'">Stop</button></td></tr>').join("")+'</tbody></table>':"";
-  box.innerHTML=panel("Periodic Adverse Drug Experience Report (PADER)",'<p class="sub" style="margin:0 0 10px">Laid out like the PADER form: cover, contents, 1.1 summary overview, 2 analysis of the 15-day alert reports with each case written up, 2.1 line listing, 2.2 cases sent under another application, 2.3 tabulations by System Organ Class, 3 history of actions, 4 index line listing with Table 5, and 5 acknowledgement numbers. Section 3 lists the EU safety actions for the substance, and DME events are marked throughout. Exports in Word and PDF.</p>'+regHtml+form+rows+schHtml);}
+  box.innerHTML=panel("Periodic Adverse Drug Experience Report (PADER)",'<p class="sub" style="margin:0 0 10px">Follows the FDA ANDA PADER template (21 CFR 314.80(c)(2)): cover with the report details, contents, overview of adverse drug experiences, narrative summary and analysis with each 15-day alert report written up (narrative, author'+"'"+'s comment, clinical significance), actions taken since the last report (EU actions for the substance included), non-expedited ICSRs sent to FDA-ESG, conclusion, and appendices 1 to 6. DME events are marked. Exports in Word and PDF with the company header on every page.</p>'+regHtml+form+rows+schHtml);}
 function pdDialog(){let d=$("paderdlg");if(!d){d=document.createElement("dialog");d.id="paderdlg";d.className="cwin pdwin";document.body.appendChild(d);d.addEventListener("close",()=>{paderUi.open="";loadPader();});}return d;}
-async function paderOpen(id,part){paderUi.open=id;if(part)paderUi.part=part;const r=await api("pader",{action:"get",id}).catch(e=>{message(e.message,true);return null;});if(!r)return;paderUi.rep=r.report;paderUi.meta={parts:r.parts,soc:r.socTables,head21:r.head21};const d=pdDialog();pdRender();if(!d.open)d.showModal();}
-function pdTable(key,head,rows,o={}){o=o||{};return '<div class="pdtw"><table class="pdtab" data-ptable="'+key+'"><thead><tr>'+head.map(h=>'<th>'+esc(h)+'</th>').join("")+'<th class="pdx"><span class="sr">Remove</span></th></tr></thead><tbody>'+
+async function paderOpen(id,part){paderUi.open=id;if(part)paderUi.part=part;const r=await api("pader",{action:"get",id}).catch(e=>{message(e.message,true);return null;});if(!r)return;paderUi.rep=r.report;paderUi.spec=r.spec;if(!paderUi.spec.some(s=>s.key===paderUi.part))paderUi.part="cover";const d=pdDialog();pdRender();if(!d.open)d.showModal();}
+function pdTable(key,head,rows,o={}){o=o||{};return '<div class="pdtw"><table class="pdtab'+(head.length>8?" pdtab-wide":"")+'" data-ptable="'+key+'"><thead><tr>'+head.map(h=>'<th>'+esc(h)+'</th>').join("")+'<th class="pdx"><span class="sr">Remove</span></th></tr></thead><tbody>'+
   (rows||[]).map((row,i)=>'<tr>'+head.map((h,j)=>'<td><textarea rows="1" data-pcell="'+j+'" aria-label="'+esc(h)+' row '+(i+1)+'">'+esc(row[j]||"")+'</textarea></td>').join("")+'<td class="pdx"><button type="button" class="linkbtn" data-pdrowdel="'+key+'|'+i+'" aria-label="Remove row '+(i+1)+'">Remove</button></td></tr>').join("")+
-  '</tbody></table></div><button type="button" class="btn outline sm" data-pdrowadd="'+key+'">Add row</button>'+(o.total?' <span class="sub">Total number of events: <b>'+(rows||[]).reduce((n,r)=>n+(Number(r[2])||0),0)+'</b></span>':"");}
-function pdText(field,label,value,ai){return '<label class="pdfield"><span class="pdlab">'+esc(label)+(ai?' <button type="button" class="btn outline sm" data-pdai="'+field+'">Write with AI</button>':"")+'</span><textarea data-pfield="'+field+'" rows="5">'+esc(value||"")+'</textarea></label>';}
-function pdRender(){const d=$("paderdlg"),rep=paderUi.rep;if(!d||!rep)return;const P=rep.parts,parts=paderUi.meta.parts,k=paderUi.part,sec=P[k],m=rep.meta,all=parts.every(([x])=>P[x].review.status==="approved");
-  const nav=parts.map(([x,t])=>'<button type="button" class="pdnav'+(x===k?" on":"")+'" data-pdpart="'+x+'"><span>'+esc(t)+'</span>'+pdStatus(P[x].review.status)+'</button>').join("");
+  '</tbody></table></div><button type="button" class="btn outline sm" data-pdrowadd="'+key+'">Add row</button>';}
+function pdText(field,label,value,ai){return '<label class="pdfield"><span class="pdlab">'+esc(label)+(ai?' <button type="button" class="btn outline sm" data-pdai="'+field+'">Write with AI</button>':"")+'</span><textarea data-pfield="'+field+'" rows="4">'+esc(value||"")+'</textarea></label>';}
+function pdRender(){const d=$("paderdlg"),rep=paderUi.rep;if(!d||!rep)return;const P=rep.parts,spec=paderUi.spec,k=paderUi.part,sp=spec.find(s=>s.key===k),sec=P[k],m=rep.meta,all=spec.every(s=>P[s.key].review.status==="approved"),c=rep.counts||{};
+  const nav=spec.map((s,i)=>(i===1||i===9?'<div class="pdnavsep">'+(i===1?"Report":"Appendices")+'</div>':"")+'<button type="button" class="pdnav'+(s.key===k?" on":"")+'" data-pdpart="'+s.key+'"><span>'+esc(s.title)+'</span>'+pdStatus(P[s.key].review.status)+'</button>').join("");
   let body="";
-  if(k==="cover"){const f=(key,label,type)=>'<label>'+label+'<input data-pmeta="'+key+'"'+(type?' type="'+type+'"':"")+' value="'+esc(m[key]||"")+'"></label>',sel=(key,label,opts)=>'<label>'+label+'<select data-pmeta="'+key+'">'+opts.map(o=>'<option'+(o===m[key]?" selected":"")+'>'+o+'</option>').join("")+'</select></label>';
-    body='<div class="pdform">'+f("product","Product name")+f("strength","Strength")+sel("appType","Application",["ANDA","NDA","NDC","BLA"])+f("appNumber","Application number")+f("approvalDate","Approval date","date")+sel("reportStatus","Report status",["Annual","Quarterly"])+sel("ordinal","Report number",["1st","2nd","3rd","4th","5th","6th","7th","8th"])+f("reportDate","Date of report","date")+f("company","Company")+f("meddraVersion","MedDRA version")+f("esgDate","Non-15-day submission via ESG on","date")+'<label class="wide">Address<input data-pmeta="address" value="'+esc(m.address||"")+'"></label></div><p class="sub">Reporting period '+esc(usD(rep.from))+' to '+esc(usD(rep.to))+' · '+rep.counts.cases+' cases · '+rep.counts.events+' events. Narratives that were not edited follow these details.</p>';}
-  else if(k==="s11")body=pdText("text","1.1 Summary overview",sec.text,true);
-  else if(k==="s2")body=pdText("text","Introduction",sec.text,true)+(sec.cases||[]).map((c,i)=>'<div class="pdcase" data-pcase="'+i+'"><div class="pdcaseh"><label>Mfr No/Case No<input data-pc="caseNo" value="'+esc(c.caseNo)+'"></label><label>Report<select data-pc="kind"><option'+(c.kind==="initial"?" selected":"")+'>initial</option><option'+(c.kind==="follow-up"?" selected":"")+'>follow-up</option></select></label><button type="button" class="linkbtn" data-pdcasedel="'+i+'">Remove case</button></div>'+
-      '<label class="pdfield"><span class="pdlab">Narrative summary <button type="button" class="btn outline sm" data-pdaicase="narrative|'+i+'">Write with AI</button></span><textarea data-pc="narrative" rows="5">'+esc(c.narrative||"")+'</textarea></label><label class="pdfield"><span class="pdlab">Clinical discussion <button type="button" class="btn outline sm" data-pdaicase="discussion|'+i+'">Write with AI</button></span><textarea data-pc="discussion" rows="4">'+esc(c.discussion||"")+'</textarea></label></div>').join("")+'<button type="button" class="btn outline sm" data-pdcaseadd="1">Add a case</button>';
-  else if(k==="s21")body='<p class="sub">One row per 15-day report. Filled from the cases; edit any cell.</p>'+pdTable("s21",paderUi.meta.head21,sec.rows);
-  else if(k==="s22")body=pdText("text","Text",sec.text,true)+pdTable("s22",[(m.appType||"ANDA")+"/NDA/NDC/BLA number","Date of submission to FDA","Mfr. control number / Case ID / Transmission ID"],sec.rows);
-  else if(k==="s23")body=pdText("text","Text",sec.text,true)+paderUi.meta.soc.map(([key,title])=>'<h4 class="pdh4">'+esc(title)+'</h4>'+pdTable("s23."+key,["SOC","MedDRA Preferred term (Version)","Number of events"],(sec.tables||{})[key],{total:true})).join("");
-  else if(k==="s3")body=pdText("text","History of actions taken",sec.text,true)+'<h4 class="pdh4">EU regulatory actions published during the period (EMA, PRAC and CMDh)</h4><p class="sub">Matched to the active substance from EMA\u2019s published PSUSA outcomes, referrals and DHPCs; remove any that do not apply, or add others.</p>'+pdTable("s3",["Date","Type","Procedure","Outcome","Source"],sec.rows)+pdText("conclusion","Conclusion",sec.conclusion,true);
-  else if(k==="s4")body=pdText("text","Text",sec.text,true)+'<h4 class="pdh4">Table 5</h4>'+pdTable("s4",["Report type","Number of reports"],sec.rows);
-  else if(k==="s5")body=pdText("text","Text",sec.text,true)+pdTable("s5",["Mfr. control number / Case ID / Transmission ID","Date of submission to FDA"],sec.rows);
-  const rv=sec.review,warn=paderUi.warn[k];
-  d.innerHTML='<div class="pdtop"><div><b>PADER · '+esc(m.product||"Product")+'</b> <span class="sub">'+esc(usD(rep.from))+' to '+esc(usD(rep.to))+' · '+parts.filter(([x])=>P[x].review.status==="approved").length+' of '+parts.length+' parts approved</span></div><div class="pdacts"><span id="pdsaved" class="sub" aria-live="polite"></span><button type="button" class="btn outline sm" data-pdrefresh="1" title="Counts and tables again from the cases; parts you edited stay">Refresh from cases</button><button type="button" class="btn outline sm" data-pdexp="docx|draft">Word draft</button><button type="button" class="btn outline sm" data-pdexp="pdf|draft">PDF draft</button><button type="button" class="btn sm" data-pdexp="docx|final"'+(all?"":' disabled title="Approve every part first"')+'>Issue Word</button><button type="button" class="btn sm" data-pdexp="pdf|final"'+(all?"":' disabled title="Approve every part first"')+'>Issue PDF</button><button type="button" class="cw-close" data-pdclose="1" aria-label="Close the PADER editor"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></button></div></div>'+
-    '<div class="pdbody"><nav class="pdside" aria-label="PADER parts">'+nav+'</nav><div class="pdmain"><div class="pdpartbar"><h3>'+esc(parts.find(([x])=>x===k)[1])+'</h3>'+pdStatus(rv.status)+(rv.by?'<span class="sub">'+esc(rv.status)+' by '+esc(rv.by)+(rv.note?' · '+esc(rv.note):"")+'</span>':"")+'<span class="sub">'+(sec.source==="edited"?"edited":"filled from the cases")+'</span><span style="margin-left:auto;display:flex;gap:6px"><button type="button" class="btn sm" data-pdrev="approve">Approve</button><button type="button" class="btn outline sm" data-pdrev="flag">Flag</button>'+(rv.status!=="pending"?'<button type="button" class="btn outline sm" data-pdrev="reopen">Reopen</button>':"")+'</span></div>'+
+  if(sp.meta){const f=(key,label,type,ph)=>'<label>'+label+'<input data-pmeta="'+key+'"'+(type?' type="'+type+'"':"")+(ph?' placeholder="'+esc(ph)+'"':"")+' value="'+esc(m[key]||"")+'"></label>',sel=(key,label,opts)=>'<label>'+label+'<select data-pmeta="'+key+'">'+opts.map(o=>'<option'+(o===m[key]?" selected":"")+'>'+o+'</option>').join("")+'</select></label>',ta=(key,label,rows)=>'<label class="wide">'+label+'<textarea data-pmeta="'+key+'" rows="'+rows+'">'+esc(m[key]||"")+'</textarea></label>';
+    body='<div class="pdform">'+f("product","Product name","","Hydralazine Hydrochloride Injection, USP")+f("strength","Strength","","20 mg/mL")+sel("appType","Application",["ANDA","NDA","BLA"])+f("appNumber","Application number")+f("approvalDate","Approval date","date")+sel("reportStatus","Report type",["Annual","Quarterly"])+
+      f("ordinal","Report number (e.g. 10 for the 10th)","number")+f("reportDate","Date of this report","date")+f("company","Company")+f("meddraVersion","MedDRA version")+f("esgDate","Non-expedited ICSRs sent via ESG on","date")+f("rsi","Reference safety information","","the current U.S. prescribing information")+
+      ta("indication","Indication (as in the U.S. labeling)",2)+ta("address","Company address (one line per row)",3)+ta("confidentiality","Confidentiality statement (cover page; leave empty for the standard text with the company name)",3)+'</div>'+
+      '<div class="pdlogo"><b>Company logo</b> <span class="sub">Shown in the running header of every page, beside the company name.</span><div>'+(m.logo?badge("Logo added","green")+' <button type="button" class="linkbtn" data-pdlogodel="1">Remove</button>':"")+' <label class="btn outline sm">Upload logo<input type="file" accept="image/png,image/jpeg" data-pdlogo="1" hidden></label></div></div>'+
+      '<p class="sub">Reporting period '+esc(pdD(rep.from))+' to '+esc(pdD(rep.to))+' · '+(c.cases||0)+' cases ('+(c.mostSuspect||0)+' with the product as most suspect drug) · '+(c.fifteen||0)+' 15-day alert reports · '+(c.events||0)+' events. Texts that were not edited follow these details.</p>';}
+  else{
+    body=(sp.fields||[]).filter(([key])=>!(k==="clin"&&key!=="intro")).map(([key,label])=>pdText(key,label,(sec.fields||{})[key],!/^a[1-5]$/.test(k))).join("");
+    if(sp.reports)body+='<h4 class="pdh4">15-day alert reports: narrative, author'+"'"+'s comment and clinical significance</h4>'+(sec.reports||[]).map((r,i)=>'<div class="pdcase" data-pcase="'+i+'"><div class="pdcaseh"><b>Report '+String(i+1).padStart(2,"0")+'</b><label>Case<input data-pc="caseNo" value="'+esc(r.caseNo)+'"></label><label class="grow">Source / title<input data-pc="title" value="'+esc(r.title)+'"></label><input type="hidden" data-pc="pmid" value="'+esc(r.pmid||"")+'"><button type="button" class="linkbtn" data-pdcasedel="'+i+'">Remove</button></div>'+
+      '<label class="pdfield"><span class="pdlab">Narrative <button type="button" class="btn outline sm" data-pdaicase="narrative|'+i+'">Write with AI</button></span><textarea data-pc="narrative" rows="5">'+esc(r.narrative||"")+'</textarea></label>'+
+      '<label class="pdfield"><span class="pdlab">Author'+"'"+'s comment</span><textarea data-pc="author" rows="3">'+esc(r.author||"")+'</textarea></label>'+
+      '<label class="pdfield"><span class="pdlab">Clinical significance <button type="button" class="btn outline sm" data-pdaicase="clinical|'+i+'">Write with AI</button></span><textarea data-pc="clinical" rows="4">'+esc(r.clinical||"")+'</textarea></label></div>').join("")+'<button type="button" class="btn outline sm" data-pdcaseadd="1">Add a report</button>'+
+      (sp.fields||[]).filter(([key])=>key!=="intro").map(([key,label])=>pdText(key,label,(sec.fields||{})[key],true)).join("");
+    for(const [key,label,head] of sp.tables||[])body+='<h4 class="pdh4">'+esc(label)+'</h4>'+(k==="a3"?'<p class="sub">S = serious, NS = non-serious, U = unlabeled, L = labeled. One row per SOC and PT; rows of the same SOC are grouped in the report.</p>':"")+pdTable(key,head,(sec.tables||{})[key]);
+  }
+  const rv=sec.review,warn=paderUi.warn[k],done=spec.filter(s=>P[s.key].review.status==="approved").length;
+  d.innerHTML='<div class="pdtop"><div><b>PADER · '+esc(m.product||"Product")+'</b> <span class="sub">'+esc(m.appType||"ANDA")+' '+esc(m.appNumber||"")+' · '+esc(pdD(rep.from))+' to '+esc(pdD(rep.to))+' · '+done+' of '+spec.length+' parts approved</span></div><div class="pdacts"><span id="pdsaved" class="sub" aria-live="polite"></span><button type="button" class="btn outline sm" data-pdrefresh="1" title="Counts and tables again from the cases; parts you edited stay">Refresh from cases</button><button type="button" class="btn outline sm" data-pdexp="docx|draft">Word draft</button><button type="button" class="btn outline sm" data-pdexp="pdf|draft">PDF draft</button><button type="button" class="btn sm" data-pdexp="docx|final"'+(all?"":' disabled title="Approve every part first"')+'>Issue Word</button><button type="button" class="btn sm" data-pdexp="pdf|final"'+(all?"":' disabled title="Approve every part first"')+'>Issue PDF</button><button type="button" class="cw-close" data-pdclose="1" aria-label="Close the PADER editor"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></button></div></div>'+
+    '<div class="pdbody"><nav class="pdside" aria-label="PADER parts">'+nav+'</nav><div class="pdmain"><div class="pdpartbar"><h3>'+esc(sp.title)+'</h3>'+pdStatus(rv.status)+(rv.by?'<span class="sub">'+esc(rv.status)+' by '+esc(rv.by)+(rv.note?' · '+esc(rv.note):"")+'</span>':"")+'<span class="sub">'+(sec.source==="edited"?"edited":"filled from the cases")+'</span><span style="margin-left:auto;display:flex;gap:6px"><button type="button" class="btn sm" data-pdrev="approve">Approve</button><button type="button" class="btn outline sm" data-pdrev="flag">Flag</button>'+(rv.status!=="pending"?'<button type="button" class="btn outline sm" data-pdrev="reopen">Reopen</button>':"")+'</span></div>'+
     (warn&&warn.length?'<p class="msg" style="color:var(--amber)">Numbers not found in the counts or the cases: '+esc(warn.join(", "))+'. Check them before approving.</p>':"")+'<div id="pdedit">'+body+'</div></div></div>';
   d.querySelectorAll("textarea").forEach(pdGrow);}
-const usD=iso=>{const m=/^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso||""));return m?m[2]+"/"+m[3]+"/"+m[1]:String(iso||"");};
+const MONS3=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+const pdD=iso=>{const m=/^([0-9]{4})-([0-9]{2})-([0-9]{2})/.exec(String(iso||""));return m?m[3]+" "+MONS3[Number(m[2])-1]+" "+m[1]:String(iso||"");};
+const usD=pdD;
 function pdGrow(t){t.style.height="auto";t.style.height=Math.min(t.scrollHeight+2,640)+"px";}
-function pdCollect(){const k=paderUi.part,box=$("pdedit"),rep=paderUi.rep;if(!box)return null;const out={};
-  box.querySelectorAll("[data-pfield]").forEach(t=>{out[t.dataset.pfield]=t.value;});
+function pdCollect(){const k=paderUi.part,box=$("pdedit");if(!box)return null;const out={};
+  if(k==="cover"){out.meta={};box.querySelectorAll("[data-pmeta]").forEach(x=>{out.meta[x.dataset.pmeta]=x.value;});return out;}
+  out.fields={};box.querySelectorAll("[data-pfield]").forEach(t=>{out.fields[t.dataset.pfield]=t.value;});
   const rowsOf=tb=>[...tb.querySelectorAll("tbody tr")].map(tr=>[...tr.querySelectorAll("[data-pcell]")].map(x=>x.value));
-  if(k==="s23"){out.tables={};box.querySelectorAll("[data-ptable]").forEach(tb=>{out.tables[tb.dataset.ptable.split(".")[1]]=rowsOf(tb);});}
-  else{const tb=box.querySelector("[data-ptable]");if(tb)out.rows=rowsOf(tb);}
-  if(k==="s2")out.cases=[...box.querySelectorAll("[data-pcase]")].map(el=>{const g=n=>(el.querySelector('[data-pc="'+n+'"]')||{}).value||"";return{caseNo:g("caseNo"),kind:g("kind"),narrative:g("narrative"),discussion:g("discussion")};});
-  if(k==="cover"){out.meta={};box.querySelectorAll("[data-pmeta]").forEach(x=>{out.meta[x.dataset.pmeta]=x.value;});}
+  out.tables={};box.querySelectorAll("[data-ptable]").forEach(tb=>{out.tables[tb.dataset.ptable]=rowsOf(tb);});
+  if(box.querySelector("[data-pcase]")||k==="clin")out.reports=[...box.querySelectorAll("[data-pcase]")].map(el=>{const g=n=>(el.querySelector('[data-pc="'+n+'"]')||{}).value||"";return{caseNo:g("caseNo"),title:g("title"),pmid:g("pmid"),narrative:g("narrative"),author:g("author"),clinical:g("clinical")};});
   return out;}
 async function pdSave(){clearTimeout(paderUi.saveT);if(!paderUi.dirty)return;paderUi.dirty=false;const k=paderUi.part,c=pdCollect();if(!c)return;const s=$("pdsaved");if(s)s.textContent="Saving…";
   try{if(k==="cover"){const r=await api("pader",{action:"meta",id:paderUi.open,meta:c.meta});paderUi.rep=r.report;}
-    else{const r=await api("pader",{action:"save",id:paderUi.open,part:k,...c});paderUi.warn[k]=r.unsupported||[];const p=paderUi.rep.parts[k];Object.assign(p,c,{source:"edited",review:{status:"pending"}});}
+    else{const r=await api("pader",{action:"save",id:paderUi.open,part:k,...c});paderUi.warn[k]=r.unsupported||[];const p=paderUi.rep.parts[k];p.fields=c.fields;p.tables=c.tables;if(c.reports)p.reports=c.reports;p.source="edited";p.review={status:"pending"};}
     if(s)s.textContent="Saved "+nowShort();}catch(e){if(s)s.textContent="Not saved";message(e.message,true);paderUi.dirty=true;}}
+async function pdLogo(file){if(!file)return;if(file.size>3e6){message("Choose an image under 3 MB.",true);return;}
+  const url=URL.createObjectURL(file),img=new Image();await new Promise((ok,bad)=>{img.onload=ok;img.onerror=bad;img.src=url;}).catch(()=>null);URL.revokeObjectURL(url);
+  if(!img.naturalWidth){message("That file is not an image.",true);return;}
+  const sc=Math.min(1,600/img.naturalWidth,300/img.naturalHeight),w=Math.max(1,Math.round(img.naturalWidth*sc)),h=Math.max(1,Math.round(img.naturalHeight*sc)),cv=document.createElement("canvas");cv.width=w;cv.height=h;const g=cv.getContext("2d");g.fillStyle="#fff";g.fillRect(0,0,w,h);g.drawImage(img,0,0,w,h);
+  await api("pader",{action:"logo",id:paderUi.open,data:cv.toDataURL("image/jpeg",0.9),w,h});message("Logo added to the running header.");await paderOpen(paderUi.open);}
 document.addEventListener("input",e=>{if(!e.target.closest||!e.target.closest("#pdedit"))return;if(e.target.tagName==="TEXTAREA")pdGrow(e.target);paderUi.dirty=true;const s=$("pdsaved");if(s)s.textContent="Unsaved changes…";clearTimeout(paderUi.saveT);paderUi.saveT=setTimeout(pdSave,1200);});
-document.addEventListener("change",e=>{if(e.target.closest&&e.target.closest("#pdedit")){paderUi.dirty=true;clearTimeout(paderUi.saveT);paderUi.saveT=setTimeout(pdSave,400);}});
-document.addEventListener("click",async e=>{const t=e.target.closest&&e.target.closest("[data-pdregref],[data-pdschstop]");if(!t)return;t.disabled=true;
-  try{if(t.dataset.pdregref){message("Downloading the DME list and the EU actions from EMA…");const r=await api("pader",{action:"regulatory_refresh"});message("EMA: DME list "+(r.dme&&r.dme.ok?r.dme.terms+" terms":"not updated ("+(r.dme&&r.dme.error)+")")+" · EU actions "+Object.entries(r.eu||{}).map(([k,v])=>k+" "+(v.ok?v.records:"failed")).join(", "),!(r.dme&&r.dme.ok));}
+document.addEventListener("change",e=>{if(e.target.dataset&&e.target.dataset.pdlogo){pdLogo(e.target.files[0]).catch(err=>message(err.message,true));return;}if(e.target.closest&&e.target.closest("#pdedit")){paderUi.dirty=true;clearTimeout(paderUi.saveT);paderUi.saveT=setTimeout(pdSave,400);}});
+document.addEventListener("click",async e=>{const t=e.target.closest&&e.target.closest("[data-pdregref],[data-pdschstop],[data-pdlogodel]");if(!t)return;t.disabled=true;
+  try{if(t.dataset.pdlogodel){await api("pader",{action:"logo",id:paderUi.open,remove:true});await paderOpen(paderUi.open);return;}if(t.dataset.pdregref){message("Downloading the DME list and the EU actions from EMA…");const r=await api("pader",{action:"regulatory_refresh"});message("EMA: DME list "+(r.dme&&r.dme.ok?r.dme.terms+" terms":"not updated ("+(r.dme&&r.dme.error)+")")+" · EU actions "+Object.entries(r.eu||{}).map(([k,v])=>k+" "+(v.ok?v.records:"failed")).join(", "),!(r.dme&&r.dme.ok));}
     else if(t.dataset.pdschstop){if(!confirm("Stop making drafts for this schedule? Existing reports stay."))return;await api("pader",{action:"schedule_stop",id:t.dataset.pdschstop});}
     await loadPader();}catch(err){message(err.message,true);}finally{t.disabled=false;}});
 document.addEventListener("click",async e=>{const t=e.target.closest&&e.target.closest("[data-pdcreate],[data-pdopen],[data-pdpart],[data-pdrev],[data-pdai],[data-pdaicase],[data-pdexp],[data-pdrefresh],[data-pdrowadd],[data-pdrowdel],[data-pdcaseadd],[data-pdcasedel],[data-pdclose]");if(!t)return;
@@ -14797,10 +14987,10 @@ document.addEventListener("click",async e=>{const t=e.target.closest&&e.target.c
     if(t.dataset.pdpart){paderUi.part=t.dataset.pdpart;pdRender();return;}
     if(t.dataset.pdrowadd){const key=t.dataset.pdrowadd,tb=document.querySelector('[data-ptable="'+key+'"] tbody'),n=document.querySelectorAll('[data-ptable="'+key+'"] thead th').length-1;const tr=document.createElement("tr");tr.innerHTML=Array.from({length:n},(_,j)=>'<td><textarea rows="1" data-pcell="'+j+'"></textarea></td>').join("")+'<td class="pdx"></td>';tb.appendChild(tr);tr.querySelector("textarea").focus();paderUi.dirty=true;return;}
     if(t.dataset.pdrowdel){t.closest("tr").remove();paderUi.dirty=true;await pdSave();pdRender();return;}
-    if(t.dataset.pdcaseadd){const c=pdCollect();c.cases.push({caseNo:"",kind:"initial",narrative:"",discussion:""});await api("pader",{action:"save",id,part:"s2",...c});Object.assign(paderUi.rep.parts.s2,c);pdRender();return;}
-    if(t.dataset.pdcasedel){if(!confirm("Remove this case from section 2?"))return;const c=pdCollect();c.cases.splice(Number(t.dataset.pdcasedel),1);await api("pader",{action:"save",id,part:"s2",...c});Object.assign(paderUi.rep.parts.s2,c);pdRender();return;}
-    if(t.dataset.pdai||t.dataset.pdaicase){t.disabled=true;t.textContent="Writing…";const [field,idx]=t.dataset.pdaicase?t.dataset.pdaicase.split("|"):[t.dataset.pdai,0];
-      const r=await api("pader",{action:"ai",id,part:paderUi.part,field,index:Number(idx)});
+    if(t.dataset.pdcaseadd){const c=pdCollect();c.reports.push({caseNo:"",title:"",pmid:"",narrative:"",author:"",clinical:""});await api("pader",{action:"save",id,part:"clin",...c});Object.assign(paderUi.rep.parts.clin,c);pdRender();return;}
+    if(t.dataset.pdcasedel){if(!confirm("Remove this report from the narrative summary?"))return;const c=pdCollect();c.reports.splice(Number(t.dataset.pdcasedel),1);await api("pader",{action:"save",id,part:"clin",...c});Object.assign(paderUi.rep.parts.clin,c);pdRender();return;}
+    if(t.dataset.pdai||t.dataset.pdaicase){t.disabled=true;t.textContent="Writing…";const [rf,idx]=t.dataset.pdaicase?t.dataset.pdaicase.split("|"):["",0];
+      const r=await api("pader",{action:"ai",id,part:paderUi.part,field:t.dataset.pdai||"",rfield:rf,index:Number(idx)});
       if(r.rejected){message(r.message,true);}else{message("AI draft added ("+r.tokens+" tokens). Read it before approving.");}
       await paderOpen(id);return;}
     if(t.dataset.pdrev){const dec=t.dataset.pdrev;let note="";if(dec==="flag"){note=prompt("What must change in this part? (recorded)","");if(!note)return;}

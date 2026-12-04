@@ -1186,3 +1186,57 @@ Line Listing → "Periodic Adverse Drug Experience Report (PADER)" (managers). T
 - `EMA_GAP_MS` sets the pause between downloads (default 4000).
 
 **Tests:** `test/regulatory.test.mjs`, using synthetic EMA-shaped workbooks.
+
+## PADER on the FDA ANDA template (2026-12)
+
+The PADER now follows the FDA ANDA Periodic Adverse Drug Experience Report template (21 CFR 314.80(c)(2)). It replaces the earlier company form. A report made on the earlier form moves to the template when it is next opened. Its report details are kept, and its parts are filled again from the cases.
+
+**Report details (cover page):**
+- Application type and number, product name and strength, indication, approval date, report type (Annual or Quarterly PADER), reporting period, date of the report, company name and address.
+- Report number, written as an ordinal ("10th Annual PADER").
+- MedDRA version, the ESG submission date and the reference safety information.
+- An optional confidentiality statement. When it is left empty, the standard text with the company name is used.
+- An optional company logo. The browser converts it to JPEG.
+
+**Parts (15 in all, each approved separately):**
+- **Overview of adverse drug experiences.** Counts are written as words with digits, for example "seven (07)": non-serious labeled and unlabeled reports, serious labeled reports, and 15-day alert reports (initial and follow-up).
+- **Narrative summary and analysis:**
+  - 15-day alert reports by source: domestic or foreign, literature or spontaneous.
+  - Summary tabulations by SOC, with the DME events named.
+  - Non-most suspect drug reports.
+  - Narrative summary and clinical significance. Each 15-day alert report gets three texts:
+    - **Narrative:** "This literature case was identified on … and it refers to a …-year-old … patient who experienced …"
+    - **Author's comment:** taken from the case's reporter comments.
+    - **Clinical significance:** listed or unlisted as per the RSI, serious or non-serious, causality, confounders, and "will be further evaluated through routine pharmacovigilance activities".
+  - Cases with fatal outcome.
+- **Actions taken since last report:**
+  - Labeling changes and investigational studies.
+  - Foreign actions: the EMA PSUSA outcomes, PRAC/CMDh referrals and DHPCs for the substance in the period, with an editable table.
+  - New safety information.
+- **Non-expedited ICSRs submitted as XML files to FDA-ESG.** Domestic non-15-day cases with a recorded submission date.
+- **Conclusion.**
+- **Appendices 1 to 6:**
+  1. Overview tables by report type and by geographic source.
+  2. Line listing of the 15-day alert reports by source: Manufacturer's Report ID, PT and submission date.
+  3. SOC × PT tabulation by source (spontaneous, study, literature), seriousness and labeledness, with the total number of AEs and cases.
+  4. Non-most suspect drug reports.
+  5. Index listing of serious labeled and non-serious reports.
+  6. U.S. labeling.
+
+**Classification rules:**
+- **15-day alert report:** a case that is serious and not confirmed as listed.
+- **Domestic:** the country is the United States.
+- **Follow-up:** the case is a follow-up of an earlier case.
+- **Non-most suspect drug report:** the product is in the case only as a concomitant or interacting drug.
+- **Source:** literature, unless the case is a spontaneous (social) or study report.
+
+**Word and PDF files (US Letter, Times):**
+- A boxed running header on every page: "CONFIDENTIAL", "ANDA-Periodic Adverse Drug Experience Report (PADER)", the product and strength, and "5.3.6- Reports of Post-Marketing Experience", with the logo and company name on the right.
+- The page number under a grey rule.
+- Section titles letter-spaced over a heavy rule; subsections centred over a thin dark-red rule.
+- Grey-header tables. The Appendix 3 matrix uses merged header cells.
+- A table of contents with page numbers:
+  - In the Word file it is a real contents field, which Word updates when the file is opened.
+  - In the PDF the text is justified using Times metrics.
+
+**AI:** AI can draft any text and the narrative and clinical significance of each report, with no budget cap. Numbers are checked against the counts and the case, and a reply that states a number not found there is not used. The appendix tables are counted from the cases, not written by AI.
