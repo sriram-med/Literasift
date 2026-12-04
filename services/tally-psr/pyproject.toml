@@ -1,0 +1,13 @@
+[project]
+name = "tally-psr"
+version = "0.1.0"
+description = "Periodic safety reports from ICSR exports, where every number is counted by code and every section is reviewed by a person."
+requires-python = ">=3.11"
+dependencies = ["pandas>=2.2", "openpyxl>=3.1"]
+
+[project.scripts]
+tally-psr = "tallypsr.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
