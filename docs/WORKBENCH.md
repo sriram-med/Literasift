@@ -1085,3 +1085,33 @@ See `docs/RELEASE-ROADMAP.md` for the full plan. Rehearsed with a synthetic clie
 - **Follow-ups.** Owners and due dates were already on My Desk; the owner must be someone who can edit the case.
 - **Approved releases.** Every issued release is recorded on the case (`releases`). When the source evidence changes after approval, the package download serves the release as approved, byte for byte, with the header `X-LiteraSift-Release: as-approved …; source evidence changed since approval`. `{action:"releases"}` lists them.
 - **Exit-gate test.** `test/phase3-review.test.mjs` takes one case and one follow-up through confirmation, QC return, approval, signature and export, then checks the package is reproduced after new evidence arrives.
+
+## Periodic safety report (PADER-style), 2026-12
+
+**Where:** Line Listing → "Periodic safety report (PADER-style)". Managers only. API: `POST /api/pader` with the actions `create`, `list`, `get`, `ai`, `review` and `export`.
+
+**Approach:** taken from AutoPADER AI (github.com/akhiranandan-04/AutoPADER-AI). That repository publishes no licence, so none of its code, prompts or data is used. This is an independent implementation on LiteraSift's own cases.
+
+**Building a report:**
+- **Cases:** a report covers the valid cases of one client and molecule (or all of them) whose awareness date, receipt date or creation date falls in the period. Archived cases and cases closed as "not a valid ICSR" are left out.
+- **Evidence:** every figure is counted by code and stored as an evidence item. Each item has an id, a value, its provenance and the case numbers behind it. The figures cover:
+  - totals, approved, serious, non-serious and fatal cases
+  - 15-day reports (serious and not confirmed as listed), and any past the clock with no recorded hand-off
+  - sex, age band and country
+  - top reactions, serious reactions and outcomes
+  - monthly counts and the median-plus-MAD check of unusual months
+- **Sections:** narrative summary, summary of cases, reaction analysis, serious cases and 15-day reports, trends, and history of safety actions. Each section sees only its own evidence, and its first narrative is written by rules from that evidence.
+- **Safety actions:** taken from what the person typed. They are never inferred, and never written by AI.
+
+**AI narratives ("Write with AI"):**
+- The model is sent only that section's evidence.
+- Its text is kept only when every number in it appears in that evidence; otherwise it is rejected, recorded in the audit trail, and the rules text stays.
+- The call goes through the AI budget and the usage ledger (task `pader.ai`).
+
+**Review:**
+- A reviewer approves, flags (with a note) or edits each section.
+- An edit that introduces a number not in the evidence needs explicit confirmation.
+- "Issue report" exports Markdown only when every section is approved; a draft can be exported at any time.
+- The export holds the sections, a case index, a traceability appendix (each section's evidence with provenance and cases) and a manifest with the evidence SHA-256.
+
+**Test:** `test/pader.test.mjs`.

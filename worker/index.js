@@ -4675,6 +4675,100 @@ function seriesSummary(cases) {
     events:tally(c => norm(c).events.map(e => v(e.pt) || v(e.verbatim)).filter(Boolean)), products:tally(c => v(firstSuspect(norm(c))?.name)), countries:tally(c => v(norm(c).patient.country)), sex:tally(c => v(norm(c).patient.sex) || "Unknown"), ages:tally(band),
     monthly, trend:{ ...trend, hikes:trend.hikes.map(h => h.month), basis:monthly.length < 4 ? "Too few months to judge a trend (needs at least 4)." : "Months above the upper limit are flagged." } };
 }
+// ---- Periodic safety report (PADER-style) from the cases of one client and molecule over a period.
+// The approach follows AutoPADER AI (github.com/akhiranandan-04/AutoPADER-AI): figures are counted by code, never by a model; each figure is an evidence item
+// with an id, a value and its provenance; a section sees only its own evidence; a narrative written by AI is kept only when every number in it is in that
+// section's evidence; and a person approves, flags or edits every section before the report can be issued. That repository publishes no licence, so none of
+// its code or prompt text is used here: this is an independent implementation on LiteraSift's own cases.
+const PADER_SECTIONS = [
+  ["summary", "Narrative summary", /^(period\.|case\.(total|approved|serious|nonserious|fatal|expedited)$|reaction\.top\.1$)/],
+  ["cases", "Summary of cases", /^(case\.|sex\.|age\.|country\.)/],
+  ["reactions", "Reaction analysis", /^(reaction\.|outcome\.)/],
+  ["serious", "Serious cases and 15-day reports", /^(case\.(serious|fatal|expedited|expedited_late)$|serious_reaction\.)/],
+  ["trends", "Trends", /^(month\.|trend\.)/],
+  ["actions", "History of safety actions", /^actions\./]
+];
+const PADER_ENGINE = "pader-1";
+const paderDate = c => String(v(c.data?.dates?.awareness) || c.data?.receipt_date || c.createdAt || "").slice(0, 10);
+function paderCases(state, opts) {
+  const client = (state.clients || []).find(x => x.id === opts.client), mol = String(opts.molecule || "").toLowerCase().trim();
+  return (state.cases || []).filter(c => !c.archived && c.status !== "Closed: not a valid ICSR" && (!client || samePf({ portfolio:client.name }, c.portfolio) || c.portfolio === client.name)
+    && (!mol || String(c.molecule || "").toLowerCase() === mol || normalizeCase(c.data).products.some(p => p.role === "suspect" && String(v(p.name)).toLowerCase().includes(mol)))
+    && paderDate(c) >= opts.from && paderDate(c) <= opts.to).sort((a, b) => paderDate(a).localeCompare(paderDate(b)) || String(a.number).localeCompare(String(b.number)));
+}
+function paderEvidence(state, opts) {
+  const list = paderCases(state, opts), ev = [], put = (id, value, cases, how) => ev.push({ id, value:String(value), cases:(cases || []).slice(0, 500), provenance:PADER_ENGINE + " " + how });
+  const norm = c => normalizeCase(c.data), cls = c => caseClass(c), tl = c => caseTimeline(state, c, opts.to);
+  const serious = list.filter(c => cls(c).serious), fatal = list.filter(c => norm(c).events.some(e => e.seriousness?.death)), expedited = serious.filter(c => cls(c).listedness !== "listed");
+  const late = expedited.filter(c => tl(c).due && tl(c).due < (c.handoffs?.[0]?.at || c.sentAt || opts.to).slice(0, 10) && !c.sentAt);
+  const nums = l => l.map(c => c.number);
+  put("period.from", opts.from, [], "reporting period start"); put("period.to", opts.to, [], "reporting period end");
+  put("case.total", list.length, nums(list), "valid cases (not closed as not a valid ICSR, not archived) dated in the period by awareness or receipt date");
+  put("case.approved", list.filter(c => c.approval?.status === "approved").length, nums(list.filter(c => c.approval?.status === "approved")), "cases with a medical approval");
+  put("case.serious", serious.length, nums(serious), "cases with any seriousness criterion or a serious tag");
+  put("case.nonserious", list.length - serious.length, nums(list.filter(c => !cls(c).serious)), "cases without a seriousness criterion");
+  put("case.fatal", fatal.length, nums(fatal), "cases with death as a seriousness criterion");
+  put("case.expedited", expedited.length, nums(expedited), "serious cases not confirmed as listed (15-day reports)");
+  put("case.expedited_late", late.length, nums(late), "15-day reports whose clock had passed without a recorded hand-off");
+  const tally = (prefix, keyOf, limit, how) => { const map = new Map(); for (const c of list) for (const k of new Set([].concat(keyOf(c)).filter(Boolean))) (map.get(k) || map.set(k, []).get(k)).push(c.number);
+    [...map].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0])).slice(0, limit).forEach(([k, n], i) => put(prefix + "." + (prefix === "reaction" ? "top." + (i + 1) : k.toLowerCase().replace(/[^a-z0-9]+/g, "_")), prefix === "reaction" ? k + ": " + n.length : n.length, n, how + (prefix === "reaction" ? "" : " (" + k + ")"))); };
+  const band = c => { const p = norm(c).patient, n = Number(v(p.age)); if (!v(p.age) || !Number.isFinite(n)) return "unknown"; const y = /month/i.test(v(p.age_unit)) ? n / 12 : /week/i.test(v(p.age_unit)) ? n / 52 : /day|hour/i.test(v(p.age_unit)) ? n / 365 : n; return y < 2 ? "under 2" : y < 18 ? "2 to 17" : y < 65 ? "18 to 64" : "65 and over"; };
+  tally("sex", c => (v(norm(c).patient.sex) || "unknown").toLowerCase(), 5, "cases by patient sex");
+  tally("age", band, 6, "cases by age band from the recorded age and unit");
+  tally("country", c => v(norm(c).patient.country) || v(norm(c).reporter.country) || "unknown", 10, "cases by country of occurrence, else reporter country");
+  tally("reaction", c => norm(c).events.map(e => v(e.pt) || v(e.verbatim)).filter(Boolean), 10, "cases reporting the reaction (MedDRA PT where coded, else verbatim)");
+  const st = new Map(); for (const c of serious) for (const e of norm(c).events) { const k = v(e.pt) || v(e.verbatim); if (k && Object.values(e.seriousness || {}).some(Boolean)) (st.get(k) || st.set(k, new Set()).get(k)).add(c.number); }
+  [...st].sort((a, b) => b[1].size - a[1].size || a[0].localeCompare(b[0])).slice(0, 10).forEach(([k, n], i) => put("serious_reaction.top." + (i + 1), k + ": " + n.size, [...n], "serious reactions by number of cases"));
+  tally("outcome", c => norm(c).events.map(e => v(e.outcome) || "unknown"), 8, "cases by reaction outcome");
+  const months = new Map(); for (const c of list) { const m = paderDate(c).slice(0, 7); (months.get(m) || months.set(m, []).get(m)).push(c.number); }
+  const monthly = [...months].sort((a, b) => a[0].localeCompare(b[0])).map(([month, n]) => ({ month, count:n.length, cases:n }));
+  monthly.forEach(m => put("month." + m.month, m.count, m.cases, "cases dated in " + m.month));
+  const trend = robustHikes(monthly);
+  put("trend.months", monthly.length, [], "months with at least one case");
+  put("trend.upper", trend.upper, [], "upper limit of a usual month: median + 2 x scaled MAD, floor 1");
+  put("trend.hikes", trend.hikes.length ? trend.hikes.map(h => h.month).join(", ") : "none", trend.hikes.flatMap(h => h.cases), monthly.length < 4 ? "too few months to judge (needs 4)" : "months above the upper limit");
+  put("actions.recorded", String(opts.actions || "").trim() ? "supplied" : "none supplied", [], "safety actions entered by the person who made the report");
+  return { cases:list, evidence:ev };
+}
+const paderVal = (ev, id) => ev.find(e => e.id === id)?.value;
+// The narrative each section gets without AI: plain sentences assembled from its evidence only.
+function paderRulesText(key, ev, opts) {
+  const g = id => paderVal(ev, id), list = pre => ev.filter(e => e.id.startsWith(pre)), n = Number(g("case.total") || 0);
+  if (key === "summary") return n ? "Between " + g("period.from") + " and " + g("period.to") + ", " + n + " valid case" + (n === 1 ? "" : "s") + " were recorded for this report, " + g("case.approved") + " of them medically approved. " + g("case.serious") + " were serious (" + g("case.fatal") + " fatal) and " + g("case.nonserious") + " non-serious; " + g("case.expedited") + " qualified as 15-day reports." + (g("reaction.top.1") ? " The most frequent reaction was " + g("reaction.top.1").replace(/: (\d+)$/, " ($1 cases)") + "." : "") : "No valid case was recorded between " + g("period.from") + " and " + g("period.to") + ".";
+  if (key === "cases") return n ? "By sex: " + list("sex.").map(e => e.provenance.match(/\(([^)]+)\)$/)?.[1] + " " + e.value).join(", ") + ". By age: " + list("age.").map(e => e.provenance.match(/\(([^)]+)\)$/)?.[1] + " " + e.value).join(", ") + ". By country: " + list("country.").map(e => e.provenance.match(/\(([^)]+)\)$/)?.[1] + " " + e.value).join(", ") + "." : "There are no cases to summarise.";
+  if (key === "reactions") return list("reaction.top.").length ? "Reactions by number of cases: " + list("reaction.top.").map(e => e.value).join("; ") + ". Outcomes: " + list("outcome.").map(e => e.provenance.match(/\(([^)]+)\)$/)?.[1] + " " + e.value).join(", ") + "." : "No reaction was recorded in the period.";
+  if (key === "serious") return Number(g("case.serious") || 0) ? g("case.serious") + " serious case" + (g("case.serious") === "1" ? "" : "s") + ", " + g("case.expedited") + " reported as 15-day reports" + (Number(g("case.expedited_late")) ? " (" + g("case.expedited_late") + " past the clock without a recorded hand-off)" : "") + ". Serious reactions: " + (list("serious_reaction.").map(e => e.value).join("; ") || "none coded") + "." : "No serious case was recorded in the period.";
+  if (key === "trends") return Number(g("trend.months") || 0) < 4 ? "Cases fell in " + g("trend.months") + " month" + (g("trend.months") === "1" ? "" : "s") + ", too few to judge a trend. Monthly counts: " + (list("month.").map(e => e.id.slice(6) + " " + e.value).join(", ") || "none") + "." : "Monthly counts: " + list("month.").map(e => e.id.slice(6) + " " + e.value).join(", ") + ". Months above the usual range (upper limit " + g("trend.upper") + "): " + g("trend.hikes") + ". This is a count comparison, not a signal assessment.";
+  if (key === "actions") return String(opts.actions || "").trim() || "No safety action was supplied for this period. None is inferred.";
+  return "";
+}
+// Every number a narrative states must be one of its section's evidence values (or a date of the period); anything else rejects the narrative.
+function paderGrounding(text, ev) {
+  const allowed = new Set(); for (const e of ev) for (const m of String(e.value + " " + e.id + " " + (e.provenance || "")).matchAll(/\d+(?:[.,]\d+)*/g)) allowed.add(m[0].replace(/,/g, ""));
+  const unsupported = uniq([...String(text).matchAll(/\d+(?:[.,]\d+)*/g)].map(m => m[0].replace(/,/g, "")).filter(x => !allowed.has(x)));
+  return { ok:!unsupported.length, unsupported };
+}
+async function paderCreate(env, state, opts, by) {
+  const { cases, evidence } = paderEvidence(state, opts), at = new Date().toISOString();
+  const sections = Object.fromEntries(PADER_SECTIONS.map(([key, title, re]) => { const ev = evidence.filter(e => re.test(e.id)); return [key, { title, evidenceIds:ev.map(e => e.id), text:paderRulesText(key, ev, opts), source:"rules", grounding:{ ok:true, unsupported:[] }, review:{ status:"pending" } }]; }));
+  const caseIndex = cases.map(c => { const d = normalizeCase(c.data), k = caseClass(c); return { number:c.number, date:paderDate(c), pmid:c.pmid, serious:k.serious, listedness:k.listedness, sex:v(d.patient.sex), age:ageText(d.patient), country:v(d.patient.country), reactions:d.events.map(e => v(e.pt) || v(e.verbatim)).filter(Boolean).join("; "), approved:c.approval?.status === "approved" }; });
+  const rep = { id:crypto.randomUUID(), client:opts.client || "", clientName:(state.clients || []).find(c => c.id === opts.client)?.name || "", molecule:opts.molecule || "", from:opts.from, to:opts.to, createdAt:at, by, engine:PADER_ENGINE,
+    dataSha256:await sha256Hex(canonicalJson(evidence)), caseVersions:cases.map(c => c.number + "@" + (c.editRevision || c.updatedAt || "")), evidence, sections, caseIndex, actions:String(opts.actions || "").slice(0, 4000) };
+  await write(env, d => { d.paderReports = [rep, ...(d.paderReports || [])].slice(0, 60); });
+  await audit(env, { by, action:"pader.create", target:(rep.clientName || "all clients") + " · " + (rep.molecule || "all molecules"), detail:{ id:rep.id, from:rep.from, to:rep.to, cases:cases.length, dataSha256:rep.dataSha256 } });
+  return rep;
+}
+function paderMarkdown(rep, { draft = false } = {}) {
+  const all = Object.values(rep.sections).every(s => s.review.status === "approved"), L = [], esc2 = x => String(x ?? "").replace(/\|/g, "\\|");
+  L.push("# Periodic safety report (PADER-style): " + (rep.molecule || "all molecules") + (rep.clientName ? " — " + rep.clientName : ""), "", "Reporting period: " + rep.from + " to " + rep.to + "  ", "Generated " + rep.createdAt.slice(0, 10) + " by " + rep.by + " · LiteraSift " + rep.engine + "  ", (all && !draft ? "Status: every section approved by a reviewer." : "Status: DRAFT — not every section is approved."), "");
+  for (const [key, title] of PADER_SECTIONS) { const s = rep.sections[key]; L.push("## " + title, "", s.text, "", "_" + (s.source === "ai" ? "Narrative written by AI from this section's evidence only (" + (s.model || "model") + "); every number checked against the evidence." : s.source === "edited" ? "Narrative edited by " + (s.review.by || "a reviewer") + "." : "Narrative assembled by rules from this section's evidence.") + " Review: " + s.review.status + (s.review.by ? " by " + s.review.by + " on " + String(s.review.at || "").slice(0, 10) : "") + (s.review.note ? " — " + s.review.note : "") + "_", ""); }
+  L.push("## Case index", "", "| Case | Date | PMID | Serious | Listedness | Sex | Age | Country | Reactions | Approved |", "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
+  for (const c of rep.caseIndex) L.push("| " + [c.number, c.date, c.pmid, c.serious ? "Yes" : "No", c.listedness, c.sex, c.age, c.country, c.reactions, c.approved ? "Yes" : "No"].map(esc2).join(" | ") + " |");
+  L.push("", "## Appendix: traceability", "");
+  for (const [key, title] of PADER_SECTIONS) { L.push("### " + title, "", "| Evidence | Value | Provenance | Cases |", "| --- | --- | --- | --- |"); for (const id of rep.sections[key].evidenceIds) { const e = rep.evidence.find(x => x.id === id); L.push("| " + [e.id, e.value, e.provenance, e.cases.slice(0, 20).join(", ") + (e.cases.length > 20 ? " …" : "")].map(esc2).join(" | ") + " |"); } L.push(""); }
+  L.push("### Manifest", "", "- Report id: " + rep.id, "- Evidence SHA-256: " + rep.dataSha256, "- Engine: " + rep.engine, "- Cases and versions: " + rep.caseVersions.length, "- Method: figures counted by code; a section sees only its own evidence; AI text kept only when every number in it is in that evidence; each section reviewed by a person.", "");
+  return L.join("\n");
+}
 // Coding memory: MedDRA codings a reviewer marked "Reviewed" in earlier cases, offered as hints in the event picker. It is derived from cases, so deleting it never changes a case:
 // a clear date and a list of removed entries decide what still counts. Every deletion is written to the audit trail.
 const memoryKey = (c, e) => c.id + "|" + imeNorm(v(e.verbatim)) + "|" + imeNorm(v(e.pt));
@@ -7730,6 +7824,53 @@ async function apiCore(request, env, path) {
     const d = x => /^\d{4}-\d{2}-\d{2}$/.test(String(x || "")) ? String(x) : "";
     return json(aiEfficiency(state, d(body.from) || aiMonth() + "-01", d(body.to) || "9999-12-31"));
   }
+  if (path === "/api/pader" && viewer) {
+    if (viewer.role !== "manager") return json({ error:"Manager access required." }, 403);
+    const action = String(body.action || "list"), list = state.paderReports || [], rep = list.find(r => r.id === body.id);
+    if (action === "list") return json({ reports:list.map(r => ({ id:r.id, clientName:r.clientName, molecule:r.molecule, from:r.from, to:r.to, createdAt:r.createdAt, by:r.by, cases:r.caseIndex.length, approved:Object.values(r.sections).filter(s => s.review.status === "approved").length, sections:PADER_SECTIONS.length })) });
+    if (action === "create") {
+      const d = x => /^\d{4}-\d{2}-\d{2}$/.test(String(x || "")) ? String(x) : "";
+      if (!d(body.from) || !d(body.to) || body.from > body.to) return json({ error:"Choose the reporting period (start and end dates)." }, 400);
+      if (body.client && !(state.clients || []).some(c => c.id === body.client)) return json({ error:"That client does not exist." }, 400);
+      return json({ report:await paderCreate(env, state, { client:String(body.client || ""), molecule:String(body.molecule || "").slice(0, 120), from:d(body.from), to:d(body.to), actions:body.actions }, email) });
+    }
+    if (!rep) return json({ error:"That report was not found." }, 404);
+    if (action === "get") return json({ report:rep, sectionsOrder:PADER_SECTIONS.map(([k, t]) => [k, t]) });
+    const key = String(body.section || ""), sec = rep.sections[key];
+    if (action === "ai") {
+      if (!sec) return json({ error:"Choose a section." }, 400);
+      if (key === "actions") return json({ error:"Safety actions are never written by AI. Enter them, or state that none were supplied." }, 400);
+      const ev = rep.evidence.filter(e => sec.evidenceIds.includes(e.id)).map(({ id, value, provenance }) => ({ id, value, provenance }));
+      const system = "You write one section of a periodic pharmacovigilance report. Use only the evidence items given. Do not calculate, add, round or infer any number; copy numbers exactly as given. Do not state causality, expectedness, signals, or regulatory actions. Reply JSON {\"text\":\"plain paragraph of at most 120 words\"}.";
+      const r = await aiChat(env, state, [{ role:"system", content:system }, { role:"user", content:JSON.stringify({ section:sec.title, evidence:ev }) }], 260, system.length + JSON.stringify(ev).length, email, "pader.ai", rep.id, null, { mode:"manual" });
+      if (r.error) return json({ error:r.error }, r.status || 502);
+      const text = String(r.json?.text || "").trim().slice(0, 2000), grounding = paderGrounding(text, ev);
+      if (!text) return json({ error:"The AI returned no text. The rules narrative is kept." }, 502);
+      if (!grounding.ok) { await audit(env, { by:email, action:"pader.ai_rejected", target:rep.id, detail:{ section:key, unsupported:grounding.unsupported.join(", ") } }); return json({ rejected:true, unsupported:grounding.unsupported, text, message:"The AI text states numbers that are not in this section's evidence (" + grounding.unsupported.join(", ") + "), so it was not used. The rules narrative is kept." }); }
+      await write(env, d => { const x = (d.paderReports || []).find(y => y.id === rep.id); if (x) x.sections[key] = { ...x.sections[key], text, source:"ai", model:r.model, grounding, review:{ status:"pending" } }; });
+      return json({ ok:true, text, grounding, tokens:r.tokens });
+    }
+    if (action === "review") {
+      if (!sec) return json({ error:"Choose a section." }, 400);
+      const decision = ["approve", "flag", "edit"].includes(body.decision) ? body.decision : "", note = String(body.note || "").trim().slice(0, 1000), at = new Date().toISOString();
+      if (!decision) return json({ error:"Approve, flag or edit the section." }, 400);
+      if (decision === "flag" && note.length < 3) return json({ error:"Say what must change." }, 400);
+      let text = sec.text, grounding = sec.grounding;
+      if (decision === "edit") { text = String(body.text || "").trim().slice(0, 6000); if (text.length < 10) return json({ error:"Enter the section text." }, 400); grounding = paderGrounding(text, rep.evidence.filter(e => sec.evidenceIds.includes(e.id))); if (!grounding.ok && body.confirmNumbers !== true && key !== "actions") return json({ needsConfirm:true, unsupported:grounding.unsupported, error:"These numbers are not in the section's evidence: " + grounding.unsupported.join(", ") + ". Correct them, or confirm that you are stating them on your own authority." }, 409); }
+      await write(env, d => { const x = (d.paderReports || []).find(y => y.id === rep.id); if (!x) return; const s2 = x.sections[key];
+        x.sections[key] = { ...s2, text, grounding, ...(decision === "edit" ? { source:"edited" } : {}), review:{ status:decision === "approve" ? "approved" : decision === "flag" ? "flagged" : "edited", by:email, at, note } }; });
+      await audit(env, { by:email, action:"pader.review", target:rep.id, detail:{ section:key, decision, note } });
+      return json({ ok:true });
+    }
+    if (action === "export") {
+      const all = Object.values(rep.sections).every(s => s.review.status === "approved");
+      if (!all && body.draft !== true) return json({ error:"Every section must be approved before the report is issued. Export a draft to read it meanwhile." }, 409);
+      const md = paderMarkdown(rep, { draft:body.draft === true });
+      await audit(env, { by:email, action:all && body.draft !== true ? "pader.issued" : "pader.draft_export", target:rep.id, detail:{ dataSha256:rep.dataSha256 } });
+      return new Response(md, { headers:{ "Content-Type":"text/markdown; charset=utf-8", "Cache-Control":"no-store", "Content-Disposition":'attachment; filename="PADER-' + safeName(rep.molecule || "all") + "-" + rep.from + "-to-" + rep.to + (all && body.draft !== true ? "" : "-DRAFT") + '.md"' } });
+    }
+    return json({ error:"Unknown action." }, 400);
+  }
   if (path === "/api/library-trace" && viewer) {
     if (viewer.role !== "manager") return json({ error:"Manager access required." }, 403);
     const rows = libraryTrace(state, String(body.client || "")); if (!rows) return json({ error:"Choose a client." }, 400);
@@ -10679,6 +10820,10 @@ html,body{max-width:100%;overflow-x:clip}main{min-width:0}
 .fsrc .fs-l{display:none}label:focus-within>.fsrow{flex-direction:column;align-items:stretch}label:focus-within>.fsrow .fsrc{white-space:normal;max-height:none}label:focus-within>.fsrow .fs-s{display:none}label:focus-within>.fsrow .fs-l{display:inline}label:focus-within>.fsrow .fact{align-self:flex-end}.fsrc:hover{color:var(--fg)}.fsrc.none{cursor:default;font-style:italic}
 .rvbar{position:sticky;top:-18px;z-index:3;display:flex;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;white-space:nowrap;gap:8px;align-items:center;margin:0 0 14px;padding:7px 12px;background:var(--card);border:1px solid var(--border);border-radius:12px;box-shadow:0 6px 16px -12px #0d151266}
 .rvbar b{font-size:13px;margin-right:4px}.rvall{font-size:13px;flex:none}.rvhint{font-size:12px;margin-left:auto;flex:none}@media(max-width:1700px){.rvhint{display:none}}.rvchip{flex:none;display:inline-flex;gap:6px;align-items:center;border:1px solid var(--border);background:var(--bg);border-radius:99px;padding:3px 10px;font-size:13px;font-weight:600;cursor:pointer;color:var(--fg)}.rvchip .fst{margin:0}.rvchip .sub{font-weight:500;font-size:12px}.rvchip:hover{background:var(--accent)}.rvok{color:var(--green);font-weight:600;font-size:13px}
+.pdform{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;align-items:end;margin:0 0 14px}.pdform .wide{grid-column:1/-1}.pdform label{display:grid;gap:4px;font-size:13px}
+.pdhead{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:16px 0 8px;padding-top:12px;border-top:1px solid var(--border)}
+.pdsec{border:1px solid var(--border);border-radius:12px;padding:12px 14px;margin:0 0 10px;background:var(--card)}.pdsech{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.pdsec p{margin:8px 0;max-width:80ch}
+@media(max-width:800px){.pdform{grid-template-columns:1fr 1fr}}
 @media(max-width:900px){#cwpanelbtn{display:none!important}}
 @media(max-width:700px){#casedlg .cw-top{padding:12px 56px 8px 14px}#casedlg .cw-head{grid-template-columns:1fr}#casedlg .cw-actions{flex-direction:column;align-items:stretch}#casedlg .cw-go{justify-content:flex-end}}
 </style>
@@ -14206,6 +14351,36 @@ document.addEventListener("click",e=>{const t=e.target.closest&&e.target.closest
     libTraceOut='<p class="sub">'+esc(r.client)+': '+rows.length+' molecule'+(rows.length===1?"":"s")+', '+miss.length+' without a folder.</p><div class="tablewrap"><table><thead><tr><th>Molecule</th><th>In its folder</th><th>Pulls (with articles)</th><th>Articles linked</th><th>Last pull</th><th>Why no folder</th></tr></thead><tbody>'+
       rows.map(x=>'<tr'+(x.folderArticles?"":' style="background:var(--amber-soft,#fbecd0)"')+'><td><b>'+esc(x.molecule)+'</b>'+(x.formerPortfolio?'<div class="sub">formerly '+esc(x.formerPortfolio)+'</div>':"")+'</td><td>'+x.folderArticles+'</td><td>'+x.pulls+' ('+x.pullsWithArticles+')</td><td>'+x.assignments+(x.archived?' <span class="sub">('+x.archived+' archived)</span>':"")+(x.deletedArticles?' <span class="sub">('+x.deletedArticles+' deleted)</span>':"")+'</td><td>'+(x.lastPull?esc(String(x.lastPull.at).slice(0,16).replace("T"," "))+' · '+esc(x.lastPull.status)+' · '+x.lastPull.count:"-")+'</td><td>'+esc(x.reason||"")+'</td></tr>').join("")+'</tbody></table></div>';
     const box=$("libtraceout");if(box)box.innerHTML=libTraceOut;}).catch(err=>message(err.message,true)).finally(()=>{t.disabled=false;});});
+// Periodic safety report (PADER-style): counts from code with their evidence, a narrative per section (rules, or AI checked against the evidence), and a person's review of every section before issue.
+const paderUi={open:"",list:[]};
+async function loadPader(){const box=$("paderbox");if(!box)return;
+  try{paderUi.list=(await api("pader",{action:"list"})).reports;}catch(e){box.innerHTML="";return;}
+  const y=new Date().getFullYear(),cl=(data.clients||[]).slice().sort((a,b)=>a.name.localeCompare(b.name));
+  const form='<div class="pdform"><label>Client<select id="pdclient"><option value="">All clients</option>'+cl.map(c=>'<option value="'+esc(c.id)+'">'+esc(c.name)+'</option>').join("")+'</select></label><label>Molecule<input id="pdmol" placeholder="e.g. leflunomide (blank for all)"></label><label>From<input type="date" id="pdfrom" value="'+(y-1)+'-01-01"></label><label>To<input type="date" id="pdto" value="'+(y-1)+'-12-31"></label><label class="wide">Safety actions taken in the period (optional, never written by AI)<textarea id="pdactions" rows="2" placeholder="Leave blank if none were supplied"></textarea></label><div><button type="button" class="btn" data-pdcreate="1">Create report</button></div></div>';
+  const rows=paderUi.list.length?'<table class="tbl"><thead><tr><th>Report</th><th>Period</th><th>Cases</th><th>Sections approved</th><th></th></tr></thead><tbody>'+paderUi.list.map(r=>'<tr><td><b>'+esc(r.molecule||"All molecules")+'</b><div class="sub">'+esc(r.clientName||"All clients")+' · '+esc(istT(r.createdAt))+'</div></td><td>'+esc(r.from)+' to '+esc(r.to)+'</td><td>'+r.cases+'</td><td>'+r.approved+' of '+r.sections+'</td><td><button type="button" class="btn outline sm" data-pdopen="'+esc(r.id)+'">Open</button></td></tr>').join("")+'</tbody></table>':'<p class="sub">No report yet.</p>';
+  box.innerHTML=panel("Periodic safety report (PADER-style)",'<p class="sub" style="margin:0 0 10px">Every figure is counted from the cases and listed with the cases behind it. Each section has a narrative written by rules; AI can rewrite one, and its text is kept only if every number in it comes from that section’s figures. A reviewer approves, flags or edits every section before the report is issued.</p>'+form+rows+'<div id="pdview"></div>');
+  if(paderUi.open)paderOpen(paderUi.open);}
+async function paderOpen(id){paderUi.open=id;const v2=$("pdview");if(!v2)return;const r=await api("pader",{action:"get",id}).catch(e=>{message(e.message,true);return null;});if(!r)return;const rep=r.report;
+  const tone=s=>s==="approved"?"green":s==="flagged"?"red":s==="edited"?"blue":"amber";
+  v2.innerHTML='<div class="pdhead"><b>'+esc(rep.molecule||"All molecules")+' · '+esc(rep.clientName||"All clients")+' · '+esc(rep.from)+' to '+esc(rep.to)+'</b><span class="sub">'+rep.caseIndex.length+' cases · evidence '+esc(rep.dataSha256.slice(0,12))+'</span><span style="margin-left:auto;display:flex;gap:6px"><button type="button" class="btn outline sm" data-pdexport="draft">Draft (Markdown)</button><button type="button" class="btn sm" data-pdexport="final">Issue report</button></span></div>'+
+    r.sectionsOrder.map(([k,t])=>{const s=rep.sections[k],ev=rep.evidence.filter(e=>s.evidenceIds.includes(e.id));return '<section class="pdsec"><div class="pdsech"><b>'+esc(t)+'</b>'+badge(s.review.status,tone(s.review.status))+'<span class="sub">'+(s.source==="ai"?"AI narrative, numbers checked":s.source==="edited"?"edited by a reviewer":"rules narrative")+(s.review.note?' · '+esc(s.review.note):"")+'</span></div><p>'+esc(s.text)+'</p>'+
+      '<details><summary class="sub">Evidence ('+ev.length+')</summary><table class="tbl"><tbody>'+ev.map(e=>'<tr><td><code>'+esc(e.id)+'</code></td><td><b>'+esc(e.value)+'</b></td><td class="sub">'+esc(e.provenance)+'</td><td class="sub">'+esc(e.cases.slice(0,8).join(", ")+(e.cases.length>8?" …":""))+'</td></tr>').join("")+'</tbody></table></details>'+
+      '<div class="as-btns"><button type="button" class="btn sm" data-pdrev="approve|'+k+'">Approve</button><button type="button" class="btn outline sm" data-pdrev="flag|'+k+'">Flag</button><button type="button" class="btn outline sm" data-pdrev="edit|'+k+'">Edit</button>'+(k==="actions"?"":'<button type="button" class="btn outline sm" data-pdai="'+k+'">Write with AI</button>')+'</div></section>';}).join("");}
+document.addEventListener("click",async e=>{const t=e.target.closest&&e.target.closest("[data-pdcreate],[data-pdopen],[data-pdrev],[data-pdai],[data-pdexport]");if(!t)return;
+  try{
+    if(t.dataset.pdcreate){t.disabled=true;const r=await api("pader",{action:"create",client:$("pdclient").value,molecule:$("pdmol").value.trim(),from:$("pdfrom").value,to:$("pdto").value,actions:$("pdactions").value});paderUi.open=r.report.id;message("Report created from "+r.report.caseIndex.length+" case"+(r.report.caseIndex.length===1?"":"s")+".");await loadPader();return;}
+    if(t.dataset.pdopen){await paderOpen(t.dataset.pdopen);$("pdview").scrollIntoView({behavior:"smooth",block:"start"});return;}
+    const id=paderUi.open;
+    if(t.dataset.pdai){t.disabled=true;const r=await api("pader",{action:"ai",id,section:t.dataset.pdai});message(r.rejected?r.message:"AI narrative kept: every number is in the section’s evidence ("+r.tokens+" tokens).",Boolean(r.rejected));await paderOpen(id);return;}
+    if(t.dataset.pdrev){const [dec,k]=t.dataset.pdrev.split("|");let body={action:"review",id,section:k,decision:dec};
+      if(dec==="flag"){const n=prompt("What must change in this section? (recorded)","");if(!n)return;body.note=n;}
+      if(dec==="edit"){const cur=(await api("pader",{action:"get",id})).report.sections[k].text,txt=prompt("Edit the section text",cur);if(txt===null)return;body.text=txt;}
+      try{await api("pader",body);}catch(err){if(/not in the section/.test(err.message)&&confirm(err.message+" Keep the text as written?")){body.confirmNumbers=true;await api("pader",body);}else throw err;}
+      await paderOpen(id);await loadPader();return;}
+    if(t.dataset.pdexport){const draft=t.dataset.pdexport==="draft",res=await fetch("/api/pader",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"export",id,draft})});
+      if(!res.ok){const j=await res.json().catch(()=>({}));throw new Error(j.error||"Export failed.");}
+      const a=document.createElement("a");a.href=URL.createObjectURL(await res.blob());a.download=((/filename="([^"]+)"/.exec(res.headers.get("Content-Disposition")||"")||[])[1])||"PADER.md";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),4000);return;}
+  }catch(err){message(err.message,true);}finally{t.disabled=false;}});
 function cwPanelPref(){try{return localStorage.getItem("literasift-cwpanel");}catch(e){return null;}}
 function cwPanelDraw(){const body=document.querySelector("#casedlg .cw-body"),btn=$("cwpanelbtn");if(!body)return;const pref=cwPanelPref();let hidden=pref==="0"||(pref===null&&cwArt.on&&innerWidth<1700&&innerWidth>1250);body.classList.toggle("noassist",hidden);if(btn){btn.setAttribute("aria-pressed",hidden?"false":"true");btn.title=hidden?"Show the workflow panel":"Hide the workflow panel";}}
 function cwPanelToggle(){const body=document.querySelector("#casedlg .cw-body"),hidden=body&&body.classList.contains("noassist");try{localStorage.setItem("literasift-cwpanel",hidden?"1":"0");}catch(e){}cwPanelDraw();}
@@ -14453,7 +14628,7 @@ function render() {
   if(tab==="This Week"&&manager)html='<div id="twbox"><div class="skel"></div><div class="skel"></div></div><h3 style="margin:22px 0 8px">Overview and central monitoring</h3>'+ovHtml;
   if(tab==="Allocation"&&manager)html='<div id="alcbox"><div class="skel"></div><div class="skel"></div></div>';
   if(tab==="Screened")html='<div id="scbox"><div class="skel"></div><div class="skel"></div></div>';
-  if(tab==="Line Listing")html='<div id="llbox"><div class="skel"></div><div class="skel"></div></div>';
+  if(tab==="Line Listing")html='<div id="llbox"><div class="skel"></div><div class="skel"></div></div>'+(data.viewer.role==="manager"?'<div id="paderbox" style="margin-top:16px"></div>':"");
   if(tab==="Team")html=teamHtml();
   if(tab==="Batches") html=(data.viewer.role==="manager"?panel("Evidence queue",'<div id="evqbox"><div class="sub">Loading…</div></div>',"Citation XML, full text and snapshot are fetched after the pull, in their own queue. A pull never waits for them."):"")+clientPullHtml("Backfill a client","Import a date range for every molecule of a client. Tick the molecules to include.","pdat")+
     panel("Batch archive",'<form data-route="evidence" style="margin:0 0 8px"><button class="btn outline">Process pending evidence</button></form>'+clientSections(data.runs,r=>wClient(r.portfolio,r.molecule),list=>table(["Molecule","Date range","Citations","Status","Manifest"],list.map(r=>[esc(r.molecule||r.portfolio)+'<div class="sub">'+esc(r.portfolio)+'</div>',esc(r.from)+" → "+esc(r.to),r.count,badge(r.error||r.status,r.status==="Imported"?"green":"red"),r.status==="Imported"?'<button class="btn outline sm" data-export="'+esc(r.id)+'">CSV</button> <button class="btn outline sm" data-pdfrun="'+esc(r.id)+'">PDF</button> <button class="btn outline sm" data-zip="'+esc(r.id)+'">ZIP</button>':""]),"No batches yet."),"No batches yet."));
@@ -14488,6 +14663,7 @@ function render() {
   if(tab==="This Week"&&$("twbox"))loadThisWeek();
   if(tab==="Search & Pull"&&$("pabox"))loadPulled();
   if(tab==="Line Listing"&&$("llbox"))loadLineListing();
+  if(tab==="Line Listing"&&$("paderbox"))loadPader();
   if(tab==="Planner"&&$("plbox"))loadPlanner();
   if(tab==="My Queue"&&$("mqbox"))loadMyQueue();
   if(tab==="Dashboard"&&$("dbbox"))loadDashboard();
