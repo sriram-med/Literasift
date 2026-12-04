@@ -1153,3 +1153,36 @@ Line Listing → "Periodic Adverse Drug Experience Report (PADER)" (managers). T
 - Drafts carry a DRAFT mark. "Issue" needs every part approved.
 
 **Test:** `test/pader.test.mjs`
+
+## DME list, EU regulatory actions (EMA, PRAC, CMDh) and PADER automation (2026-12)
+
+**EMA Designated Medical Event list:**
+- **Built in:** EMA/326038/2020, 62 Preferred Terms.
+- **Refresh:** refreshed from EMA's published workbook once a day by the scheduler, or with "Update from EMA now" on the PADER panel. A failed download keeps the last good copy.
+- **In cases:** events whose PT, verbatim term or LLT is on the list are marked DME in the case assistant, next to IME.
+- **In the PADER:**
+  - 1.1 states how many events are DMEs and which ones.
+  - The 2.1 line listing adds "DME" to the type of event.
+  - The 2.3 tables mark DME PTs with [DME].
+  - The PADER list shows the DME events per report.
+
+**EU regulatory actions:**
+- **Sources:** EMA's daily "medicines output" workbooks.
+  - PSUSA outcomes: the single assessments of periodic safety reports, including the CMDh positions for nationally authorised products.
+  - Referrals, with the PRAC recommendation date and the CMDh position date.
+  - DHPCs (Direct Healthcare Professional Communications).
+  - Only human medicines are kept. Downloads are spaced out (EMA rate-limits), and a 429 answer is retried once.
+- **Matching:**
+  - The active-substance field must contain the molecule name, a name from its watchlist, or the first word of the product name, as a whole word.
+  - The date must fall in the PADER period. For referrals this is the CMDh position date, else the PRAC recommendation date; for PSUSA outcomes, the publication date; for DHPCs, the dissemination date.
+- **In the PADER:** matches fill a table in section 3 (history of actions taken), with date, type, procedure, outcome and link. The section 3 text says how many were found, or that none was published. The table is editable.
+
+**PADER automation:**
+- **Repeat:** "Repeat every period" saves a schedule. When a scheduled period ends, the scheduler creates the next draft from the cases, the DME list and the EU actions, then tells every manager, with the FDA due date.
+- **Due dates (21 CFR 314.80(c)(2)):** 30 days after the quarter for quarterly PADERs, 60 days after the period for annual ones. The PADER list shows them, coloured when close or overdue, and "Issued" once the final export is made. Schedules can be stopped.
+
+**Settings:**
+- `REGULATORY_REFRESH=off` turns the daily EMA check off.
+- `EMA_GAP_MS` sets the pause between downloads (default 4000).
+
+**Tests:** `test/regulatory.test.mjs`, using synthetic EMA-shaped workbooks.
