@@ -1115,3 +1115,41 @@ See `docs/RELEASE-ROADMAP.md` for the full plan. Rehearsed with a synthetic clie
 - The export holds the sections, a case index, a traceability appendix (each section's evidence with provenance and cases) and a manifest with the evidence SHA-256.
 
 **Test:** `test/pader.test.mjs`.
+
+## PADER in the company form layout (2026-12)
+
+Line Listing → "Periodic Adverse Drug Experience Report (PADER)" (managers). This replaces the earlier six-section periodic report.
+
+**Parts, as in the form:**
+- Cover page and report details: product, strength, application type and number, approval date, Annual or Quarterly and the report number, report date, company, address, MedDRA version, and the ESG date.
+- 1.1 Summary overview
+- 2 Analysis of the 15-day alert reports, with each case written up: Mfr No/Case No, narrative summary and clinical discussion, initial and follow-up separately.
+- 2.1 Line listing of the 15-day reports
+- 2.2 Cases sent as FDA 3500As under another application
+- 2.3 Summary tabulations by System Organ Class: serious and non-serious, each split into unexpected and expected, with totals.
+- 3 History of actions taken, with a conclusion
+- 4 Index line listing, with Table 5
+- 5 FDA 3500A / E2B acknowledgement numbers
+
+**Filled from the cases:**
+- **Classification:** 15-day reports are serious cases not confirmed as listed. Initial and follow-up are told apart by the follow-up link.
+- **Dates:** the date sent to the FDA comes from the case hand-off. Dates are shown as MM/DD/YYYY.
+- **Table 5 and section 5:** these count domestic (US) non-15-day reports.
+- **Edited parts:** a part a person edited is kept when the details change or when "Refresh from cases" is used.
+
+**Editor:**
+- A full-screen editor with the parts on the left.
+- Every narrative and every table cell is editable, with rows to add and remove, and changes save automatically.
+- On saving, numbers that are not in the counts or the cases are flagged to the editor.
+- Each part is approved, flagged or reopened by a person.
+
+**AI ("Write with AI"):**
+- Available on every narrative, including each case's narrative summary and clinical discussion.
+- These calls have no budget limit: the monthly and per-case token limits do not apply, and only a key is needed. Use is still recorded in the usage ledger (`pader.ai`).
+- A draft that states a number or date not found in the case or the counts is not used. Dates are checked as whole tokens.
+
+**Exports:**
+- Word (.docx) and PDF, laid out like the form: cover, table of contents (with page numbers in the PDF), running header from page 2, "Page X of Y", and grey-blue table headers with rotated column headers in 2.1.
+- Drafts carry a DRAFT mark. "Issue" needs every part approved.
+
+**Test:** `test/pader.test.mjs`
