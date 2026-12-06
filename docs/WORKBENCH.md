@@ -1240,3 +1240,9 @@ The PADER now follows the FDA ANDA Periodic Adverse Drug Experience Report templ
   - In the PDF the text is justified using Times metrics.
 
 **AI:** AI can draft any text and the narrative and clinical significance of each report, with no budget cap. Numbers are checked against the counts and the case, and a reply that states a number not found there is not used. The appendix tables are counted from the cases, not written by AI.
+
+## Monthly alerts reconciled over their own month (USV Calcium)
+
+A My NCBI alert can be weekly, monthly or daily. Reconcile used to compare every alert e-mail with the single week it was sent in, so a monthly alert (for example "Monthly-Calcium, Triple A Cal Forte, Triple A Cal", 6 articles) showed far fewer articles in PubMed and in the app than in the e-mail.
+
+Now the cadence is read from the alert's name or subject. A monthly alert covers the same day of the previous month up to the day before it was sent; a daily alert covers the day before. PubMed and the app are counted over those dates, the row says which dates were used, and the upload table shows "monthly alert · covers <from> to <to>". Weekly alerts behave as before.

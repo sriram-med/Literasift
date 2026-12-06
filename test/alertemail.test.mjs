@@ -37,3 +37,25 @@ test("upload compares each email with the app; missing PMIDs can be pulled; reco
   const xl = await withFetch(ncbi.handler, () => t.raw(MANAGER, "/api/reconcile-week", { client: "c1", from: "2026-11-15", to: "2026-11-21", format: "xlsx" }));
   assert.match(xl.headers.get("content-type"), /spreadsheetml/);
 });
+
+test("a monthly alert (USV Calcium) is reconciled over its own month, not the week it was sent in", async () => {
+  const search = '"Calcium hydroxide*" OR "Calcium oxide*" OR "TRIPLE A CAL" OR "TRIPLE A CAL FORTE"', ids = ["43100001", "43100002", "43100003", "43100004", "43100005", "43100006"];
+  const mail = eml(search, "Monthly-Calcium, Triple A Cal Forte, Triple A Cal", ids).replace("Sent on Sunday, 2026 November 22", "Sent on Sunday, 2026 December 06");
+  const e = worker.readAlertEmail(mail);
+  assert.equal(e.sent, "2026-12-06"); assert.equal(e.pmids.length, 6);
+  const t = await makeEnv({ clients: [{ id: "usv", name: "USV", dateBasis: "crdt" }], watches: [{ portfolio: "USV", molecule: "calcium", query: "calcium", customQuery: search, client: "usv" }],
+    articles: Object.fromEntries(ids.map(id => [id, { id, title: "Held " + id }])), assignments: ids.map((id, i) => ({ id: "a" + i, pmid: id, portfolio: "USV", molecules: ["calcium"], reviewer: "", status: "Pending" })) });
+  const up = (await t.call(MANAGER, "/api/alert-emails", { client: "usv", files: [{ name: "calcium.eml", text: mail }] })).body.results[0];
+  assert.equal(up.molecule, "calcium"); assert.equal(up.cadence, "monthly"); assert.deepEqual([up.cover.from, up.cover.to], ["2026-11-06", "2026-12-05"]); assert.equal(up.held, 6);
+  // the six were added to PubMed across November; only one of them in the week before the e-mail
+  const dates = ["2026-11-07", "2026-11-12", "2026-11-18", "2026-11-23", "2026-11-27", "2026-12-02"];
+  const ncbi = fakeNcbi(ids.map((pmid, i) => ({ pmid, date: dates[i] })));
+  const rec = await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/reconcile-week", { client: "usv", from: "2026-11-29", to: "2026-12-05" }));
+  const x = rec.body.rows[0];
+  assert.deepEqual([x.from, x.to], ["2026-11-06", "2026-12-05"], "counted over the e-mail's month");
+  assert.deepEqual([x.email.count, x.pubmed, x.app], [6, 6, 6], JSON.stringify(x));
+  assert.match(x.reasons.join(" "), /monthly alert/); assert.ok(x.reasons.includes("Matches."));
+  // an earlier November week still finds the monthly e-mail, because its month overlaps that week
+  const mid = await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/reconcile-week", { client: "usv", from: "2026-11-15", to: "2026-11-21" }));
+  assert.equal(mid.body.rows[0].email.count, 6); assert.equal(mid.body.rows[0].pubmed, 6);
+});
