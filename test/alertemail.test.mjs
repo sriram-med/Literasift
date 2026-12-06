@@ -59,3 +59,22 @@ test("a monthly alert (USV Calcium) is reconciled over its own month, not the we
   const mid = await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/reconcile-week", { client: "usv", from: "2026-11-15", to: "2026-11-21" }));
   assert.equal(mid.body.rows[0].email.count, 6); assert.equal(mid.body.rows[0].pubmed, 6);
 });
+
+test("the alert's own search is used, not the molecule name (USV Calcium searched as plain 'calcium')", async () => {
+  const search = '"Calcium hydroxide*" OR "Calcium oxide*" OR "TRIPLE A CAL" OR "TRIPLE A CAL FORTE"', ids = ["43200001", "43200002", "43200003", "43200004", "43200005", "43200006"];
+  const mail = eml(search, "Monthly-Calcium, Triple A Cal Forte, Triple A Cal", ids).replace("Sent on Sunday, 2026 November 22", "Sent on Sunday, 2026 December 06");
+  const t = await makeEnv({ clients: [{ id: "usv", name: "USV", dateBasis: "crdt" }], watches: [{ portfolio: "USV", molecule: "Calcium", query: "calcium", client: "usv" }],
+    articles: Object.fromEntries(ids.map(id => [id, { id, title: "Held " + id }])), assignments: ids.map((id, i) => ({ id: "a" + i, pmid: id, portfolio: "USV", molecules: ["Calcium"], reviewer: "", status: "Pending" })) });
+  const ncbi = fakeNcbi(ids.map((pmid, i) => ({ pmid, date: "2026-11-" + String(10 + i * 3) })));
+  // Without switching the molecule, reconcile still asks PubMed the alert's search and says the app's search differs.
+  const kept = (await t.call(MANAGER, "/api/alert-emails", { client: "usv", adopt: false, files: [{ name: "c.eml", text: mail }] })).body.results[0];
+  assert.equal(kept.molecule, "Calcium"); assert.equal(kept.same, false); assert.ok(!kept.adopted);
+  const r1 = (await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/reconcile-week", { client: "usv", from: "2026-11-29", to: "2026-12-05" }))).body.rows[0];
+  assert.match(r1.term, /TRIPLE A CAL FORTE/); assert.ok(r1.searchDiffers); assert.match(r1.reasons.join(" "), /alert searches/); assert.ok(!r1.reasons.includes("Matches."));
+  assert.deepEqual([r1.email.count, r1.pubmed, r1.app], [6, 6, 6]);
+  // A manager's upload switches the molecule to the alert's exact search; afterwards the two agree.
+  const up = (await t.call(MANAGER, "/api/alert-emails", { client: "usv", files: [{ name: "c.eml", text: mail }] })).body.results[0];
+  assert.equal(up.adopted, true); assert.equal(up.same, true);
+  const r2 = (await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/reconcile-week", { client: "usv", from: "2026-11-29", to: "2026-12-05" }))).body.rows[0];
+  assert.ok(!r2.searchDiffers, JSON.stringify(r2)); assert.ok(r2.reasons.includes("Matches."), JSON.stringify(r2.reasons)); assert.match(r2.appSearch, /TRIPLE A CAL FORTE/);
+});

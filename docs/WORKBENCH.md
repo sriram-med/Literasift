@@ -1246,3 +1246,10 @@ The PADER now follows the FDA ANDA Periodic Adverse Drug Experience Report templ
 A My NCBI alert can be weekly, monthly or daily. Reconcile used to compare every alert e-mail with the single week it was sent in, so a monthly alert (for example "Monthly-Calcium, Triple A Cal Forte, Triple A Cal", 6 articles) showed far fewer articles in PubMed and in the app than in the e-mail.
 
 Now the cadence is read from the alert's name or subject. A monthly alert covers the same day of the previous month up to the day before it was sent; a daily alert covers the day before. PubMed and the app are counted over those dates, the row says which dates were used, and the upload table shows "monthly alert · covers <from> to <to>". Weekly alerts behave as before.
+
+## The alert's own search, not the molecule name (USV Calcium)
+
+The USV Calcium alert searches `Calcium hydroxide* OR Calcium oxide* OR TRIPLE A CAL OR TRIPLE A CAL FORTE`, but the molecule was saved as plain "Calcium", so the app pulled (and reconcile counted) every Calcium paper. Now:
+
+- When a manager uploads an alert e-mail, a molecule whose saved search differs is switched to the alert's exact search (custom mode). It is saved as a new version, so the old search stays in the history. The upload table says "now searches exactly what the alert searches". Send `adopt:false` to only compare.
+- Reconcile asks PubMed the e-mail's own search. If the molecule's saved search still differs, the row says so and shows both searches instead of "Matches.".
