@@ -1,4 +1,5 @@
-// Keeps a readable folder tree on disk: <DATA_DIR>/library/<Molecule>/<from>_to_<to>/ with each article's stored files and an _index.csv.
+// Keeps a readable folder tree on disk: <DATA_DIR>/library/<Source>/<Molecule>/<from>_to_<to>/ with each article's stored files and an _index.csv.
+// A molecule name two clients both follow is written "Molecule (Client)", so two clients never share a folder.
 // Files in the object store are never moved; this only copies missing ones, so it is safe to run repeatedly.
 import { mkdir, readdir, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";

@@ -23,3 +23,20 @@ test("a molecule is searched the same way by the scheduled pull, Search & Pull a
   assert.ok(String(count.body.count?.term || "").includes("[mhda]"), JSON.stringify(count.body).slice(0, 400));
   assert.ok(sched.length && sched.every(x => x.includes("[mhda]")), JSON.stringify(sched));
 });
+
+test("two clients with the same molecule never share a Library folder", async () => {
+  const { default: worker } = await import("../worker/index.js");
+  const t = await makeEnv({ clients:[{ id:"sq", name:"Square" }, { id:"usv", name:"USV" }],
+    watches:[{ portfolio:"Square", molecule:"Calcium", query:"calcium", client:"sq" }, { portfolio:"USV", molecule:"Calcium", query:"calcium", client:"usv" }, { portfolio:"USV", molecule:"Zinc", query:"zinc", client:"usv" }] });
+  const ncbiSq = fakeNcbi([{ pmid:"501", date:"2026-12-01" }]), ncbiUsv = fakeNcbi([{ pmid:"502", date:"2026-12-01" }, { pmid:"503", date:"2026-12-02" }]);
+  await withFetch(ncbiSq.handler, () => t.call(MANAGER, "/api/pull-client", { client:"sq", from:"2026-11-30", to:"2026-12-06" }));
+  await withFetch(ncbiUsv.handler, () => t.call(MANAGER, "/api/pull-client", { client:"usv", from:"2026-11-30", to:"2026-12-06", molecules:["USV|Calcium"] }));
+  const layout = worker.libraryLayout(await t.state());
+  const sq = layout.filter(e => e.pmid === "501"), usv = layout.filter(e => e.pmid === "502" || e.pmid === "503");
+  assert.ok(sq.length && usv.length, JSON.stringify(layout));
+  assert.ok(sq.every(e => /Calcium \(Square\)/.test(e.folder)), JSON.stringify(sq));
+  assert.ok(usv.every(e => /Calcium \(USV\)/.test(e.folder)), JSON.stringify(usv));
+  const folders = new Set(sq.map(e => e.folder)); assert.ok(usv.every(e => !folders.has(e.folder)), "no shared folder");
+  const byClient = worker.libraryLayout(await t.state(), "client");
+  assert.ok(byClient.filter(e => e.pmid === "501").every(e => e.folder.startsWith("Square/Calcium/")), JSON.stringify(byClient));
+});

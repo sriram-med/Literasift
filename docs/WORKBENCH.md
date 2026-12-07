@@ -1352,3 +1352,8 @@ The Calcium alert lists 200 of 469 articles and is 3.5 MB; uploaded from a phone
   - the scheduled pull, Pull now, Search & Pull, the count, the comparison and the alerts view all use the client's basis (`queryFieldFor`);
   - Search & Pull no longer sets its own basis per client (it used "date added" or "publication date" while the scheduled pull used "either date"). In client mode it shows the client's basis as read-only text;
   - the API still accepts an explicit `dateField` for one-off searches.
+
+## Two clients with the same molecule are kept apart
+
+- **Library layouts.** The Library's "Date range" and "Country" layouts, and the folder tree written on disk, grouped articles as `Source/Molecule/...` with no client in the path. Square's Calcium and USV's Calcium therefore shared one folder. A molecule name followed by more than one client is now written "Calcium (Square)" and "Calcium (USV)" in those layouts. The Client layout (`Client/Molecule/Date range`) was already separate.
+- **Weekly drug numbers.** With "All clients" chosen, every drug was counted with one date basis. Each drug is now counted the way its own client is pulled (`ownBasis`).

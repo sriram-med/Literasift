@@ -5373,12 +5373,17 @@ function libraryLayout(state, by = "range") {
   const watches = new Map(state.watches.map(w => [watchKey(w),w]));
   const clients = new Map((state.clients || []).map(c => [c.id,c.name]));
   const assigned = new Set();
+  // A molecule name two clients both follow (Calcium for Square and for USV) gets the client in its folder name in the layouts that are not split by client,
+  // so the two clients' articles are never shown or stored in one folder.
+  const clientsOfName = new Map(); for (const w of state.watches) if (w.molecule) { const k = String(w.molecule).trim().toLowerCase(); (clientsOfName.get(k) || clientsOfName.set(k, new Set()).get(k)).add(w.client || ""); }
   const add = (pmid, portfolio, name, sourceName, range, fallback = false) => {
     const key = watchKey({ portfolio, molecule:name });
     const membership = JSON.stringify([key,pmid]);
     if (fallback && assigned.has(membership)) return;
-    const source = safeName(sourceName), molecule = safeName(name || portfolio);
-    const client = safeName(watches.has(key) ? (clients.get(watches.get(key).client) || "No client") : ([...clients.values()].find(n => n === portfolio) || clients.get(state.watches.find(x => x.portfolio === portfolio && x.client)?.client) || "No client"));
+    const clientName = watches.has(key) ? (clients.get(watches.get(key).client) || "No client") : ([...clients.values()].find(n => n === portfolio) || clients.get(state.watches.find(x => x.portfolio === portfolio && x.client)?.client) || "No client");
+    const shared = by !== "client" && (clientsOfName.get(String(name || "").trim().toLowerCase())?.size || 0) > 1;
+    const source = safeName(sourceName), molecule = safeName((name || portfolio) + (shared ? " (" + clientName + ")" : ""));
+    const client = safeName(clientName);
     const c = articleCountry(state.articles[pmid]), country = safeName(c.name);
     const folder = by === "country" ? source + "/" + country + "/" + molecule : by === "client" ? client + "/" + molecule + "/" + range : source + "/" + molecule + "/" + range;
     const entryKey = JSON.stringify([client,source,molecule,by === "country" ? country : range,pmid]);
@@ -10759,17 +10764,19 @@ async function apiCore(request, env, path) {
       .sort((a, b) => cname(a.client).localeCompare(cname(b.client)) || String(a.molecule).localeCompare(String(b.molecule)));
     if ((body.pubmed === true || by !== "ird") && watches.length > 150) return json({ error:"Counting by PubMed date covers up to 150 drugs at a time. Choose one client." }, 400);
     const cfg = withSettings(env, state), rows = [];
+    // Each drug is counted the way its own client is pulled (with "All clients" too), unless a basis was chosen for this view.
+    const ownBasis = w => ["any", "crdt", "pdat"].includes(body.by) ? body.by : queryFieldFor(state, w);
     for (const w of watches) {
       const linked = state.assignments.filter(a => samePf(w, a.portfolio) && (a.molecules || []).includes(w.molecule)), inWeek = linked.filter(a => { const d = irdOf(state, a).slice(0, 10); return d >= body.from && d <= body.to; });
       const row = { key:encodeURIComponent(w.portfolio) + "|" + encodeURIComponent(w.molecule), client:cname(w.client), molecule:w.molecule, pulled:inWeek.length, total:linked.length, auto:w.auto !== false, _cid:w.client || "", _ids:inWeek.map(a => a.pmid) };
       if (by !== "ird") {
         // PubMed's own PMID list for the drug's saved search in the week, matched with what is stored and linked to the drug here.
-        const spec = searchSpec(state, w, {}), term = asOfTerm(searchTerm(spec.query, body.from, body.to, basis), body.asOf), held = new Set(linked.filter(a => state.articles[a.pmid]).map(a => a.pmid));
+        const spec = searchSpec(state, w, {}), term = asOfTerm(searchTerm(spec.query, body.from, body.to, ownBasis(w)), body.asOf), held = new Set(linked.filter(a => state.articles[a.pmid]).map(a => a.pmid));
         try { const { esearchresult: r } = await withRetry(cfg, () => pubmed(cfg, "esearch", { term, retmode:"json", retmax:"10000" }));
           const ids = uniq((r?.idlist || []).map(String)); row._ids = ids.filter(id => held.has(id)); row._pm = ids; row.pulled = row._ids.length; row.pubmed = pubmedCount(r) ?? ids.length; row.notPulled = Math.max(0, row.pubmed - row.pulled); row.term = term; }
         catch (error) { row.pulled = null; row.error = String(error.message || error).slice(0, 120); }
       }
-      if (body.pubmed === true) { const spec = searchSpec(state, w, {}), term = searchTerm(spec.query, body.from, body.to, basis), info = await esearchInfo(cfg, term);
+      if (body.pubmed === true) { const spec = searchSpec(state, w, {}), term = searchTerm(spec.query, body.from, body.to, by === "ird" ? basis : ownBasis(w)), info = await esearchInfo(cfg, term);
         row.pubmed = info?.count ?? null; row.term = term; row.pubmedUrl = "https://pubmed.ncbi.nlm.nih.gov/?term=" + encodeURIComponent(term); row.warnings = info?.warnings || []; }
       rows.push(row);
     }
