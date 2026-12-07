@@ -266,7 +266,7 @@ test("book chapters, records without an English title, and PMIDs PubMed cannot s
     if (op === "esummary.fcgi") { const res = await (await ncbi.handler(u, i)).json(); if (res.result["12"]) res.result["12"] = { booktitle: "LiverTox", title: "" }; if (res.result["13"]) res.result["13"] = { vernaculartitle: "Aciclovir und Leber", title: "" }; if (res.result["14"] || (url.searchParams.get("id") || "").includes("14")) res.result["14"] = { uid: "14", error: "cannot get document summary" }; return Response.json(res); }
     if (op === "efetch.fcgi") { const xml = await (await ncbi.handler(u, i)).text(); return new Response(xml.replace(/<PubmedArticle>(?:(?!<\/PubmedArticle>)[\s\S])*?<PMID[^>]*>12<\/PMID>[\s\S]*?<\/PubmedArticle>/, book)); }
     return ncbi.handler(u, i); };
-  const r = await withFetch(handler, () => t.call(MANAGER, "/api/pull-client", { client: "k1", from: dAgo(10), to: dAgo(0), searchMode: "precise" })); assert.equal(r.status, 200, JSON.stringify(r.body));
+  const r = await withFetch(handler, () => t.call(MANAGER, "/api/pull-client", { client: "k1", from: dAgo(10), to: dAgo(0), searchMode: "precise", dateField: "any" })); assert.equal(r.status, 200, JSON.stringify(r.body));
   const x = r.body.results[0]; assert.equal(x.complete, true, JSON.stringify(x)); assert.equal(x.expected, 4); assert.equal(x.retrieved, 3); assert.equal(x.unavailable, 1); assert.equal(x.notStored, 0);
   const st = await t.state(); assert.ok(st.articles["12"] && /LiverTox|Aciclovir/.test(st.articles["12"].title), "the book chapter is stored"); assert.ok(st.articles["13"], "the record without an English title is stored");
   assert.ok(x.pubmedUrl.startsWith("https://pubmed.ncbi.nlm.nih.gov/?term=") && decodeURIComponent(x.pubmedUrl).includes("[crdt]"), "a link to exactly the same search");
@@ -281,7 +281,7 @@ test("the final PMID-by-PMID check finds an article the window searches missed a
   const handler = async (u, i) => { const url = new URL(String(u)), term = url.searchParams.get("term") || "";
     if (url.pathname.endsWith("esearch.fcgi") && !term.includes(whole + "[crdt]")) { const res = await (await ncbi.handler(u, i)).json(); const ids = res.esearchresult.idlist.filter(x => x !== "699"); res.esearchresult.idlist = ids; res.esearchresult.count = String(Number(res.esearchresult.count) - (res.esearchresult.idlist.length < (await (await ncbi.handler(u, i)).json()).esearchresult.idlist.length ? 1 : 0)); return Response.json(res); }
     return ncbi.handler(u, i); };
-  const r = await withFetch(handler, () => t.call(MANAGER, "/api/pull-client", { client: "k1", from, to, searchMode: "precise" })); assert.equal(r.status, 200, JSON.stringify(r.body));
+  const r = await withFetch(handler, () => t.call(MANAGER, "/api/pull-client", { client: "k1", from, to, searchMode: "precise", dateField: "any" })); assert.equal(r.status, 200, JSON.stringify(r.body));
   const x = r.body.results[0]; assert.equal(x.idCheck, true, JSON.stringify(x)); assert.equal(x.filledByCheck, 1); assert.equal(x.retrieved, 13); assert.equal(x.complete, true);
   const st = await t.state(); assert.ok(st.articles["699"]); assert.ok(st.assignments.some(a => a.pmid === "699"), "it is in the queue too"); assert.ok(st.runs[0].ids.includes("699"), "and in the same pull");
 });
@@ -377,7 +377,7 @@ test("a client counted like PubMed alerts is pulled by the date articles enter P
   const ncbi = fk([{ pmid: "1", date: ago(1) }]);
   await wf(ncbi.handler, () => t.call(M, "/api/scheduled", { force: true }));
   const terms = ncbi.calls.filter(c => c.startsWith("esearch")).map(c => c.slice(13));
-  assert.ok(terms.some(x => x.includes("carmustine") && x.includes("[crdt]")), "Navinta by entry date");
+  assert.ok(terms.some(x => x.includes("carmustine") && x.includes("[mhda]") && x.includes("[edat]")), "Navinta is searched like a PubMed saved-search alert");
   assert.ok(!terms.some(x => x.includes("carmustine") && x.includes("[dp]")), "no publication-date search or sweep for Navinta");
   assert.ok(terms.some(x => x.includes("trientine") && x.includes("[dp]")), "Laurus stays on publication date");
   const st = await t.state(); assert.ok(st.runs.some(x => x.molecule === "carmustine" && x.mode === "monitor" && x.dateField === "crdt"));
@@ -396,12 +396,12 @@ test("a date-range pull, comparison and count for a client counted like PubMed a
   const t = await mk({ clients: [{ id: "n", name: "Navinta", dateBasis: "crdt" }], schema: { grouping: "client" }, watches: [{ portfolio: "Navinta", molecule: "carmustine", query: "((carmustine))", names: [], client: "n" }] });
   const ncbi = fk([{ pmid: "1", date: ago(2) }]);
   const p = await wf(ncbi.handler, () => t.call(M, "/api/pull-client", { client: "n", from: ago(7), to: ago(0) }));
-  assert.equal(p.body.results[0].dateBasis, "crdt"); assert.ok(p.body.results[0].term.includes("[crdt]") && !p.body.results[0].term.includes("[dp]"), p.body.results[0].term);
-  assert.match(p.body.results[0].dateBasisLabel, /like PubMed alerts/);
+  assert.equal(p.body.results[0].dateBasis, "alert"); assert.ok(p.body.results[0].term.includes("[mhda]") && !p.body.results[0].term.includes("[dp]"), p.body.results[0].term);
+  assert.match(p.body.results[0].dateBasisLabel, /PubMed saved-search alert/);
   const c = await wf(ncbi.handler, () => t.call(M, "/api/compare-client", { client: "n", from: ago(7), to: ago(0) }));
-  assert.equal(c.body.dateField, "crdt");
+  assert.equal(c.body.dateField, "alert");
   const d = await wf(ncbi.handler, () => t.call(M, "/api/drug-week-stats", { client: "n", from: ago(7), to: ago(0) }));
-  assert.equal(d.body.by, "crdt");
+  assert.equal(d.body.by, "alert");
   const pub = await wf(ncbi.handler, () => t.call(M, "/api/pull-client", { client: "n", from: ago(7), to: ago(0), dateField: "pdat" }));
   assert.equal(pub.body.results[0].dateBasis, "pdat", "an explicit choice still wins");
 });
@@ -482,7 +482,7 @@ test("count like PubMed alerts is the default for every client; a client can be 
   const ncbi = fk([{ pmid: "1", date: ago(1) }]);
   await wf(ncbi.handler, () => t.call(M, "/api/scheduled", { force: true }));
   const terms = ncbi.calls.filter(c => c.startsWith("esearch")).map(c => c.slice(13));
-  assert.ok(terms.some(x => x.toLowerCase().includes("methimazole") && x.includes("[crdt]")), "a client with no setting counts like the alert emails");
+  assert.ok(terms.some(x => x.toLowerCase().includes("methimazole") && x.includes("[mhda]") && x.includes("[edat]")), "a client with no setting is searched like a PubMed saved-search alert");
   assert.ok(terms.some(x => x.includes("trientine") && x.includes("[dp]")), "a client set to publication date keeps it");
   const s = (await t.call(M, "/api/scheduler-status", {})).body;
   assert.equal(s.perClient.find(x => x.id === "n").countBy, "alerts"); assert.equal(s.perClient.find(x => x.id === "l").countBy, "publication");
@@ -491,11 +491,11 @@ test("count like PubMed alerts is the default for every client; a client can be 
   assert.equal((await t.call(M, "/api/scheduler-status", {})).body.perClient.find(x => x.id === "n").countBy, "publication", "the default can be changed in Settings");
 });
 
-test("the standard pull searches by either date (added to PubMed or published), and a client set to publication date keeps its choice", async () => {
-  const t = await makeEnv({ clients: [{ id: "c1", name: "USV" }, { id: "c2", name: "Pub", dateBasis: "pdat" }], watches: [{ ...W1, client: "c1" }, { ...W2, client: "c2" }], settings: { countDefault: "either" } });
+test("set to either date, the pull searches added to PubMed or published, and a client set to publication date keeps its choice", async () => {
+  const t = await makeEnv({ clients: [{ id: "c1", name: "USV" }, { id: "c2", name: "Pub", dateBasis: "pdat" }], watches: [{ ...W1, client: "c1" }, { ...W2, client: "c2" }], settings: { countDefault: "any" } });
   const ncbi = fakeNcbi([{ pmid: "1", date: dAgo(1) }]);
   await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/scheduled", { force: true }));
   const runs = (await t.state()).runs, q = m => (runs.find(r => r.molecule === m)?.executedQueries || []).join(" || ");
-  assert.ok(/\[crdt\]/.test(q("aciclovir")) && /\[dp\]/.test(q("aciclovir")), "the default searches added OR published dates: " + q("aciclovir"));
+  assert.ok(/\[crdt\]/.test(q("aciclovir")) && /\[dp\]/.test(q("aciclovir")), "either date searches added OR published dates: " + q("aciclovir"));
   assert.ok(/\[dp\]/.test(q("aripiprazole")) && !/\[crdt\]/.test(q("aripiprazole")), "an explicit publication-date client is respected");
 });

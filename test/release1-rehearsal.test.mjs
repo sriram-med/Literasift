@@ -102,7 +102,7 @@ test("run summary: exact search, basis and window, new versus already held, and 
   const s = await t.state(), run = s.runs.find(r => r.portfolio === "Acme Synthetic" && r.molecule === "zolmitriptan");
   const r = (await t.call(MANAGER, "/api/run-summary", { runId: run.id })).body;
   assert.equal(r.client, "Acme Synthetic"); assert.equal(r.molecule, "zolmitriptan"); assert.ok(r.dateBasis && r.from && r.to && r.windows[0].term, "basis, dates and the exact executed term are shown");
-  assert.match(r.dateBasis, /Either date/, "the basis is read from the executed search, not from the ledger label");
+  assert.match(r.dateBasis, /saved-search alert/, "the basis is read from the executed search, not from the ledger label");
   assert.equal(r.totals.expected, 4); assert.equal(r.totals.stored, 3); assert.equal(r.totals.alreadyHeld, 1, "the article another client already had is counted as held, not new"); assert.equal(r.totals.new, 2);
   assert.deepEqual(r.missing, ["39000004"]); assert.equal(r.totals.unexplained, 0, "expected = stored + missing + unavailable");
   assert.equal(r.actions.repair, true); assert.ok(r.explanation.some(l => /Retry missing PMIDs/.test(l)));

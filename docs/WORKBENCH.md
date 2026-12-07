@@ -1335,3 +1335,20 @@ The Calcium alert lists 200 of 469 articles and is 3.5 MB; uploaded from a phone
   - **Connection timeouts.** Caddy reuses idle connections to the app for up to two minutes, while Node closed them after 5 seconds. A request Caddy sent on a connection Node had just closed came back as 502. The server now keeps connections open for 130 s (`KEEPALIVE_MS`) and allows long requests up to 30 minutes (`REQUEST_TIMEOUT_MS`).
   - **Unhandled background errors.** An unhandled promise rejection is now logged instead of stopping the server.
   - **Retrying reads.** The page retries read-only requests (`pull-job`, `pulls-live`, `background-tasks`, `state` and other reads) up to three times when the proxy answers 502/503/504 or the connection drops. A progress check during a busy moment no longer marks a running pull as failed. Requests that change data are never repeated.
+
+## Counting like a PubMed saved-search alert; one search per molecule everywhere
+
+- **The problem.** For Calcium, the app pulled 909 articles while the client's PubMed saved-search alert listed 420 for the same days.
+  - The app searched by "added to PubMed OR published in the dates".
+  - PubMed's alert runs a different search: `((query) AND from:to[Date - MeSH]) NOT ((query in title/abstract) AND 0001/01/01:from[Date - Entry])`. That is, records whose MeSH date falls in the dates, minus those whose title or abstract already matched before the dates began, because an earlier alert already sent them.
+- **New date basis "alert"** (`DATE_FIELDS.alert`, `searchTerm(..., "alert")`, `tiabOf`).
+  - It builds that search: `((Q) AND (from[mhda]:to[mhda])) NOT ((Q in [tiab]) AND (0001/01/01[edat]:from−1[edat]))`.
+  - In the title/abstract part, names and MeSH, all-fields and text-word tags become `[tiab]`. Publication-type, language and humans limits stay as they are.
+- **It is now the standard.**
+  - Clients with no setting, clients set to "date added (like alerts)" (`dateBasis: "crdt"`), and the Settings choice "like PubMed alerts" all search this way.
+  - "Either date" (`any`) and "Publication date" (`pdat`) remain explicit choices.
+  - The coverage ledger still records the date-added field, so no day is pulled twice.
+- **One search per molecule:**
+  - the scheduled pull, Pull now, Search & Pull, the count, the comparison and the alerts view all use the client's basis (`queryFieldFor`);
+  - Search & Pull no longer sets its own basis per client (it used "date added" or "publication date" while the scheduled pull used "either date"). In client mode it shows the client's basis as read-only text;
+  - the API still accepts an explicit `dateField` for one-off searches.

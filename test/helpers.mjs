@@ -17,7 +17,7 @@ export function fakeNcbi(records, options = {}) {
     const u = new URL(String(url)); calls.push(u.pathname.split("/").pop() + " " + (u.searchParams.get("term") || u.searchParams.get("id") || ""));
     const op = u.pathname.split("/").pop();
     if (op === "esearch.fcgi") {
-      const term = u.searchParams.get("term") || "", m = /(\d{4}\/\d{2}\/\d{2})\[(?:crdt|dp)\]:(\d{4}\/\d{2}\/\d{2})\[(?:crdt|dp)\]/.exec(term);
+      const term = u.searchParams.get("term") || "", m = /(\d{4}\/\d{2}\/\d{2})\[(?:crdt|dp|mhda)\]:(\d{4}\/\d{2}\/\d{2})\[(?:crdt|dp|mhda)\]/.exec(term);
       const from = m[1].replaceAll("/", "-"), to = m[2].replaceAll("/", "-");
       if (fails.get(from) > 0) { fails.set(from, fails.get(from) - 1); return new Response("busy", { status: options.failStatus || 500 }); }
       const ids = records.filter(r => r.date >= from && r.date <= to).map(r => r.pmid);

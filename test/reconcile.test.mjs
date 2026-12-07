@@ -13,7 +13,7 @@ async function square(extra = {}) {
   const t = await makeEnv({ watches, clients: [{ id: "sq", name: "Square" }] }, extra);
   return { t, watches };
 }
-const pull = (t, body, h) => withFetch(h, () => t.call(MANAGER, "/api/pull-client", { client: "sq", searchMode: "precise", ...body }));
+const pull = (t, body, h) => withFetch(h, () => t.call(MANAGER, "/api/pull-client", { client: "sq", searchMode: "precise", dateField: "any", ...body }));
 const csv = async (t, runIds) => (await (await worker.fetch(new Request("http://localhost/api/reconciliation-csv", { method: "POST", headers: { "oai-authenticated-user-email": MANAGER, "content-type": "application/json" }, body: JSON.stringify({ runIds }) }), t.env)).text()).replace("﻿", "").trim().split("\r\n");
 
 test("Calcium acetate with 426 PubMed matches: all 426 accounted for, stored and linked, checked PMID by PMID", async () => {
