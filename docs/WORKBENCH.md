@@ -1265,3 +1265,12 @@ Switching a molecule to its alert's search during an upload used to run a whole 
 ## Large alert e-mails are read on the device (Calcium 502)
 
 The Calcium alert lists 200 of 469 articles and is 3.5 MB; uploaded from a phone, it ended in HTTP 502 while the small e-mails went through. The page now reads each e-mail on the device with the same reader the server uses (`readAlertEmail`, served into the page) and sends only what was read: search, sender's message, dates, totals and PMIDs (about 2.5 KB for Calcium instead of 3.6 MB). The server checks that input (`cleanAlertRead`: only 5–9 digit PMIDs, capped lengths, a real date). If the page cannot read a file, it still sends the full e-mail as before.
+
+## Watchlists: automatic pull that keeps its time, and says why it would not pull
+
+- **Scheduler.** The host used to run the scheduler about once an hour, so a client set to 09:30 could be pulled as late as 10:30, and a run that hung blocked every later run until a restart. Now a quick check runs every 5 minutes (`SCHEDULE_PROBE_MINUTES`). It asks `/api/scheduled` with `{probe:true}` whether any client's start time has passed without being pulled, or a window is waiting for a retry. That check writes nothing. The full run starts as soon as something is due, and at least every `SCHEDULE_MINUTES` (60) for housekeeping. A run going for over two hours no longer blocks the next one.
+- **Watchlists page, per client: one "Automatic pull" panel** at the top of the client.
+  - It shows the next pull with a countdown, the days that pull takes (complete days up to yesterday, India time), the last automatic pull, and when the scheduler last ran.
+  - It lists every reason the client would not be pulled, each with its fix: pulling switched off for everyone, client paused, molecules switched off (switch them all on), scheduler not running, last run's error, start date in the future or today, end date passed, a start time passed but not yet pulled, and day ranges waiting.
+  - One form sets how often, the weekday, the time, the start date and an optional stop date. Pause and Resume sit next to Pull now.
+- **"All clients" view:** the next pull across clients, the scheduler state, and which clients are paused.

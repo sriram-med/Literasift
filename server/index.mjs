@@ -547,8 +547,25 @@ setInterval(() => verifyChainDaily().catch(err => console.error("Audit verify:",
 let mirroring = false;
 const mirror = () => { if (mirroring) return; mirroring = true; mirrorLibrary(worker, env, dataDir + "/library").then(n => n && console.log("Library folders: copied " + n + " files")).catch(err => console.error("Library mirror:", err.message)).finally(() => { mirroring = false; }); };
 setTimeout(mirror, 20000); setInterval(mirror, 15 * 60000);
-const everyMs = Math.max(5, Number(e.SCHEDULE_MINUTES || 60)) * 60000;
-let running = false;
-const tick = () => { if (running) return; running = true; runScheduled().catch(err => console.error("Scheduler:", err.message)).finally(() => { running = false; mirror(); }); };
-setTimeout(tick, 120000); setInterval(tick, everyMs);
+// The full scheduler run (pulls, evidence, housekeeping) runs at least every SCHEDULE_MINUTES (60). In between, a quick check every few minutes starts it
+// as soon as a client's start time has passed, so "pull at 09:30" happens by about 09:35, not at the next hourly tick.
+const everyMs = Math.max(5, Number(e.SCHEDULE_MINUTES || 60)) * 60000, probeMs = Math.max(1, Number(e.SCHEDULE_PROBE_MINUTES || 5)) * 60000;
+let running = false, runningSince = 0, lastFull = 0;
+const tick = () => {
+  // A run that has been going for over two hours is treated as stuck, so it cannot block every later scheduled pull until the server restarts.
+  if (running && Date.now() - runningSince < 2 * 3600000) return;
+  if (running) console.error("Scheduler: the previous run has been going for over two hours; starting a new one.");
+  running = true; runningSince = Date.now(); lastFull = Date.now();
+  const mine = runningSince;
+  runScheduled().catch(err => console.error("Scheduler:", err.message)).finally(() => { if (runningSince === mine) running = false; mirror(); });
+};
+const probe = async () => {
+  if (running && Date.now() - runningSince < 2 * 3600000) return;
+  if (Date.now() - lastFull >= everyMs) return tick();
+  try {
+    const r = await worker.fetch(new Request("http://localhost/api/scheduled", { method: "POST", headers: { Authorization: "Bearer " + runToken }, body: JSON.stringify({ probe: true }) }), env);
+    const d = await r.json(); if (r.ok && ((d.due || []).length || d.retry)) tick();
+  } catch (err) { console.error("Scheduler check:", err.message); }
+};
+setTimeout(tick, 120000); setInterval(probe, probeMs);
 setTimeout(drainEvidence, 45000); setInterval(drainEvidence, Math.max(60, Number(e.EVIDENCE_SECONDS || 120)) * 1000);
