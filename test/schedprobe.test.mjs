@@ -13,8 +13,12 @@ test("the quick check lists a client whose start time has passed and skips pause
   // once the slot is recorded as pulled, nothing is due
   const { default: worker } = await import("../worker/index.js");
   const slot = worker.scheduleSlots ? worker.scheduleSlots({ every: "daily", time: "00:00" }).last : null;
-  if (slot) { const t2 = await makeEnv({ clients: [{ id: "a", name: "A", schedule: { every: "daily", time: "00:00" } }], watches: [{ portfolio: "A", molecule: "x", query: "x", client: "a" }], autoSlots: { a: slot } });
-    assert.deepEqual((await t2.call("", "/api/scheduled", { probe: true }, auth)).body.due, []); }
+  if (slot) { const tomorrow = new Date(Date.now() + 2 * 864e5).toISOString().slice(0, 10);
+    const t2 = await makeEnv({ clients: [{ id: "a", name: "A", schedule: { every: "daily", time: "00:00" } }], watches: [{ portfolio: "A", molecule: "x", query: "x", client: "a", startFrom: tomorrow }], autoSlots: { a: slot } });
+    assert.deepEqual((await t2.call("", "/api/scheduled", { probe: true }, auth)).body.due, [], "nothing left to pull");
+    // but a molecule with days before the pull time still missing is caught up
+    const t4 = await makeEnv({ clients: [{ id: "a", name: "A", schedule: { every: "daily", time: "00:00" } }], watches: [{ portfolio: "A", molecule: "x", query: "x", client: "a" }], autoSlots: { a: slot } });
+    assert.deepEqual((await t4.call("", "/api/scheduled", { probe: true }, auth)).body.due, ["a"], "catch-up"); }
   const t3 = await makeEnv({ settings: { autoPull: false }, clients: [{ id: "a", name: "A" }], watches: [{ portfolio: "A", molecule: "x", query: "x", client: "a" }] });
   assert.deepEqual((await t3.call("", "/api/scheduled", { probe: true }, auth)).body.due, [], "switched off for everyone");
 });

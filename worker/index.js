@@ -610,8 +610,10 @@ async function processWindow(env, runId, index) {
     const { esearchresult: result } = await withRetry(env, () => pubmed(env, "esearch", { term:win.term, retmode:"json", retmax:"9999" }));
     if (!Array.isArray(result?.idlist) || pubmedCount(result) === null) throw new Error("PubMed search answer incomplete.");
     await write(env, data => { const r = data.runs.find(x => x.id === runId), w = r && winOf(r); if (w) { w.translation = String(result.querytranslation || ""); w.warnings = warnList(result); } });
-    const expected = pubmedCount(result), ids = uniq(result.idlist.map(String)).filter(id => /^\d+$/.test(id));
-    if (expected > ids.length && win.from < win.to) {
+    const expected = pubmedCount(result), ids = uniq(result.idlist.map(String)).filter(id => /^\d+$/.test(id)), fetchMax = Math.max(50, Number(env.WINDOW_FETCH_MAX || 1000));
+    // A molecule with very many articles: a window is also split when it holds more than about a thousand, so each part is fetched and saved in a few minutes
+    // (a week of thousands in one go outlived its claim, and its work was thrown away).
+    if ((expected > ids.length || ids.length > fetchMax) && win.from < win.to) {
       // More records than one search can return: split the window in two. Both halves keep the same query version.
       const middle = addDays(win.from, Math.floor((Date.parse(win.to) - Date.parse(win.from)) / 86400000 / 2));
       await write(env, data => { const r = data.runs.find(x => x.id === runId), i = r ? at(r) : -1, w = r?.windows[i];
@@ -621,6 +623,8 @@ async function processWindow(env, runId, index) {
       return { split:true };
     }
     if (expected > ids.length) throw new Error("A single day has more than 9,999 records. Narrow the query.");
+    // The claim lasts as long as fetching this many citations can take (two PubMed calls per hundred, with the pause between calls).
+    if (ids.length > 200) await write(env, data => { const r = data.runs.find(x => x.id === runId), w = r && winOf(r); if (w && w.claim === claim) w.claimUntil = new Date(Date.now() + 180000 + ids.length * 600).toISOString(); });
     const fetched = ids.length ? await fetchCitations(env, ids) : { articles:{}, missing:[], xml:{}, unavailable:[] };
     // Original EFetch XML, one object per PMID with its hash, kept apart from full texts and screenshots.
     const evidence = await storeEfetch(env, fetched.xml);
@@ -1380,6 +1384,10 @@ const QC_PATH = /^(?:(?:patient|reporter|sender)\.[a-z_]+|(?:products|events|lab
 const getCasePath = (data, path) => { if (path === "narrative") return String(data.narrative?.text || ""); const x = path.split(".").reduce((o, k) => o == null ? o : o[k], data); return x && typeof x === "object" && "value" in x ? String(x.value ?? "") : String(x ?? ""); };
 // One small, capped call. Returns the model's JSON text plus the tokens really used; refuses before sending when the monthly limit would be exceeded.
 const pullJobs = new Map();
+// After an automatic pull of a molecule failed before it could start (PubMed down, a search PubMed rejects), it is tried again after a growing pause: 15 minutes, doubling to 6 hours.
+const autoWaiting = (state, w) => { const t = (state.autoTries || {})[watchKey(w)]; return Boolean(t) && Date.now() - Date.parse(t.at || 0) < Math.min(15 * 60000 * 2 ** Math.max(0, (t.n || 1) - 1), 6 * 3600000); };
+// A "Pull now" from Watchlists runs here in the background, so the page is not left waiting on a pull of thousands of articles.
+const scheduledBg = { running:false, since:0, client:"" };
 // Pull jobs are recorded in the state as well as in memory, with the request that started them, so a pull cut off by a restart is picked up again by the scheduler.
 async function recordJob(env, rec) { await write(env, data => { const list = (data.pullJobs ||= []), i = list.findIndex(x => x.id === rec.id); if (i >= 0) list[i] = { ...list[i], ...rec, heartbeat:Date.now() }; else list.unshift({ ...rec, heartbeat:Date.now() }); data.pullJobs = list.slice(0, 100); }).catch(() => {}); }
 async function resumePullJobs(env) {
@@ -8845,7 +8853,7 @@ async function apiCore(request, env, path) {
   }
   if (path === "/api/pulls-live" && viewer) {
     // A run still marked running is live only while something is pulling (the scheduler or a page's pull); otherwise it was cut off, e.g. by a restart.
-    const busy = Boolean(state.scheduler?.running) || [...pullJobs.values()].some(j => j.state === "running");
+    const busy = scheduledBg.running || Boolean(state.scheduler?.running) || [...pullJobs.values()].some(j => j.state === "running");
     // Every pull running now, or finished in the last ten minutes: those started from a page and the automatic ones, with the articles each molecule holds so far.
     const isMgr = viewer.role === "manager" || viewer.canManageClients === true, runs = new Map((state.runs || []).map(r => [r.id, r])), seen = new Set(), out = [], now = Date.now();
     const cname = id => !id || id === "none" ? "No client" : ((state.clients || []).find(c => c.id === id) || {}).name || "";
@@ -10126,7 +10134,7 @@ async function apiCore(request, env, path) {
     const isMgr = viewer.role === "manager" || viewer.canManageClients === true, mine = isMgr ? null : new Set(myPortfolios(state, viewer)), through = pullThrough(state), h = state.scheduler || {};
     const istMs = s0 => { const t = Date.parse(String(s0).replace(" ", "T") + ":00+05:30"); return Number.isFinite(t) ? t : 0; };
     const live = new Map(); for (const job of pullJobs.values()) if (job.state === "running") (job.progress || []).forEach((p, i) => { if (!job.results[i]) live.set(p.portfolio + "|" + p.molecule, p.stage || "waiting"); });
-    const busy = Boolean(h.running) || [...pullJobs.values()].some(j => j.state === "running");
+    const busy = scheduledBg.running || Boolean(h.running) || [...pullJobs.values()].some(j => j.state === "running");
     if (busy) for (const r of state.runs || []) if (r.coverage === "running" && Date.now() - Date.parse(r.time || 0) < 7200000) live.set(r.portfolio + "|" + (r.molecule || ""), "pulling");
     const clients = [...(state.clients || []), { id:"", name:"No client" }].map(c => {
       const ws = state.watches.filter(w => w.molecule && (w.client || "") === (c.id || "") && (!mine || mine.has(w.portfolio))); if (!ws.length) return null;
@@ -10141,7 +10149,7 @@ async function apiCore(request, env, path) {
         const state0 = running ? "running" : w.auto === false || !cOn ? "off" : missing.some(m => m.exhausted) || (failed.length && !ok.length) ? "failed" : missing.length ? "pending" : ok.length || after.length ? "done" : "pending";
         const last = runs.map(r => r.time).filter(Boolean).sort().pop() || "";
         return { molecule:w.molecule, watch:encodeURIComponent(w.portfolio) + "|" + encodeURIComponent(w.molecule), state:state0, stage:running || "", pulled:pulledIds.length, added:newIds.length, total:held.length, lastRunAt:last,
-          pendingDays:missing.reduce((n, m) => n + (m.days || 0), 0), pendingFrom:missing[0]?.from || "", pendingTo:missing[missing.length - 1]?.to || "", error:(failed[0]?.error || missing.find(m => m.error)?.error || "").slice(0, 160),
+          pendingDays:missing.reduce((n, m) => n + (m.days || 0), 0), ...(() => { const t = (state.autoTries || {})[watchKey(w)]; if (!t) return {}; const next = Date.parse(t.at || 0) + Math.min(15 * 60000 * 2 ** Math.max(0, (t.n || 1) - 1), 6 * 3600000); return { autoError:String(t.error || "").slice(0, 160), autoTries:t.n || 1, nextTry:next > Date.now() ? new Date(next).toISOString() : "" }; })(), pendingFrom:missing[0]?.from || "", pendingTo:missing[missing.length - 1]?.to || "", error:(failed[0]?.error || missing.find(m => m.error)?.error || (state.autoTries || {})[watchKey(w)]?.error || "").slice(0, 160),
           libPath:safeName(c.name || "No client") + "/" + safeName(w.molecule) };
       }).sort((a, b) => ["running", "failed", "pending", "done", "off"].indexOf(a.state) - ["running", "failed", "pending", "done", "off"].indexOf(b.state) || a.molecule.localeCompare(b.molecule));
       const count = k => rows.filter(r => r.state === k).length;
@@ -10425,9 +10433,24 @@ async function apiCore(request, env, path) {
       const autoOn0 = state.settings?.autoPull !== false, slots0 = state.autoSlots || {}, due = [];
       if (autoOn0) for (const cid of new Set(state.watches.filter(w => w.molecule && w.auto !== false).map(w => w.client || ""))) {
         if ((state.clients || []).find(c => c.id === cid)?.autoPull === false) continue;
-        const last = scheduleSlots(groupSchedule(state, cid)).last; if (last && slots0[cid || "none"] !== last) due.push(cid || "none"); }
+        const last = scheduleSlots(groupSchedule(state, cid)).last; if (last && slots0[cid || "none"] !== last) { due.push(cid || "none"); continue; }
+        // Catch-up: days that should already have been pulled (before the last pull time) and are still missing, e.g. a molecule added after the pull time or a pull that failed.
+        const slotDay = String(last || "").slice(0, 10), thr = pullThrough(state);
+        if (slotDay && state.watches.some(w => w.molecule && w.auto !== false && (w.client || "") === cid && !autoWaiting(state, w) && missedWindows(state, w, thr, fieldFor(state, w)).some(m => m.state === "missing" && m.from < slotDay))) due.push(cid || "none"); }
       const retry = (state.runs || []).some(r => r.windows?.some(w => w.state === "pending" || windowRetryable(w, { ignoreBackoff:false })));
       return json({ due, retry });
+    }
+    if (body.background === true && manager) {
+      // "Pull now": started here and answered at once; the pull goes on in the background, in batches, until nothing is left. Its progress shows in Pulling now and Background tasks.
+      if (scheduledBg.running && Date.now() - scheduledBg.since < 2 * 3600000) return json({ started:false, running:true, note:"A pull is already running. It is shown in Background tasks." });
+      if (!env.RUN_TOKEN) return json({ error:"The server has no run token, so it cannot pull in the background." }, 500);
+      Object.assign(scheduledBg, { running:true, since:Date.now(), client:String(body.client || "") });
+      (async () => { try { for (let i = 0; i < 60; i++) {
+          const r = await api(new Request("http://localhost/api/scheduled", { method:"POST", headers:{ Authorization:"Bearer " + env.RUN_TOKEN, "Content-Type":"application/json" }, body:JSON.stringify({ force:true, client:String(body.client || "") }) }), env, "/api/scheduled");
+          const d = await r.json().catch(() => ({})); if (!r.ok || !d.remaining) { const st2 = (await load(env)).state; if (!(st2.runs || []).some(x => x.windows?.some(w => w.state === "pending"))) break; } } }
+        catch (error) { console.error("Background pull:", error.message); } finally { scheduledBg.running = false; } })();
+      await audit(env, { by:email, action:"pull.background", target:String(body.client || "all clients") });
+      return json({ started:true });
     }
     const startedAt = new Date().toISOString(), results = [], through = pullThrough(state);
     const slim = r => r.error ? r : { portfolio:r.portfolio, molecule:r.molecule || "", runId:r.id, from:r.from, to:r.to, coverage:r.coverage, expected:r.expected, retrieved:r.retrieved, gaps:(r.gaps || []).length, replayed:r.replayed || undefined, ...(r.coverage === "failed" ? { error:"Every window failed: " + ((r.gaps || [])[0]?.error || "see the Batches tab") } : {}) };
@@ -10438,7 +10461,7 @@ async function apiCore(request, env, path) {
     let st = (await load(env)).state;
     for (const run of st.runs.filter(r => r.windows?.some(retryable)).slice(0, force ? 12 : 3)) { try { results.push(slim(await runImport(env, run.id, 12, { respectBackoff:!force }))); } catch (error) { results.push({ portfolio:run.portfolio, molecule:run.molecule, error:error.message }); } }
     st = (await load(env)).state;
-    const autoOn = st.settings?.autoPull !== false || (manager && body.force === true);
+    const autoOn = st.settings?.autoPull !== false || ((manager || service) && body.force === true);
     // Pulling is organised by client: a client can be paused or pulled on its own, and the batches of every client are taken in turn so one client's backlog cannot starve the others.
     const only = String(body.client || ""), clientOf = w => w.client || "", clientPaused = w => (st.clients || []).find(c => c.id === w.client)?.autoPull === false;
     const queues = new Map();
@@ -10448,24 +10471,28 @@ async function apiCore(request, env, path) {
     if (autoOn) for (const watch of st.watches) {
       if (only && (only === "none" ? clientOf(watch) : clientOf(watch) !== only)) continue;
       if ((watch.auto === false || clientPaused(watch)) && body.force !== true) continue;
-      if (!isDue(clientOf(watch))) continue;
-      dueGroups.add(clientOf(watch));
-      for (const m0 of missedWindows(st, watch, through, fieldFor(st, watch))) if (m0.state === "missing") for (const piece of weekMode(st) ? weekPieces(m0.from, m0.to) : [m0]) { const m = { ...m0, ...piece }; (queues.get(clientOf(watch)) || queues.set(clientOf(watch), []).get(clientOf(watch))).push({ watch, m }); }
+      // Due at its pull time; after that, days before the last pull time that are still missing are caught up (with a pause after a failure).
+      const due0 = isDue(clientOf(watch)), slotDay = String(slotOf(clientOf(watch)) || "").slice(0, 10);
+      if (!due0 && (!slotDay || autoWaiting(st, watch))) continue;
+      if (due0) dueGroups.add(clientOf(watch));
+      for (const m0 of missedWindows(st, watch, through, fieldFor(st, watch))) if (m0.state === "missing") for (const piece of weekMode(st) ? weekPieces(m0.from, m0.to) : [m0]) { const m = { ...m0, ...piece }; if (!due0 && m.to >= slotDay) continue; (queues.get(clientOf(watch)) || queues.set(clientOf(watch), []).get(clientOf(watch))).push({ watch, m }); }
     }
     for (const q of queues.values()) q.sort((x, y) => x.m.from.localeCompare(y.m.from));
     const plan = []; for (let i = 0; plan.length < [...queues.values()].reduce((n, q) => n + q.length, 0); i++) for (const q of queues.values()) if (q[i]) plan.push(q[i]);
+    const tries = new Map();
     for (const { watch, m } of plan.slice(0, maxWatchesPerRun)) {
       try {
         // The daily pull runs the molecule's saved search exactly as a manual pull does.
         const dspec = watch.molecule ? searchSpec(st, watch, {}) : null, daily = dspec ? dspec.query : "", broad = daily && daily !== watch.query && daily.length <= 1500 ? daily : "";
         if (dspec && dspec.mode === "pubmed") { const pre = await esearchInfo(withSettings(env, st), searchTerm(daily, m.from, m.to, queryFieldFor(st, watch))), loose = looseNames(dspec, pre?.warnings);
-          if (loose.length) { results.push({ portfolio:watch.portfolio, molecule:watch.molecule || "", from:m.from, to:m.to, error:looseError(loose) }); continue; } }
+          if (loose.length) { results.push({ portfolio:watch.portfolio, molecule:watch.molecule || "", from:m.from, to:m.to, error:looseError(loose) }); tries.set(watchKey(watch), looseError(loose)); continue; } }
         const current = queryAt(watch,through);
         const effective = broad && current.query === watch.query ? { ...watch, query:broad,
           versions:(watch.versions || [current]).map(v => v.version === current.version ? { ...v, query:broad } : v) } : watch;
-        results.push(slim(await execute(env,effective,m.from,m.to,{ mode:"monitor", dateField:fieldFor(st, watch) })));
+        const done0 = slim(await execute(env,effective,m.from,m.to,{ mode:"monitor", dateField:fieldFor(st, watch) })); results.push(done0);
+        tries.set(watchKey(watch), done0.error ? done0.error : "");
       }
-      catch (error) { results.push({ portfolio:watch.portfolio, molecule:watch.molecule || "", from:m.from, to:m.to, error:error.message }); }
+      catch (error) { results.push({ portfolio:watch.portfolio, molecule:watch.molecule || "", from:m.from, to:m.to, error:error.message }); tries.set(watchKey(watch), String(error.message || error)); }
     }
     // Late-arrival sweep, once a day per molecule: everything published in the last 60 days that the saved search finds and that is not stored and linked
     // to the molecule yet is fetched now (only those PMIDs). An article indexed weeks after its publication date is therefore still pulled.
@@ -10494,6 +10521,7 @@ async function apiCore(request, env, path) {
       const finished = [...dueGroups].filter(g => !left.has(g));
       if (finished.length) await write(env, data => { data.autoSlots ||= {}; for (const g of finished) data.autoSlots[g || "none"] = scheduleSlots(groupSchedule(data, g)).last; });
     }
+    if (tries.size) await write(env, data => { const t = data.autoTries ||= {}; for (const [k, err] of tries) { if (!err) { delete t[k]; continue; } const was = t[k] || { n:0 }; t[k] = { n:(was.n || 0) + 1, at:new Date().toISOString(), error:String(err).slice(0, 200) }; } });
     const remaining = Math.max(0, plan.length - maxWatchesPerRun), failed = results.filter(r => r.error), good = results.filter(r => !r.error && r.runId && ["reconciled", "zero_results"].includes(r.coverage)).pop();
     await resumePullJobs(env).catch(() => []);
     // The scheduled call only takes a few; the background queue on the host works through the backlog, so the pull schedule is never held up by it.
@@ -13776,6 +13804,11 @@ function wlStartPanel(){const cl=(data.clients||[]).filter(c=>c.id);if(!cl.lengt
 function wlDayText(d){if(!d)return "";return new Date(d+"T00:00:00Z").toLocaleDateString("en-GB",{weekday:"short",day:"numeric",month:"short",year:"numeric",timeZone:"UTC"});}
 // ---- Background tasks: every pull since each client's watchlist pull time. Per client: articles pulled, molecules done, pending, failed, running; the live pulls; the pull log.
 let bgState={data:null,timer:0,busy:false,f:"all",client:""};
+// "Pull now" starts the pull in the background and answers at once; progress is in Pulling now (Watchlists) and Background tasks.
+function bgStart(body,done){api("scheduled",{...body,background:true}).then(r=>{
+    if(r.started)message("Pull started. It runs in the background: follow it in Pulling now or Background tasks.");else message(r.note||"A pull is already running.",!r.running);
+    wlPullsSoon();if($("bgbox"))setTimeout(bgLoad,900);
+  }).catch(e=>message(e.message,true)).finally(()=>{if(done)done();});}
 const BG_LABEL={done:"Done",pending:"Pending",failed:"Failed",running:"Pulling now",off:"Automatic pull off"};
 function bgHtml(){const d=bgState.data;if(!d)return '<div class="skel"></div>';if(d.error)return '<div class="empty" style="color:var(--red)">'+esc(d.error)+'</div>';
   const nf=v=>Number(v||0).toLocaleString("en-IN"),t=d.totals,when=x=>x?istT(x):"never",slot=x=>{if(!x)return "not yet";const p=x.split(" ");return esc(istT(p[0]+"T"+p[1]+":00+05:30"));};
@@ -13788,9 +13821,9 @@ function bgHtml(){const d=bgState.data;if(!d)return '<div class="skel"></div>';i
   const cl=d.clients.map(c=>{const rows=c.rows.filter(r=>bgState.f==="all"||r.state===bgState.f);if(bgState.f!=="all"&&!rows.length)return "";
     const w=k=>c.molecules?(100*c[k]/c.molecules).toFixed(2)+"%":"0";
     const bar='<div class="bg-bar" role="img" aria-label="'+c.done+' done, '+c.running+' pulling, '+c.pending+' pending, '+c.failed+' failed of '+c.molecules+'"><i style="width:'+w("done")+';background:#2fa58f"></i><i style="width:'+w("running")+';background:#0e6a5d"></i><i style="width:'+w("pending")+';background:#e3a33b"></i><i style="width:'+w("failed")+';background:#c0392b"></i></div>';
-    const head='<div class="bg-ch"><span class="tile3d" aria-hidden="true">'+esc(c.name.slice(0,1).toUpperCase())+'</span><div><h3>'+esc(c.name)+'</h3><div class="sub">Watchlist pull time <b>'+slot(c.lastSlot)+'</b>'+(c.lastSlot?(c.slotDone?" · ran":" · not run yet"):"")+' · next '+slot(c.nextSlot)+(c.auto?"":" · automatic pull off")+'</div></div><div class="figs">'+badge(nf(c.pulled)+" pulled","blue")+badge(c.done+" of "+c.molecules+" done","green")+(c.pending?badge(c.pending+" pending","amber"):"")+(c.running?badge(c.running+" pulling","blue"):"")+(c.failed?badge(c.failed+" failed","red"):"")+'</div></div>'+bar;
+    const head='<div class="bg-ch"><span class="tile3d" aria-hidden="true">'+esc(c.name.slice(0,1).toUpperCase())+'</span><div><h3>'+esc(c.name)+'</h3><div class="sub">Watchlist pull time <b>'+slot(c.lastSlot)+'</b>'+(c.lastSlot?(c.slotDone?" · ran":" · not run yet"):"")+' · next '+slot(c.nextSlot)+(c.auto?"":" · automatic pull off")+'</div></div><div class="figs">'+(data.viewer.role==="manager"?'<button type="button" class="btn sm" data-clientpull="'+esc(c.id||"none")+'">Pull now</button>':"")+badge(nf(c.pulled)+" pulled","blue")+badge(c.done+" of "+c.molecules+" done","green")+(c.pending?badge(c.pending+" pending","amber"):"")+(c.running?badge(c.running+" pulling","blue"):"")+(c.failed?badge(c.failed+" failed","red"):"")+'</div></div>'+bar;
     const tbl=table(["Molecule","Status","Pulled since pull time","New","In the Library","Waiting","Last pulled"],rows.map(r=>['<b>'+esc(r.molecule)+'</b>',
-      '<span class="bg-st '+r.state+'">'+BG_LABEL[r.state]+'</span>'+(r.state==="running"&&r.stage?'<div class="sub">'+esc(wlPullStage({stage:r.stage,windows:0}))+'</div>':"")+(r.error?'<div class="sub" style="color:var(--red)">'+esc(r.error)+'</div>':""),
+      '<span class="bg-st '+r.state+'">'+BG_LABEL[r.state]+'</span>'+(r.state==="running"&&r.stage?'<div class="sub">'+esc(wlPullStage({stage:r.stage,windows:0}))+'</div>':"")+(r.error?'<div class="sub" style="color:var(--red)">'+esc(r.error)+'</div>':"")+(r.nextTry&&r.state!=="done"?'<div class="sub">tried '+r.autoTries+' time'+(r.autoTries===1?"":"s")+' · next try '+esc(when(r.nextTry))+'</div>':""),
       '<span class="bg-n">'+nf(r.pulled)+'</span>','<span class="bg-n">'+nf(r.added)+'</span>',
       '<button type="button" class="linkbtn" data-bglib="'+esc(r.libPath)+'" title="Open '+esc(r.molecule)+' in the Library">'+nf(r.total)+'</button>',
       r.pendingDays?esc(r.pendingDays+" day"+(r.pendingDays===1?"":"s"))+'<div class="sub">'+esc(r.pendingFrom)+(r.pendingTo&&r.pendingTo!==r.pendingFrom?" to "+esc(r.pendingTo):"")+'</div>':'<span class="sub">none</span>',
@@ -15779,9 +15812,9 @@ document.addEventListener("click",event=>{
   const cpb=event.target.closest&&event.target.closest("[data-clientpull]");
   if(cpb&&data.viewer.role!=="manager"){cpb.disabled=true;message("Pulling the last 7 days for your molecules…");const to=istToday(),from=dwAdd(to,-7);
     wlPullsSoon();api("pull-client",{client:cpb.dataset.clientpull,from,to}).then(r=>{message("Pull finished: "+r.total+" found, "+r.added+" new in your queue.");return refresh();}).then(()=>{if($("autobox"))loadAutoPull();}).catch(e=>message(e.message,true)).finally(()=>{cpb.disabled=false;});return;}
-  if(cpb){cpb.disabled=true;message("Pulling…");api("scheduled",{force:true,client:cpb.dataset.clientpull}).then(r=>{message("Pull finished: "+r.results.length+" batch"+(r.results.length===1?"":"es")+(r.remaining?", "+r.remaining+" more waiting":"")+".");return refresh();}).then(()=>{if($("autobox"))loadAutoPull();}).catch(e=>message(e.message,true)).finally(()=>{cpb.disabled=false;});return;}
+  if(cpb){cpb.disabled=true;message("Starting the pull…");bgStart({force:true,client:cpb.dataset.clientpull},()=>{cpb.disabled=false;});return;}
   const ar=event.target.closest&&event.target.closest("[data-autorun]");
-  if(ar){ar.disabled=true;message("Pulling new articles…");api("scheduled",{force:true}).then(r=>{message("Pull finished: "+r.results.length+" batch"+(r.results.length===1?"":"es")+(r.remaining?", "+r.remaining+" more waiting":"")+".");return refresh();}).catch(e=>message(e.message,true)).finally(()=>{ar.disabled=false;});return;}
+  if(ar){ar.disabled=true;message("Starting the pull…");bgStart({force:true},()=>{ar.disabled=false;});return;}
   const lc=event.target.closest&&event.target.closest("[data-llcsv]");
   if(lc){fetch("/api/cases-export",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({format:"csv"})}).then(async res=>{if(!res.ok)throw new Error((await res.json().catch(()=>({}))).error||"Nothing to export.");const a=document.createElement("a");a.href=URL.createObjectURL(await res.blob());a.download="literasift-line-listing-"+istToday()+".csv";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),4000);}).catch(e=>message(e.message,true));return;}
   const sl=event.target.closest&&event.target.closest("[data-setsec]");if(sl){setSec=sl.dataset.setsec;setQ="";render();return;}
