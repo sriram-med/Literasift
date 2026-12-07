@@ -1261,3 +1261,7 @@ The searches of the USV alert e-mails (55 molecules, for example Calcium = `"Cal
 ## Alert upload: one save per e-mail (fixes HTTP 502 on upload)
 
 Switching a molecule to its alert's search during an upload used to run a whole nested saved-search request per molecule (extra state loads, a write and an audit). With a large state, the Calcium e-mail, whose search differed, ran past the gateway's time limit and showed HTTP 502. The switch now happens inside the upload's single write, and so does "Apply the 55 USV alert searches" (one write for all 55, not 55 requests). The check for "already in the app under another molecule" now looks only at the e-mail's missing PMIDs. If the server still times out, the page retries the file once after a few seconds; uploading the same e-mail again replaces its record, so the retry is safe.
+
+## Large alert e-mails are read on the device (Calcium 502)
+
+The Calcium alert lists 200 of 469 articles and is 3.5 MB; uploaded from a phone, it ended in HTTP 502 while the small e-mails went through. The page now reads each e-mail on the device with the same reader the server uses (`readAlertEmail`, served into the page) and sends only what was read: search, sender's message, dates, totals and PMIDs (about 2.5 KB for Calcium instead of 3.6 MB). The server checks that input (`cleanAlertRead`: only 5–9 digit PMIDs, capped lengths, a real date). If the page cannot read a file, it still sends the full e-mail as before.

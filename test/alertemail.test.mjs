@@ -91,3 +91,11 @@ test("every USV molecule runs its alert search by default; the preset button sav
   assert.equal(r.saved, 2, JSON.stringify(r)); assert.deepEqual(r.unmatched, ["Zzz new drug"]);
   const after = (await t.state()).watches.find(w => w.molecule === "Calcium"); assert.match(after.customQuery, /TRIPLE A CAL FORTE/);
 });
+
+test("a large alert e-mail can be sent as what the page read (search, dates, PMIDs), and that is checked like any input", async () => {
+  const ids = Array.from({ length: 200 }, (_, i) => String(43144000 + i));
+  const parsed = worker.readAlertEmail(eml("Calcium", "weekly drug", ids));
+  const t = await makeEnv({ profiles: [{ email: MANAGER, name: "Boss", role: "manager", active: true }], clients: [{ id: "c1", name: "Acme" }], watches: [{ portfolio: "C", molecule: "Calcium", query: "calcium", client: "c1" }] });
+  const r = (await t.call(MANAGER, "/api/alert-emails", { client: "c1", files: [{ name: "c.eml", parsed: { ...parsed, pmids: [...parsed.pmids, "<script>", "12"], name: "n".repeat(900) } }] })).body.results[0];
+  assert.equal(r.molecule, "Calcium"); assert.equal(r.pmids.length, 200, "only real PMIDs are kept"); assert.ok(r.name.length <= 200); assert.equal(r.sent, parsed.sent);
+});

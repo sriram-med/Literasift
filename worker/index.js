@@ -5539,6 +5539,13 @@ function adoptAlertSearches(data, items, by) {
   }
   return out;
 }
+// What the page read from an alert e-mail, checked like anything else that comes from a browser.
+function cleanAlertRead(p) {
+  const str = (v, n) => String(v ?? "").slice(0, n), num = v => Number.isFinite(Number(v)) && v !== null && v !== "" ? Math.max(0, Math.floor(Number(v))) : null;
+  const sent = /^\d{4}-\d{2}-\d{2}$/.test(String(p.sent || "")) ? String(p.sent) : "";
+  const win = p.window && typeof p.window === "object" && p.window.start && p.window.end ? { start:str(p.window.start, 40), end:str(p.window.end, 40) } : null;
+  return { total:num(p.total), window:win, search:str(p.search, 500).trim(), name:str(p.name, 200).trim(), subject:str(p.subject, 300), sent, pmids:uniq((Array.isArray(p.pmids) ? p.pmids : []).map(String).filter(x => /^\d{5,9}$/.test(x))).slice(0, 10000), listed:num(p.listed) };
+}
 function alertWindow(mail) {
   const d = x => { const t = String(x || "").trim().replace(/\//g, "-"); return /^\d{4}-\d{2}-\d{2}$/.test(t) ? t : ""; };
   const sent = d(mail?.sent), cadence = alertCadence(mail);
@@ -7639,7 +7646,8 @@ async function apiCore(request, env, path) {
     const out = [], saved = [];
     for (const f of files) {
       const raw = String(f.text || ""); if (raw.length > 8e6) { out.push({ file:String(f.name || ""), error:"File too large." }); continue; }
-      const e = readAlertEmail(raw), w = watchForAlert(state, clientId, e.search, e.name);
+      // The page reads the e-mail on the device and sends only what was read; the full text is still accepted.
+      const e = f.parsed && typeof f.parsed === "object" && !raw ? cleanAlertRead(f.parsed) : readAlertEmail(raw), w = watchForAlert(state, clientId, e.search, e.name);
       if (!e.pmids.length && !e.search) { out.push({ file:String(f.name || ""), error:"This does not look like a PubMed alert email." }); continue; }
       const held = w ? new Set(state.assignments.filter(a => samePf(w, a.portfolio) && (a.molecules || []).includes(w.molecule)).map(a => a.pmid)) : new Set();
       const missing = e.pmids.filter(id => !held.has(id)), missSet = new Set(missing);
@@ -11454,6 +11462,9 @@ html,body{max-width:100%;overflow-x:clip}main{min-width:0}
 <dialog id="linkdlg"><h2 id="linktitle"></h2><p id="linknote" class="sub"></p><div style="display:grid;gap:12px"><input id="linkvalue" readonly aria-label="Link"><div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn" id="linkcopy">Copy link</button><button type="button" class="btn outline" id="linkshare">Share…</button><button type="button" class="btn outline" id="linkclose">Done</button></div></div></dialog>
 <dialog id="dialog" style="width:min(1180px,96vw);max-height:94vh;overflow:auto"><div id="rvnav" style="display:flex;align-items:center;gap:10px;position:sticky;top:-24px;z-index:3;background:var(--panel,#fff);padding:6px 0"><h2 style="margin:0;margin-right:auto">Screen citation</h2><span class="rvpos"></span><button type="button" class="btn outline sm" data-rvprev="1" title="Previous article (Left arrow key)">&#9664; Previous</button><button type="button" class="btn outline sm" data-rvnext="1" title="Next article (Right arrow key)">Next &#9654;</button></div><p id="citation" class="sub"></p><div id="ctrybar" style="margin:0 0 12px"></div><div style="display:grid;gap:18px;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));align-items:start"><div><div id="detail" style="max-height:64vh;overflow:auto;margin-bottom:12px"></div><div id="extractbox"></div></div><div><div id="dispo"></div><form id="review"><label>Status<select name="status"><option>Pending</option><option>In review</option><option>Full text needed</option><option>Complete</option></select></label><label>Decision notes<textarea name="note" rows="4"></textarea></label><div style="display:flex;gap:8px"><button class="btn">Save decision</button><button type="button" class="btn outline" id="close">Cancel</button><button type="button" class="btn outline" data-signopen="screening" id="screensign">Signature…</button></div></form></div></div></dialog>
 <script>
+// The alert e-mail reader runs on the device too, so a large e-mail (200 citations, several MB) is sent as its search, dates and PMIDs only.
+const readAlertEmailC=(()=>{const uniq=a=>[...new Set(a)];return ${readAlertEmail.toString()};})();
+
 // India time everywhere: today, day arithmetic from now, and every time shown or exported (stored timestamps stay UTC).
 // A client counts like the PubMed alert emails unless set to publication date (the default for all clients is in Settings).
 const alertsC=c=>c.dateBasis==="pdat"?false:c.dateBasis==="crdt"?true:((data&&data.config||{}).countDefault!=="publication");
@@ -14436,7 +14447,7 @@ function emHtml(){
 }
 async function emUpload(input){
   const files=[...input.files].slice(0,80);if(!files.length)return;
-  const read=f=>new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok({name:f.name,text:String(r.result||"")});r.onerror=()=>no(new Error("Could not read "+f.name));r.readAsText(f,"latin1");});
+  const read=f=>new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>{const text=String(r.result||"");let parsed=null;try{parsed=readAlertEmailC(text);}catch(_){parsed=null;}ok(parsed&&(parsed.search||parsed.pmids.length)?{name:f.name,parsed}:{name:f.name,text});};r.onerror=()=>no(new Error("Could not read "+f.name));r.readAsText(f,"latin1");});
   // One e-mail per request: a week of alerts is many megabytes together, and one large request is refused by the server.
   const out={client:"",results:[]};let done=0;
   const show=()=>{$("emres")&&($("emres").innerHTML='<div class="sub">Reading e-mail '+Math.min(done+1,files.length)+' of '+files.length+'…</div>');};show();
