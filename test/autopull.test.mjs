@@ -377,7 +377,7 @@ test("a client counted like PubMed alerts is pulled by the date articles enter P
   const ncbi = fk([{ pmid: "1", date: ago(1) }]);
   await wf(ncbi.handler, () => t.call(M, "/api/scheduled", { force: true }));
   const terms = ncbi.calls.filter(c => c.startsWith("esearch")).map(c => c.slice(13));
-  assert.ok(terms.some(x => x.includes("carmustine") && x.includes("[mhda]") && x.includes("[edat]")), "Navinta is searched like a PubMed saved-search alert");
+  assert.ok(terms.some(x => x.includes("carmustine") && x.includes("[crdt]") && !x.includes("[mhda]")), "Navinta by the date added to PubMed, with no MeSH date");
   assert.ok(!terms.some(x => x.includes("carmustine") && x.includes("[dp]")), "no publication-date search or sweep for Navinta");
   assert.ok(terms.some(x => x.includes("trientine") && x.includes("[dp]")), "Laurus stays on publication date");
   const st = await t.state(); assert.ok(st.runs.some(x => x.molecule === "carmustine" && x.mode === "monitor" && x.dateField === "crdt"));
@@ -396,12 +396,12 @@ test("a date-range pull, comparison and count for a client counted like PubMed a
   const t = await mk({ clients: [{ id: "n", name: "Navinta", dateBasis: "crdt" }], schema: { grouping: "client" }, watches: [{ portfolio: "Navinta", molecule: "carmustine", query: "((carmustine))", names: [], client: "n" }] });
   const ncbi = fk([{ pmid: "1", date: ago(2) }]);
   const p = await wf(ncbi.handler, () => t.call(M, "/api/pull-client", { client: "n", from: ago(7), to: ago(0) }));
-  assert.equal(p.body.results[0].dateBasis, "alert"); assert.ok(p.body.results[0].term.includes("[mhda]") && !p.body.results[0].term.includes("[dp]"), p.body.results[0].term);
-  assert.match(p.body.results[0].dateBasisLabel, /PubMed saved-search alert/);
+  assert.equal(p.body.results[0].dateBasis, "crdt"); assert.ok(p.body.results[0].term.includes("[crdt]") && !p.body.results[0].term.includes("[dp]") && !p.body.results[0].term.includes("[mhda]"), p.body.results[0].term);
+  assert.match(p.body.results[0].dateBasisLabel, /like PubMed alerts/);
   const c = await wf(ncbi.handler, () => t.call(M, "/api/compare-client", { client: "n", from: ago(7), to: ago(0) }));
-  assert.equal(c.body.dateField, "alert");
+  assert.equal(c.body.dateField, "crdt");
   const d = await wf(ncbi.handler, () => t.call(M, "/api/drug-week-stats", { client: "n", from: ago(7), to: ago(0) }));
-  assert.equal(d.body.by, "alert");
+  assert.equal(d.body.by, "crdt");
   const pub = await wf(ncbi.handler, () => t.call(M, "/api/pull-client", { client: "n", from: ago(7), to: ago(0), dateField: "pdat" }));
   assert.equal(pub.body.results[0].dateBasis, "pdat", "an explicit choice still wins");
 });
@@ -482,7 +482,7 @@ test("count like PubMed alerts is the default for every client; a client can be 
   const ncbi = fk([{ pmid: "1", date: ago(1) }]);
   await wf(ncbi.handler, () => t.call(M, "/api/scheduled", { force: true }));
   const terms = ncbi.calls.filter(c => c.startsWith("esearch")).map(c => c.slice(13));
-  assert.ok(terms.some(x => x.toLowerCase().includes("methimazole") && x.includes("[mhda]") && x.includes("[edat]")), "a client with no setting is searched like a PubMed saved-search alert");
+  assert.ok(terms.some(x => x.toLowerCase().includes("methimazole") && x.includes("[crdt]") && !x.includes("[mhda]")), "a client with no setting counts by the date added to PubMed, like the alert emails");
   assert.ok(terms.some(x => x.includes("trientine") && x.includes("[dp]")), "a client set to publication date keeps it");
   const s = (await t.call(M, "/api/scheduler-status", {})).body;
   assert.equal(s.perClient.find(x => x.id === "n").countBy, "alerts"); assert.equal(s.perClient.find(x => x.id === "l").countBy, "publication");

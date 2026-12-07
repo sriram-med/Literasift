@@ -3,25 +3,27 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { MANAGER, makeEnv, withFetch, fakeNcbi } from "./helpers.mjs";
 
-test("the alert search has PubMed's own shape: MeSH date in the dates, minus title/abstract matches entered before them", async () => {
+test("pulls count by the date added to PubMed, with no MeSH date", async () => {
   const t = await makeEnv({ clients:[{ id:"c1", name:"Acme" }], watches:[{ portfolio:"Acme", molecule:"calcium", query:"calcium", client:"c1" }], settings:{ countDefault:"alerts" } });
   const ncbi = fakeNcbi([{ pmid:"1", date:"2026-12-01" }]);
   const r = await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/pull-client", { client:"c1", from:"2026-11-30", to:"2026-12-06", searchMode:"pubmed" }));
   const x = r.body.results[0];
-  assert.equal(x.dateBasis, "alert", JSON.stringify(x));
-  assert.match(x.term, /AND \(2026\/11\/30\[mhda\]:2026\/12\/06\[mhda\]\)\) NOT \(\(.*calcium\[tiab\].*\) AND \(0001\/01\/01\[edat\]:2026\/11\/29\[edat\]\)\)$/, x.term);
+  assert.equal(x.dateBasis, "crdt", JSON.stringify(x));
+  assert.ok(x.term.includes("2026/11/30[crdt]:2026/12/06[crdt]") && !x.term.includes("[mhda]") && !x.term.includes("[edat]"), x.term);
+  const old = await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/pull-client", { client:"c1", from:"2026-11-30", to:"2026-12-06", dateField:"alert" }));
+  assert.ok(!old.body.results[0].term.includes("[mhda]"), "an old request for the MeSH-date search counts by the date added instead");
 });
 
 test("a molecule is searched the same way by the scheduled pull, Search & Pull and the count, whatever the page asks", async () => {
   const t = await makeEnv({ clients:[{ id:"c1", name:"Acme", dateBasis:"crdt" }], watches:[{ portfolio:"Acme", molecule:"calcium", query:"calcium", client:"c1", startFrom:"2026-11-30" }], settings:{ countDefault:"publication", pullWeek:"off" } });
   const ncbi = fakeNcbi([{ pmid:"1", date:"2026-12-01" }]);
+  await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/scheduled", { force:true }));
   const pulled = await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/pull-client", { client:"c1", from:"2026-11-30", to:"2026-12-06" }));
   const count = await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/saved-search", { key:"Acme|calcium", count:true, from:"2026-11-30", to:"2026-12-06" }));
-  await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/scheduled", { force:true }));
   const sched = (await t.state()).runs.filter(r => r.mode === "monitor").flatMap(r => (r.windows || []).map(w => w.term));
-  assert.ok(pulled.body.results[0].term.includes("[mhda]"), pulled.body.results[0].term);
-  assert.ok(String(count.body.count?.term || "").includes("[mhda]"), JSON.stringify(count.body).slice(0, 400));
-  assert.ok(sched.length && sched.every(x => x.includes("[mhda]")), JSON.stringify(sched));
+  assert.ok(pulled.body.results[0].term.includes("[crdt]") && !pulled.body.results[0].term.includes("[mhda]"), pulled.body.results[0].term);
+  assert.ok(String(count.body.count?.term || "").includes("[crdt]"), JSON.stringify(count.body).slice(0, 400));
+  assert.ok(sched.length && sched.every(x => x.includes("[crdt]") && !x.includes("[mhda]")), JSON.stringify(sched));
 });
 
 test("two clients with the same molecule never share a Library folder", async () => {
@@ -39,4 +41,12 @@ test("two clients with the same molecule never share a Library folder", async ()
   const folders = new Set(sq.map(e => e.folder)); assert.ok(usv.every(e => !folders.has(e.folder)), "no shared folder");
   const byClient = worker.libraryLayout(await t.state(), "client");
   assert.ok(byClient.filter(e => e.pmid === "501").every(e => e.folder.startsWith("Square/Calcium/")), JSON.stringify(byClient));
+});
+
+test("days pulled with the withdrawn MeSH-date search are pulled again by the date added", async () => {
+  const term = "((calcium) AND (2026/11/30[mhda]:2026/12/06[mhda])) NOT ((calcium[tiab]) AND (0001/01/01[edat]:2026/11/29[edat]))";
+  const t = await makeEnv({ clients:[{ id:"c1", name:"Acme" }], watches:[{ portfolio:"Acme", molecule:"calcium", query:"calcium", client:"c1", startFrom:"2026-11-30" }], settings:{ countDefault:"alerts", pullWeek:"off" },
+    runs:[{ id:"m1", portfolio:"Acme", molecule:"calcium", mode:"monitor", dateField:"crdt", from:"2026-11-30", to:"2026-12-06", time:"2026-12-07T05:00:00Z", status:"Imported", coverage:"complete", ids:[], windows:[{ from:"2026-11-30", to:"2026-12-06", state:"reconciled", query:"calcium", term }] }] });
+  const w = (await t.call(MANAGER, "/api/scheduler-status", {})).body.perWatch[0];
+  assert.ok(w.missing > 0, JSON.stringify(w));
 });

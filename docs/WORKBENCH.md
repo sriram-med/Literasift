@@ -1362,3 +1362,10 @@ The Calcium alert lists 200 of 469 articles and is 3.5 MB; uploaded from a phone
   - they are cleared when another client is chosen;
   - a pull or comparison running for another client no longer writes into the page. It carries on in the background and shows in Background tasks.
 - **Library labels.** The client-labelled molecule name ("Calcium (Square)") is a separate field (`label`), used only by the Date range and Country views. The Client view and the Library links from Watchlists and Background tasks keep the plain molecule name.
+
+## MeSH-date search withdrawn
+
+- **Why.** The PubMed-alert search by MeSH date (`[mhda]`, minus earlier title/abstract matches) found far fewer articles than the clients' alert e-mails, so it is withdrawn.
+- **What is used instead.** Every pull counts by the date added to PubMed (`[crdt]`). This covers clients with no setting, clients set to "date added (like alerts)", and the Settings choice "alerts". "Either date" and "Publication date" remain explicit choices.
+- **Old requests.** A request for the old `alert` basis is answered with the date-added search.
+- **Re-pulling.** Days that were pulled with the MeSH-date search no longer count as pulled (`ledgerFor` skips windows whose term has `[mhda]`), so the next scheduled pull or Pull now fetches them again by the date added.
