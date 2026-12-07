@@ -1,0 +1,40 @@
+// Scheduled pull visibility: every run of the scheduler is recorded (even when nothing was waiting), and Background tasks shows the last check and what the next pull brings in.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { MANAGER, makeEnv, withFetch, fakeNcbi } from "./helpers.mjs";
+
+const ago = n => new Date(Date.now() - n * 864e5).toISOString().slice(0, 10);
+
+test("a forced scheduled pull is recorded in the scheduler's run list with the articles it brought in", async () => {
+  const t = await makeEnv({ clients:[{ id:"c1", name:"Acme" }], watches:[{ portfolio:"Acme", molecule:"zinc", query:"zinc", client:"c1", startFrom:ago(20) }] });
+  const ncbi = fakeNcbi([{ pmid:"43600001", date:ago(10) }]);
+  let body = {}, n = 0;
+  await withFetch(ncbi.handler, async () => { do { body = (await t.call(MANAGER, "/api/scheduled", { force:true, client:"c1" })).body; } while (body.remaining > 0 && ++n < 30); });
+  const d = (await t.call(MANAGER, "/api/background-tasks", {})).body;
+  const pulls = d.scheduler.pulls;
+  assert.ok(Array.isArray(pulls) && pulls.length > 0, JSON.stringify(d.scheduler));
+  assert.ok(pulls.some(p => p.kind === "manual" && p.clients.includes("Acme")), JSON.stringify(pulls));
+  assert.ok(pulls.reduce((k, p) => k + (p.articles || 0), 0) >= 1, JSON.stringify(pulls));
+  const again = await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/scheduled", { force:true, client:"c1" }));
+  assert.equal(again.status, 200);
+  const p2 = (await t.call(MANAGER, "/api/background-tasks", {})).body.scheduler.pulls[0];
+  assert.ok(p2.note && /already pulled/.test(p2.note), "a pull with nothing waiting says so: " + JSON.stringify(p2));
+});
+
+test("Background tasks reports when the scheduler last looked for due pulls and what each client's next pull covers", async () => {
+  const t = await makeEnv({ clients:[{ id:"c1", name:"Acme" }], watches:[{ portfolio:"Acme", molecule:"zinc", query:"zinc", client:"c1", startFrom:ago(20) }] });
+  await t.call("Bearer " + t.env.RUN_TOKEN, "/api/scheduled", { probe:true }).catch(() => {});
+  const d = (await t.call(MANAGER, "/api/background-tasks", {})).body;
+  assert.ok("lastCheckAt" in d.scheduler && "weekMode" in d.scheduler, JSON.stringify(d.scheduler));
+  const c = d.clients.find(x => x.id === "c1");
+  assert.ok("nextCovers" in c, JSON.stringify(c));
+});
+
+test("a running flag left over from a restart does not show as pulling", async () => {
+  const old = new Date(Date.now() - 90 * 60000).toISOString();
+  const t = await makeEnv({ clients:[{ id:"c1", name:"Acme" }], watches:[{ portfolio:"Acme", molecule:"zinc", query:"zinc", client:"c1", startFrom:ago(20) }], scheduler:{ beats:[], running:true, lastBeatAt:old } });
+  const d = (await t.call(MANAGER, "/api/background-tasks", {})).body;
+  assert.equal(d.scheduler.running, false, JSON.stringify(d.scheduler));
+  const live = (await t.call(MANAGER, "/api/pulls-live", {})).body;
+  assert.equal(live.running, 0, JSON.stringify(live));
+});

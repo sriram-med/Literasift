@@ -1310,3 +1310,15 @@ The Calcium alert lists 200 of 469 articles and is 3.5 MB; uploaded from a phone
 - **"Pull now" runs in the background.** Both "Pull now" buttons in Watchlists (one client, or all) now answer at once. The pull carries on in batches on the server until nothing is left. Before, the page waited on the whole pull and got a time-out on big molecules. One background pull runs at a time. Its progress shows in Pulling now and in Background tasks, and Background tasks has a Pull now button per client.
 - **The automatic pull catches up.** Before, once a client's pull time had passed, the client was marked done even when a molecule could not be pulled (PubMed down, a molecule added after the pull time). Nothing was then tried until the next pull time, a week later in week mode. Now the 5-minute check and every scheduler tick also pull any day before the last pull time that is still missing.
 - **Retry pause.** A molecule whose pull fails is tried again after 15 minutes, then after a pause that doubles up to 6 hours (`state.autoTries`), so PubMed is not hit every few minutes. The reason and the next try are shown in Background tasks.
+
+## Live pulling everywhere and automatic refresh
+
+- **Top-bar chip on every tab.** While any pull runs (scheduled, Pull now, or a client pull), a "Pulling <client> · <articles>" chip shows in the header. Click it to open Background tasks. When a pull ends, the chip briefly shows "Pull finished".
+- **One live poll for the whole page.** It calls `/api/pulls-live` every 4 s while pulling and every 20 s otherwise. When a pull finishes, the page data is refreshed and the current tab is redrawn. This covers Watchlists, Background tasks, Library, queues, This Week, Dashboard, Assignments, Batches and Clients. The redraw is skipped while someone is typing or a dialog is open.
+- **Watchlists reloads every 30 s.** Open sections and the scroll position are kept.
+- **Scheduler visibility in Background tasks:**
+  - when the scheduler last looked for due pulls, and how many clients were due;
+  - a "Scheduled pull runs" list (`scheduler.pulls`) that records every run, including runs that found nothing waiting, with a note;
+  - per client, which dates the next pull brings in;
+  - a plain note on week mode: only finished Monday–Sunday weeks are pulled.
+- **Stale running flag.** A "running" flag left over from a server restart no longer shows as pulling. The saved flag counts only while the scheduler has called in within the last 20 minutes (`schedLive`).
