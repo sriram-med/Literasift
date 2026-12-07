@@ -1392,6 +1392,19 @@ const scheduledBg = { running:false, since:0, client:"" };
 const schedLive = h => Boolean(h?.running) && Date.now() - Date.parse(h.lastBeatAt || 0) < 20 * 60000;
 // The last quick check of the scheduler (every few minutes on the host): kept in memory and shown in Background tasks, so a silent scheduler is visible.
 const probeLog = { at:"", due:[], retry:false };
+// One scheduled pull, from its first batch to its last. The scheduler pulls in short batches, and between them nothing is "running", so without this a whole
+// scheduled pull could finish between two looks of the page and never be seen. It is kept in memory, shown live, and for ten minutes after it ends.
+const schedSession = { id:"", kind:"auto", state:"", startedAt:0, lastAt:0, finishedAt:0, mols:new Map() };
+function schedBegin(kind) {
+  const now = Date.now();
+  if (schedSession.state !== "running" || now - schedSession.lastAt > 5 * 60000) Object.assign(schedSession, { id:crypto.randomUUID(), kind, state:"running", startedAt:now, finishedAt:0, mols:new Map() });
+  schedSession.lastAt = now; return schedSession;
+}
+function schedMol(watch) { const k = watchKey(watch); let m = schedSession.mols.get(k);
+  if (!m) { m = { key:k, client:watch.client || "", portfolio:watch.portfolio, molecule:watch.molecule || watch.portfolio, stage:"waiting", articles:0, added:0, windows:0, windowsDone:0, error:"", from:"", to:"" }; schedSession.mols.set(k, m); }
+  return m; }
+function schedEnd(remaining) { const now = Date.now(); schedSession.lastAt = now;
+  if (!remaining) { schedSession.state = [...schedSession.mols.values()].some(m => m.error) ? "failed" : "done"; schedSession.finishedAt = now; } }
 // Pull jobs are recorded in the state as well as in memory, with the request that started them, so a pull cut off by a restart is picked up again by the scheduler.
 async function recordJob(env, rec) { await write(env, data => { const list = (data.pullJobs ||= []), i = list.findIndex(x => x.id === rec.id); if (i >= 0) list[i] = { ...list[i], ...rec, heartbeat:Date.now() }; else list.unshift({ ...rec, heartbeat:Date.now() }); data.pullJobs = list.slice(0, 100); }).catch(() => {}); }
 async function resumePullJobs(env) {
@@ -8857,7 +8870,7 @@ async function apiCore(request, env, path) {
   }
   if (path === "/api/pulls-live" && viewer) {
     // A run still marked running is live only while something is pulling (the scheduler or a page's pull); otherwise it was cut off, e.g. by a restart.
-    const busy = scheduledBg.running || schedLive(state.scheduler) || [...pullJobs.values()].some(j => j.state === "running");
+    const busy = scheduledBg.running || schedLive(state.scheduler) || (schedSession.state === "running" && Date.now() - schedSession.lastAt < 5 * 60000) || [...pullJobs.values()].some(j => j.state === "running");
     // Every pull running now, or finished in the last ten minutes: those started from a page and the automatic ones, with the articles each molecule holds so far.
     const isMgr = viewer.role === "manager" || viewer.canManageClients === true, runs = new Map((state.runs || []).map(r => [r.id, r])), seen = new Set(), out = [], now = Date.now();
     const cname = id => !id || id === "none" ? "No client" : ((state.clients || []).find(c => c.id === id) || {}).name || "";
@@ -8873,10 +8886,18 @@ async function apiCore(request, env, path) {
       const cid = job.client || clientOf(job.progress?.[0]?.portfolio, job.progress?.[0]?.molecule);
       out.push({ id:job.id, kind:"manual", by:job.by, client:cid, clientName:cname(cid), state:job.state, startedAt:new Date(job.startedAt).toISOString(), total:job.total, done:job.results.filter(Boolean).length, molecules:mols, error:job.error || "" });
     }
+    // The scheduled pull now (or in the last ten minutes), per client, from the first batch to the last.
+    const ss = schedSession, ssLive = ss.state === "running" && now - ss.lastAt < 5 * 60000, ssKeys = new Set();
+    if (ss.id && ss.mols.size && (ssLive || (ss.finishedAt && now - ss.finishedAt < 600000))) {
+      const byC = new Map(); for (const m of ss.mols.values()) { if (mine && !mine.has(m.portfolio)) continue; if (ssLive) ssKeys.add(m.portfolio + "|" + m.molecule); (byC.get(m.client) || byC.set(m.client, []).get(m.client)).push(m); }
+      for (const [cid, ms] of byC) { const fin = ms.filter(m => m.stage === "done" || m.stage === "failed").length;
+        out.push({ id:"sched-" + ss.id + "-" + cid, kind:ss.kind === "manual" ? "manual" : "auto", by:ss.kind === "manual" ? "Pull now" : "scheduler", client:cid, clientName:cname(cid),
+          state:ssLive ? "running" : ss.state === "running" ? "failed" : ms.some(m => m.error) ? "failed" : "done", startedAt:new Date(ss.startedAt).toISOString(), total:ms.length, done:fin,
+          molecules:ms.map(m => ({ molecule:m.molecule, stage:!ssLive && m.stage !== "done" && m.stage !== "failed" ? "stopped" : m.stage, articles:m.articles, added:null, expected:null, windowsDone:m.windowsDone, windows:m.windows, from:m.from, to:m.to, error:m.error })), error:"" }); } }
     // The scheduler's own runs (no page started them): grouped by client.
     const auto = new Map();
     for (const r of state.runs || []) {
-      if (seen.has(r.id) || r.coverage !== "running" || now - Date.parse(r.time || 0) > 7200000) continue;
+      if (seen.has(r.id) || r.coverage !== "running" || now - Date.parse(r.time || 0) > 7200000 || ssKeys.has(r.portfolio + "|" + (r.molecule || ""))) continue;
       if (mine && !mine.has(r.portfolio)) continue;
       const kind = !r.mode || r.mode === "monitor" ? "auto" : "manual", cid = clientOf(r.portfolio, r.molecule), k = kind + "|" + cid; if (!auto.has(k)) auto.set(k, []);
       auto.get(k).push({ molecule:r.molecule || r.portfolio, stage:busy ? "pulling" : "stopped", error:busy ? "" : "Stopped before it finished (the server restarted). The next automatic pull picks these days up again.", articles:(r.ids || []).length, added:null, expected:r.expected ?? null, windowsDone:winsDone(r), windows:(r.windows || []).length, from:r.from, to:r.to });
@@ -10486,19 +10507,24 @@ async function apiCore(request, env, path) {
     for (const q of queues.values()) q.sort((x, y) => x.m.from.localeCompare(y.m.from));
     const plan = []; for (let i = 0; plan.length < [...queues.values()].reduce((n, q) => n + q.length, 0); i++) for (const q of queues.values()) if (q[i]) plan.push(q[i]);
     const tries = new Map();
+    if (plan.length) { schedBegin(body.force === true ? "manual" : "auto");
+      for (const { watch, m } of plan) { const e = schedMol(watch); if (e.stage === "done" || e.stage === "failed") { e.stage = "waiting"; } e.windows = e.windowsDone + plan.filter(x => x.watch === watch).length; if (!e.from || m.from < e.from) e.from = m.from; if (!e.to || m.to > e.to) e.to = m.to; }
+      for (const { watch } of plan.slice(0, maxWatchesPerRun)) schedMol(watch).stage = "pulling"; }
     for (const { watch, m } of plan.slice(0, maxWatchesPerRun)) {
+      const se = schedMol(watch);
       try {
         // The daily pull runs the molecule's saved search exactly as a manual pull does.
         const dspec = watch.molecule ? searchSpec(st, watch, {}) : null, daily = dspec ? dspec.query : "", broad = daily && daily !== watch.query && daily.length <= 1500 ? daily : "";
         if (dspec && dspec.mode === "pubmed") { const pre = await esearchInfo(withSettings(env, st), searchTerm(daily, m.from, m.to, queryFieldFor(st, watch))), loose = looseNames(dspec, pre?.warnings);
-          if (loose.length) { results.push({ portfolio:watch.portfolio, molecule:watch.molecule || "", from:m.from, to:m.to, error:looseError(loose) }); tries.set(watchKey(watch), looseError(loose)); continue; } }
+          if (loose.length) { results.push({ portfolio:watch.portfolio, molecule:watch.molecule || "", from:m.from, to:m.to, error:looseError(loose) }); tries.set(watchKey(watch), looseError(loose)); se.windowsDone++; se.error = looseError(loose).slice(0, 160); continue; } }
         const current = queryAt(watch,through);
         const effective = broad && current.query === watch.query ? { ...watch, query:broad,
           versions:(watch.versions || [current]).map(v => v.version === current.version ? { ...v, query:broad } : v) } : watch;
         const done0 = slim(await execute(env,effective,m.from,m.to,{ mode:"monitor", dateField:fieldFor(st, watch) })); results.push(done0);
         tries.set(watchKey(watch), done0.error ? done0.error : "");
+        se.windowsDone++; se.articles += Number(done0.retrieved) || 0; if (done0.error) se.error = String(done0.error).slice(0, 160);
       }
-      catch (error) { results.push({ portfolio:watch.portfolio, molecule:watch.molecule || "", from:m.from, to:m.to, error:error.message }); tries.set(watchKey(watch), String(error.message || error)); }
+      catch (error) { results.push({ portfolio:watch.portfolio, molecule:watch.molecule || "", from:m.from, to:m.to, error:error.message }); tries.set(watchKey(watch), String(error.message || error)); se.windowsDone++; se.error = String(error.message || error).slice(0, 160); }
     }
     // Late-arrival sweep, once a day per molecule: everything published in the last 60 days that the saved search finds and that is not stored and linked
     // to the molecule yet is fetched now (only those PMIDs). An article indexed weeks after its publication date is therefore still pulled.
@@ -10528,12 +10554,18 @@ async function apiCore(request, env, path) {
       if (finished.length) await write(env, data => { data.autoSlots ||= {}; for (const g of finished) data.autoSlots[g || "none"] = scheduleSlots(groupSchedule(data, g)).last; });
     }
     if (tries.size) await write(env, data => { const t = data.autoTries ||= {}; for (const [k, err] of tries) { if (!err) { delete t[k]; continue; } const was = t[k] || { n:0 }; t[k] = { n:(was.n || 0) + 1, at:new Date().toISOString(), error:String(err).slice(0, 200) }; } });
+    if (plan.length) { const left0 = new Set(plan.slice(maxWatchesPerRun).map(x => watchKey(x.watch)));
+      for (const { watch } of plan.slice(0, maxWatchesPerRun)) { const e = schedMol(watch); e.stage = left0.has(e.key) ? "waiting" : e.error ? "failed" : "done"; }
+      schedEnd(left0.size); }
+    else if (schedSession.state === "running" && body.probe !== true) schedEnd(0);
     const remaining = Math.max(0, plan.length - maxWatchesPerRun), failed = results.filter(r => r.error), good = results.filter(r => !r.error && r.runId && ["reconciled", "zero_results"].includes(r.coverage)).pop();
     await resumePullJobs(env).catch(() => []);
     // The scheduled call only takes a few; the background queue on the host works through the backlog, so the pull schedule is never held up by it.
-    const evidence = await collectEvidence(env, undefined, { batch:4 });
-    const synchrony = await prepareSynchrony(env); await checkReferenceSafety(env).catch(() => null); await escalateCases(env).catch(() => null);
-    const packages = await prepareSynchronyExports(env);
+    // While more batches of the same pull follow at once, the housekeeping waits for the last one, so a big pull is not slowed (and the server kept busy) by it every few seconds.
+    const between = remaining > 0;
+    const evidence = between ? { queued:0, deferred:true } : await collectEvidence(env, undefined, { batch:4 });
+    const synchrony = between ? null : await prepareSynchrony(env); if (!between) { await checkReferenceSafety(env).catch(() => null); await escalateCases(env).catch(() => null); }
+    const packages = between ? null : await prepareSynchronyExports(env);
     await write(env, data => { const h = data.scheduler ||= { beats:[] }; h.running = false; h.lastFinishedAt = new Date().toISOString(); h.lastError = failed[0]?.error || ""; h.consecutiveFailures = failed.length ? (h.consecutiveFailures || 0) + 1 : 0;
       if (!failed.length) h.lastSuccessAt = h.lastFinishedAt; if (good) h.lastBatch = { runId:good.runId, portfolio:good.portfolio, molecule:good.molecule, from:good.from, to:good.to, coverage:good.coverage, retrieved:good.retrieved, at:h.lastFinishedAt };
       h.beats = [{ at:startedAt, ok:!failed.length, batches:results.length, failed:failed.length, remaining }, ...(h.beats || [])].slice(0, 50);
@@ -14380,10 +14412,16 @@ const ftGroup=a=>a.fullTextKey?"stored":a.fullTextLink?"link":"none";
 const oaGroup=a=>!a.oaCheckedAt?"unchecked":a.oaIsOpen?"open":"closed";
 let toastTimer;
 const message = (value, error=false) => { const t=$("toast"); t.textContent=value; t.className="show"+(error?" err":""); clearTimeout(toastTimer); toastTimer=setTimeout(()=>t.className="",error?6000:2800); };
+// Requests that only read are tried again when the server is briefly unreachable (HTTP 502/503/504 from the proxy, or a dropped connection),
+// so a progress check during a busy moment does not mark a pull that is still running as failed. Requests that change data are never repeated.
+const API_READS=/^(pull-job|pulls-live|background-tasks|scheduler-status|state|run-summary|team-counts|this-week|dashboard|planner|saved-searches|alerts-preview|watch-preview|drug-lookup|search|abstracts|pulled-articles|alert-map|case-versions|drug-week-stats|meddra-search|library-trace)$/;
 async function api(route, body) {
-  const res = await fetch(route.startsWith("/")?route:"/api/"+route, body === undefined ? {} : {
-    method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)
-  });
+  const url=route.startsWith("/")?route:"/api/"+route, opts=body === undefined ? {} : { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body) };
+  const tries=API_READS.test(String(route).replace("/api/","").split("?")[0])||(body&&body.action==="list"&&route==="alert-map")?4:1;
+  let res;for(let k=0;k<tries;k++){
+    try{res=await fetch(url,opts);}catch(err){if(k===tries-1)throw new Error("The server could not be reached. Check the connection and try again.");res=null;}
+    if(res&&![502,503,504].includes(res.status))break;
+    if(k<tries-1)await new Promise(ok=>setTimeout(ok,[1000,2500,5000][k]));}
   const text = await res.text().catch(() => ""); let result = null; try { result = text ? JSON.parse(text) : null; } catch (_) { result = null; }
   if (!result) throw new Error(res.status === 502 || res.status === 504 || res.status === 408 ? "The server took too long to answer (HTTP "+res.status+"). The work may still be running; check again in a minute, or use a shorter date range." : res.ok ? "The server sent an empty answer. Try again." : "The server answered with an error (HTTP "+res.status+"). Try again in a moment.");
   if (!res.ok) throw new Error(result.error || "Request failed.");

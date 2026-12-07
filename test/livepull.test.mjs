@@ -38,3 +38,19 @@ test("a running flag left over from a restart does not show as pulling", async (
   const live = (await t.call(MANAGER, "/api/pulls-live", {})).body;
   assert.equal(live.running, 0, JSON.stringify(live));
 });
+
+test("a scheduled pull shows as one live pull from its first batch to its last, and stays listed as finished", async () => {
+  const t = await makeEnv({ clients:[{ id:"c1", name:"Acme", schedule:{ every:"weekly", weekday:1, time:"00:00" } }], watches:[{ portfolio:"Acme", molecule:"zinc", query:"zinc", client:"c1", startFrom:ago(30) }] });
+  const ncbi = fakeNcbi([{ pmid:"43700001", date:ago(3) }, { pmid:"43700002", date:ago(10) }]);
+  const auth = { Authorization:"Bearer " + "x".repeat(40) };
+  let seenRunning = false, b, n = 0;
+  await withFetch(async (url, init) => {
+    // look at the live list while PubMed is being asked, as a page would
+    if (!seenRunning) { const l = (await t.call(MANAGER, "/api/pulls-live", {})).body; seenRunning = l.pulls.some(p => p.kind === "auto" && p.state === "running" && p.clientName === "Acme"); }
+    return ncbi.handler(url, init);
+  }, async () => { do { b = (await t.call("", "/api/scheduled", {}, auth)).body; } while (b.remaining && ++n < 20); });
+  assert.ok(seenRunning, "the automatic pull is listed as running while it pulls");
+  const after = (await t.call(MANAGER, "/api/pulls-live", {})).body, p = after.pulls.find(x => x.kind === "auto");
+  assert.ok(p, JSON.stringify(after)); assert.equal(p.state, "done"); assert.equal(after.running, 0);
+  assert.equal(p.molecules[0].molecule, "zinc"); assert.equal(p.molecules[0].stage, "done"); assert.equal(p.molecules[0].articles, 2);
+});

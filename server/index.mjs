@@ -435,11 +435,20 @@ async function handler(req, res) {
   if (!response.body) return res.end();
   Readable.fromWeb(response.body).pipe(res);
 }
-http.createServer((req, res) => handler(req, res).catch(error => {
+const server = http.createServer((req, res) => handler(req, res).catch(error => {
   if (!res.headersSent) send(res, error.status || 500, JSON.stringify({ error: error.status ? error.message : "Server error." }), json);
   else res.end();
   if (!error.status) console.error(error);
-})).listen(port, e.HOST || "127.0.0.1", () => console.log("LiteraSift listening on " + (e.HOST || "127.0.0.1") + ":" + port));
+}));
+// Behind Caddy: Caddy keeps idle connections to the app open for up to two minutes and reuses them. Node's default closes an idle connection after
+// 5 seconds, and a request Caddy sends on a connection Node has just closed comes back as HTTP 502. Keeping connections longer than Caddy does removes that race.
+// A long request (a big pull, an export) is not cut off after Node's default 5 minutes either.
+server.keepAliveTimeout = Number(e.KEEPALIVE_MS || 130000);
+server.headersTimeout = server.keepAliveTimeout + 5000;
+server.requestTimeout = Number(e.REQUEST_TIMEOUT_MS || 30 * 60000);
+// A failed background promise is logged; it must not stop the server (every page would answer 502 until it restarted, and running pulls would be cut off).
+process.on("unhandledRejection", reason => console.error("Unhandled rejection:", reason?.stack || reason));
+server.listen(port, e.HOST || "127.0.0.1", () => console.log("LiteraSift listening on " + (e.HOST || "127.0.0.1") + ":" + port));
 
 // In-process scheduler (replaces the cron-driven run-watchlists.mjs used with Sites).
 async function runScheduled() {

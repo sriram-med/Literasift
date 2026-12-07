@@ -1322,3 +1322,16 @@ The Calcium alert lists 200 of 469 articles and is 3.5 MB; uploaded from a phone
   - per client, which dates the next pull brings in;
   - a plain note on week mode: only finished Monday–Sunday weeks are pulled.
 - **Stale running flag.** A "running" flag left over from a server restart no longer shows as pulling. The saved flag counts only while the scheduler has called in within the last 20 minutes (`schedLive`).
+
+## Scheduled pull shown from start to finish; fewer 502 errors
+
+- **A scheduled pull is tracked as one session across its batches.** The scheduler pulls in short batches and marked itself "not running" between them. A page that looked every 4–20 seconds almost never saw it, so a whole scheduled pull could finish unseen.
+  - Each session (`schedSession`, in memory) lists every client and molecule it covers.
+  - Each molecule shows its stage (waiting, pulling, done, failed), search windows done and articles pulled.
+  - The session shows in the top-bar chip, Pulling now and Background tasks from its first batch to its last, and is listed as finished for ten minutes.
+  - A session with no batch for five minutes shows as stopped.
+- **Housekeeping waits for the last batch.** Evidence collection, Synchrony preparation, reference-safety checks, escalation and exports used to run after every batch of a pull. They now run after the last batch only, so a big pull no longer keeps the server busy every few seconds.
+- **HTTP 502 errors:**
+  - **Connection timeouts.** Caddy reuses idle connections to the app for up to two minutes, while Node closed them after 5 seconds. A request Caddy sent on a connection Node had just closed came back as 502. The server now keeps connections open for 130 s (`KEEPALIVE_MS`) and allows long requests up to 30 minutes (`REQUEST_TIMEOUT_MS`).
+  - **Unhandled background errors.** An unhandled promise rejection is now logged instead of stopping the server.
+  - **Retrying reads.** The page retries read-only requests (`pull-job`, `pulls-live`, `background-tasks`, `state` and other reads) up to three times when the proxy answers 502/503/504 or the connection drops. A progress check during a busy moment no longer marks a running pull as failed. Requests that change data are never repeated.
