@@ -41,7 +41,7 @@ test("windows are retried a bounded number of times with a pause, then stay visi
 });
 
 test("every scheduler tick leaves a heartbeat; a silent scheduler is reported as stale and the last good batch is shown", async () => {
-  const t = await makeEnv({ watches: [WATCH] }), D1 = dAgo(1), ncbi = fakeNcbi([{ pmid: "31", date: D1 }, { pmid: "32", date: D1 }]);
+  const t = await makeEnv({ settings: { qcPotentialIcsr: true, countDefault: "publication", pullWeek: "off" }, watches: [WATCH] }), D1 = dAgo(1), ncbi = fakeNcbi([{ pmid: "31", date: D1 }, { pmid: "32", date: D1 }]);
   let s = await status(t); assert.equal(s.stale, true); assert.equal(s.heartbeat.lastBeatAt, null);
   const tick = await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/scheduled", {})); assert.equal(tick.status, 200);
   s = await status(t); assert.equal(s.stale, false); assert.equal(s.heartbeat.running, false); assert.ok(s.heartbeat.lastSuccessAt); assert.equal(s.heartbeat.recent[0].batches, 1);

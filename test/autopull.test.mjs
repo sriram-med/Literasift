@@ -346,7 +346,7 @@ test("the automatic pull goes by publication date, and the daily late-arrival sw
 test("each client is pulled on its own schedule (daily or weekly at a time, India time); the next pull is reported and Run now overrides it", async () => {
   const { makeEnv: mk, MANAGER: M, fakeNcbi: fk, withFetch: wf } = await import("./helpers.mjs");
   const ago = n => new Date(Date.now() + 5.5 * 3600000 - n * 864e5).toISOString().slice(0, 10);
-  const t = await mk({ clients: [{ id: "c", name: "Laurus" }], schema: { grouping: "client" }, watches: [{ portfolio: "Laurus", molecule: "metformin", query: "((metformin))", names: [], client: "c" }] });
+  const t = await mk({ settings: { qcPotentialIcsr: true, countDefault: "publication", pullWeek: "off" }, clients: [{ id: "c", name: "Laurus" }], schema: { grouping: "client" }, watches: [{ portfolio: "Laurus", molecule: "metformin", query: "((metformin))", names: [], client: "c" }] });
   // weekly, on the weekday of three days from now, at 09:00: its last slot was last week, so the first tick is due
   const wd = ((new Date(ago(-3) + "T00:00:00Z").getUTCDay() + 6) % 7) + 1;
   const r = await t.call(M, "/api/client-auto", { client: "c", every: "weekly", weekday: wd, time: "09:00" });
