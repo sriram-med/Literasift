@@ -63,18 +63,31 @@ test("a monthly alert (USV Calcium) is reconciled over its own month, not the we
 test("the alert's own search is used, not the molecule name (USV Calcium searched as plain 'calcium')", async () => {
   const search = '"Calcium hydroxide*" OR "Calcium oxide*" OR "TRIPLE A CAL" OR "TRIPLE A CAL FORTE"', ids = ["43200001", "43200002", "43200003", "43200004", "43200005", "43200006"];
   const mail = eml(search, "Monthly-Calcium, Triple A Cal Forte, Triple A Cal", ids).replace("Sent on Sunday, 2026 November 22", "Sent on Sunday, 2026 December 06");
-  const t = await makeEnv({ clients: [{ id: "usv", name: "USV", dateBasis: "crdt" }], watches: [{ portfolio: "USV", molecule: "Calcium", query: "calcium", client: "usv" }],
+  const t = await makeEnv({ clients: [{ id: "acme", name: "Acme", dateBasis: "crdt" }], watches: [{ portfolio: "USV", molecule: "Calcium", query: "calcium", client: "acme" }],
     articles: Object.fromEntries(ids.map(id => [id, { id, title: "Held " + id }])), assignments: ids.map((id, i) => ({ id: "a" + i, pmid: id, portfolio: "USV", molecules: ["Calcium"], reviewer: "", status: "Pending" })) });
   const ncbi = fakeNcbi(ids.map((pmid, i) => ({ pmid, date: "2026-11-" + String(10 + i * 3) })));
   // Without switching the molecule, reconcile still asks PubMed the alert's search and says the app's search differs.
-  const kept = (await t.call(MANAGER, "/api/alert-emails", { client: "usv", adopt: false, files: [{ name: "c.eml", text: mail }] })).body.results[0];
+  const kept = (await t.call(MANAGER, "/api/alert-emails", { client: "acme", adopt: false, files: [{ name: "c.eml", text: mail }] })).body.results[0];
   assert.equal(kept.molecule, "Calcium"); assert.equal(kept.same, false); assert.ok(!kept.adopted);
-  const r1 = (await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/reconcile-week", { client: "usv", from: "2026-11-29", to: "2026-12-05" }))).body.rows[0];
+  const r1 = (await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/reconcile-week", { client: "acme", from: "2026-11-29", to: "2026-12-05" }))).body.rows[0];
   assert.match(r1.term, /TRIPLE A CAL FORTE/); assert.ok(r1.searchDiffers); assert.match(r1.reasons.join(" "), /alert searches/); assert.ok(!r1.reasons.includes("Matches."));
   assert.deepEqual([r1.email.count, r1.pubmed, r1.app], [6, 6, 6]);
   // A manager's upload switches the molecule to the alert's exact search; afterwards the two agree.
-  const up = (await t.call(MANAGER, "/api/alert-emails", { client: "usv", files: [{ name: "c.eml", text: mail }] })).body.results[0];
+  const up = (await t.call(MANAGER, "/api/alert-emails", { client: "acme", files: [{ name: "c.eml", text: mail }] })).body.results[0];
   assert.equal(up.adopted, true); assert.equal(up.same, true);
-  const r2 = (await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/reconcile-week", { client: "usv", from: "2026-11-29", to: "2026-12-05" }))).body.rows[0];
+  const r2 = (await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/reconcile-week", { client: "acme", from: "2026-11-29", to: "2026-12-05" }))).body.rows[0];
   assert.ok(!r2.searchDiffers, JSON.stringify(r2)); assert.ok(r2.reasons.includes("Matches."), JSON.stringify(r2.reasons)); assert.match(r2.appSearch, /TRIPLE A CAL FORTE/);
+});
+
+test("every USV molecule runs its alert search by default; the preset button saves them all, whatever the capitals", async () => {
+  const t = await makeEnv({ profiles: [{ email: MANAGER, name: "Boss", role: "manager", active: true }], clients: [{ id: "u1", name: "USV Private Ltd" }, { id: "o1", name: "Other" }],
+    watches: [{ portfolio: "USV", molecule: "Calcium", query: "calcium", client: "u1" }, { portfolio: "USV", molecule: "Amlodipine and Atenolol", query: "x", client: "u1" }, { portfolio: "USV", molecule: "Zzz new drug", query: "zzz", client: "u1" }, { portfolio: "Other", molecule: "calcium", query: "calcium", client: "o1" }] });
+  const s = await t.state(), spec = m => worker.searchSpec(s, s.watches.find(w => w.molecule === m && w.client === (m === "calcium" ? "o1" : "u1")), {});
+  assert.equal(spec("Calcium").query, '"Calcium hydroxide*" OR "Calcium oxide*" OR "TRIPLE A CAL" OR "TRIPLE A CAL FORTE"');
+  assert.equal(spec("Calcium").mode, "custom");
+  assert.match(spec("Amlodipine and Atenolol").query, /AMLOPIN-AT/);
+  assert.doesNotMatch(spec("calcium").query, /TRIPLE A CAL/, "another client keeps its own search");
+  const r = (await t.call(MANAGER, "/api/alert-emails-adopt", { client: "u1", preset: "usv" })).body;
+  assert.equal(r.saved, 2, JSON.stringify(r)); assert.deepEqual(r.unmatched, ["Zzz new drug"]);
+  const after = (await t.state()).watches.find(w => w.molecule === "Calcium"); assert.match(after.customQuery, /TRIPLE A CAL FORTE/);
 });

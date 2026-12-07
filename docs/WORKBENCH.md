@@ -1253,3 +1253,7 @@ The USV Calcium alert searches `Calcium hydroxide* OR Calcium oxide* OR TRIPLE A
 
 - When a manager uploads an alert e-mail, a molecule whose saved search differs is switched to the alert's exact search (custom mode). It is saved as a new version, so the old search stays in the history. The upload table says "now searches exactly what the alert searches". Send `adopt:false` to only compare.
 - Reconcile asks PubMed the e-mail's own search. If the molecule's saved search still differs, the row says so and shows both searches instead of "Matches.".
+
+## USV: every molecule runs its alert search
+
+The searches of the USV alert e-mails (55 molecules, for example Calcium = `"Calcium hydroxide*" OR "Calcium oxide*" OR "TRIPLE A CAL" OR "TRIPLE A CAL FORTE"`) are kept on the server (`USV_ALERT_SEARCHES`). For a client named USV, every molecule on the list runs its alert search (custom mode) for pulls, scheduled runs, counts and reconcile, unless a different search has been saved as text for it. Names are matched without regard to capitals or spelling variants ("Calcium" = "calcium"). "Apply the 55 USV alert searches" saves them as new versions of each saved search and lists the molecules that have no alert search.

@@ -64,7 +64,7 @@ test("bulk molecule add never doubles an existing molecule, whatever its capital
 
 test("brands with a hyphen or a code word are searched as exact phrases, so PubMed cannot drop part of them", async () => {
   const { fakeNcbi } = await import("./helpers.mjs");
-  const t = await makeEnv({ profiles: [{ email: MANAGER, name: "Boss", role: "manager", active: true }], clients: [{ id: "c1", name: "USV" }] });
+  const t = await makeEnv({ profiles: [{ email: MANAGER, name: "Boss", role: "manager", active: true }], clients: [{ id: "c1", name: "Acme" }] });
   await t.call(MANAGER, "/api/watches", { client: "c1", rows: [{ molecule: "telmisartan and hydrochlorothiazide", synonyms: ["Tazloc-H"] }, { molecule: "pioglitazone and metformin", synonyms: ["Pioz MF", "Glycomet GP"] }] });
   const ncbi = fakeNcbi([{ pmid: "1", date: "2026-11-27" }]);
   const day = n => new Date(Date.now() + 5.5 * 3600000 - n * 864e5).toISOString().slice(0, 10);
@@ -90,7 +90,7 @@ test("doubled molecules of a client are found and merged: names joined, assignme
 
 test("alert e-mails: the real total (not the 200 listed), the alert window, the right molecule for combinations and brands, and one click to run the alert's exact search", async () => {
   const { readFile } = await import("node:fs/promises");
-  const t = await makeEnv({ profiles: [{ email: MANAGER, name: "Boss", role: "manager", active: true }], clients: [{ id: "c1", name: "USV" }],
+  const t = await makeEnv({ profiles: [{ email: MANAGER, name: "Boss", role: "manager", active: true }], clients: [{ id: "c1", name: "Acme" }],
     watches: [{ portfolio: "USV", molecule: "amlodipine", query: "x", client: "c1" }, { portfolio: "USV", molecule: "amlodipine and atenolol", names: ["Amlopin-AT"], query: "x", client: "c1" }, { portfolio: "USV", molecule: "calcium", query: "x", client: "c1" }, { portfolio: "USV", molecule: "calcium chloride", query: "x", client: "c1" }] });
   const real = await readFile(new URL("./fixtures/alert-amlopin-at.eml", import.meta.url), "utf8");
   const capped = "Subject: What's new for 'Calcium' in PubMed\nDate: Sun, 22 Nov 2026 12:51:27 +0000\nContent-Type: text/plain; charset=utf-8\n\nSender's message: weekly drug\n\nSent on Sunday, 2026 November 22\n\nSearch: Calcium\n\nView<https://pubmed.ncbi.nlm.nih.gov/searches/1?startDate=2026-11-15+05%3A39%3A00&endDate=2026-11-22+05%3A49%3A00&token=x&sort=date> complete results in PubMed.\n\nPubMed Results\n\nItems 1-200 of 426 (Display the 200 citations in PubMed<https://pubmed.ncbi.nlm.nih.gov/?term=" + Array.from({ length: 200 }, (_, i) => 40000000 + i).join(",") + "&format=abstract&sort=date>)\n";
