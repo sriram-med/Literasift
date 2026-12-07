@@ -1257,3 +1257,7 @@ The USV Calcium alert searches `Calcium hydroxide* OR Calcium oxide* OR TRIPLE A
 ## USV: every molecule runs its alert search
 
 The searches of the USV alert e-mails (55 molecules, for example Calcium = `"Calcium hydroxide*" OR "Calcium oxide*" OR "TRIPLE A CAL" OR "TRIPLE A CAL FORTE"`) are kept on the server (`USV_ALERT_SEARCHES`). For a client named USV, every molecule on the list runs its alert search (custom mode) for pulls, scheduled runs, counts and reconcile, unless a different search has been saved as text for it. Names are matched without regard to capitals or spelling variants ("Calcium" = "calcium"). "Apply the 55 USV alert searches" saves them as new versions of each saved search and lists the molecules that have no alert search.
+
+## Alert upload: one save per e-mail (fixes HTTP 502 on upload)
+
+Switching a molecule to its alert's search during an upload used to run a whole nested saved-search request per molecule (extra state loads, a write and an audit). With a large state, the Calcium e-mail, whose search differed, ran past the gateway's time limit and showed HTTP 502. The switch now happens inside the upload's single write, and so does "Apply the 55 USV alert searches" (one write for all 55, not 55 requests). The check for "already in the app under another molecule" now looks only at the e-mail's missing PMIDs. If the server still times out, the page retries the file once after a few seconds; uploading the same e-mail again replaces its record, so the retry is safe.

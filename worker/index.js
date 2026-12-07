@@ -5523,6 +5523,22 @@ function readAlertEmail(raw) {
 }
 // The dates an alert e-mail covers: the dates My NCBI printed in its link when present; otherwise from its frequency (the sender's message says
 // "Monthly-Calcium" or "Weekly-…"): a monthly alert covers the month before the day it was sent, a daily one the day before, a weekly one the 7 days before.
+// Switch molecules to their alert's exact search (custom mode) inside one write: each change is a new version of the saved search.
+function adoptAlertSearches(data, items, by) {
+  const out = [];
+  for (const it of items) {
+    const q = String(it.search || "").replace(/\s+/g, " ").trim(), cur = data.watches.find(x => x.molecule && encodeURIComponent(x.portfolio) + "|" + encodeURIComponent(x.molecule) === it.watch && (!it.client || x.client === it.client));
+    if (!cur) { out.push({ watch:it.watch, ok:false, error:"That molecule is not in this client." }); continue; }
+    if (!q) { out.push({ watch:it.watch, ok:false, error:"No search." }); continue; }
+    if (q.length > 1500) { out.push({ watch:it.watch, ok:false, error:"The alert search is longer than 1,500 characters." }); continue; }
+    if ((q.match(/\(/g) || []).length !== (q.match(/\)/g) || []).length) { out.push({ watch:it.watch, ok:false, error:"The alert search has unbalanced brackets." }); continue; }
+    const draft = { ...cur, searchMode:"custom", customQuery:q }, query = searchSpec(data, draft, {}).query;
+    if (typeof cur.customQuery === "string" && normQuery(cur.customQuery) === normQuery(q) && cur.query === query) { out.push({ watch:it.watch, ok:true, unchanged:true }); continue; }
+    commitWatch(data, { ...draft, query }, by, "alert e-mail search");
+    out.push({ watch:it.watch, ok:true });
+  }
+  return out;
+}
 function alertWindow(mail) {
   const d = x => { const t = String(x || "").trim().replace(/\//g, "-"); return /^\d{4}-\d{2}-\d{2}$/.test(t) ? t : ""; };
   const sent = d(mail?.sent), cadence = alertCadence(mail);
@@ -7604,15 +7620,16 @@ async function apiCore(request, env, path) {
       if (body.preset === "usv") { const ws = state.watches.filter(w => w.molecule && w.client === clientId);
         items = ws.map(w => ({ watch:encodeURIComponent(w.portfolio) + "|" + encodeURIComponent(w.molecule), search:USV_BY_NORM.get(normMolecule(w.molecule)) || "" })).filter(x => x.search);
         unmatched = ws.filter(w => !USV_BY_NORM.has(normMolecule(w.molecule))).map(w => w.molecule); }
+      const todo = [];
       for (const it of items.slice(0, 200)) {
         const key = String(it.watch || ""), search = String(it.search || "").replace(/\s+/g, " ").trim();
         if (!search) { out.push({ watch:key, ok:false, error:"No search." }); continue; }
         if (body.dry === true) { const [pf0, mol0] = key.split("|").map(x => decodeURIComponent(x || "")), w0 = state.watches.find(x => x.portfolio === pf0 && x.molecule === mol0 && x.client === clientId);
           if (!w0) { out.push({ watch:key, ok:false, error:"That molecule is not in this client." }); continue; }
           const was = searchSpec(state, w0, {}); out.push({ watch:key, molecule:w0.molecule, ok:true, before:{ mode:was.mode, query:was.query }, after:{ mode:"custom", query:search }, changed:normQuery(was.query) !== normQuery(search) }); continue; }
-        const res = await apiCore(new Request("http://local/api/saved-search", { method:"POST", headers:{ "oai-authenticated-user-email":email, "content-type":"application/json" }, body:JSON.stringify({ key, save:true, mode:"custom", customQuery:search }) }), env, "/api/saved-search");
-        const r = await res.json().catch(() => ({})); out.push({ watch:key, ok:res.ok, error:res.ok ? "" : (r.error || "Not saved.") });
+        todo.push({ watch:key, search, client:clientId });
       }
+      if (todo.length) await write(env, data => { out.push(...adoptAlertSearches(data, todo, email)); });
       if (body.dry === true) return json({ dry:true, results:out, changes:out.filter(x => x.ok && x.changed).length, unchanged:out.filter(x => x.ok && !x.changed).length });
       await audit(env, { by:email, action:"alert_email.adopt", target:(state.clients.find(c => c.id === clientId) || {}).name, detail:{ searches:out.filter(x => x.ok).length, failed:out.filter(x => !x.ok).length } });
       return json({ ok:true, results:out, saved:out.filter(x => x.ok).length, failed:out.filter(x => !x.ok).length, unmatched });
@@ -7625,8 +7642,8 @@ async function apiCore(request, env, path) {
       const e = readAlertEmail(raw), w = watchForAlert(state, clientId, e.search, e.name);
       if (!e.pmids.length && !e.search) { out.push({ file:String(f.name || ""), error:"This does not look like a PubMed alert email." }); continue; }
       const held = w ? new Set(state.assignments.filter(a => samePf(w, a.portfolio) && (a.molecules || []).includes(w.molecule)).map(a => a.pmid)) : new Set();
-      const anyHeld = new Set(state.assignments.filter(a => clientIdFor(state, a) === clientId).map(a => a.pmid));
-      const missing = e.pmids.filter(id => !held.has(id)), elsewhere = missing.filter(id => anyHeld.has(id));
+      const missing = e.pmids.filter(id => !held.has(id)), missSet = new Set(missing);
+      const anyHeld = new Set(state.assignments.filter(a => missSet.has(a.pmid) && clientIdFor(state, a) === clientId).map(a => a.pmid)), elsewhere = missing.filter(id => anyHeld.has(id));
       const total = e.total ?? e.pmids.length, capped = total > e.pmids.length || e.pmids.length >= 200;
       const cover = alertWindow(e);
       out.push({ file:String(f.name || ""), search:e.search, name:e.name, sent:e.sent, listed:e.listed, count:total, shown:e.pmids.length, window:e.window, cadence:cover?.cadence || "", cover, capped, watch:w ? encodeURIComponent(w.portfolio) + "|" + encodeURIComponent(w.molecule) : "", molecule:w?.molecule || "", same:w ? [w.query, w.customQuery, searchSpec(state, w, {}).query].some(q => normQuery(q) === normQuery(e.search)) : false,
@@ -7636,14 +7653,15 @@ async function apiCore(request, env, path) {
     // The client's alert search is the search that counts: a molecule whose saved search differs (e.g. "Calcium" against
     // "Calcium hydroxide* OR Calcium oxide* OR TRIPLE A CAL OR TRIPLE A CAL FORTE") is switched to the alert's exact search when a manager uploads the e-mail.
     // The change is a new version of the saved search, so the earlier search stays in its history.
-    if (isMgr && body.adopt !== false) {
-      const done = new Set();
-      for (const r of out) { if (!r.watch || r.same || !r.search || done.has(r.watch)) continue; done.add(r.watch);
-        const res = await apiCore(new Request("http://local/api/saved-search", { method:"POST", headers:{ "oai-authenticated-user-email":email, "content-type":"application/json" }, body:JSON.stringify({ key:r.watch, save:true, mode:"custom", customQuery:r.search }) }), env, "/api/saved-search");
-        const x = await res.json().catch(() => ({}));
-        for (const y of out.filter(y => y.watch === r.watch)) { if (res.ok) { y.adopted = true; y.same = true; } else y.adoptError = x.error || "Not saved."; } }
-    }
-    if (saved.length) await write(env, data => { data.alertEmails = [...saved, ...(data.alertEmails || []).filter(x => !saved.some(y => y.client === x.client && y.watch === x.watch && y.sent === x.sent))].slice(0, 3000); });
+    // The client's alert search is the search that counts: a molecule whose saved search differs (e.g. "Calcium" against
+    // "Calcium hydroxide* OR Calcium oxide* OR TRIPLE A CAL OR TRIPLE A CAL FORTE") is switched to the alert's exact search when a manager uploads the e-mail.
+    // Done in the same single write as the e-mail record, so an upload stays one quick save.
+    const adopt = isMgr && body.adopt !== false ? [...new Map(out.filter(r => r.watch && !r.same && r.search).map(r => [r.watch, { watch:r.watch, search:r.search, client:clientId }])).values()] : [];
+    let adopted = [];
+    if (saved.length || adopt.length) await write(env, data => { if (adopt.length) adopted = adoptAlertSearches(data, adopt, email);
+      if (saved.length) data.alertEmails = [...saved, ...(data.alertEmails || []).filter(x => !saved.some(y => y.client === x.client && y.watch === x.watch && y.sent === x.sent))].slice(0, 3000); });
+    for (const a of adopted) for (const y of out.filter(y => y.watch === a.watch)) { if (a.ok) { y.adopted = true; y.same = true; } else y.adoptError = a.error; }
+    if (adopted.some(a => a.ok && !a.unchanged)) await audit(env, { by:email, action:"alert_email.adopt", target:(state.clients.find(c => c.id === clientId) || {}).name, detail:{ searches:adopted.filter(a => a.ok && !a.unchanged).length, from:"upload" } });
     await audit(env, { by:email, action:"alert_email.compare", target:(state.clients.find(c => c.id === clientId) || {}).name, detail:{ files:files.length, matched:saved.length, missing:out.reduce((n, r) => n + (r.missing || []).length, 0) } });
     return json({ client:(state.clients.find(c => c.id === clientId) || {}).name, results:out });
   }
@@ -14422,7 +14440,7 @@ async function emUpload(input){
   // One e-mail per request: a week of alerts is many megabytes together, and one large request is refused by the server.
   const out={client:"",results:[]};let done=0;
   const show=()=>{$("emres")&&($("emres").innerHTML='<div class="sub">Reading e-mail '+Math.min(done+1,files.length)+' of '+files.length+'…</div>');};show();
-  try{for(const f of files){let r;try{r=await api("alert-emails",{client:alState.client,files:[await read(f)]});out.client=r.client||out.client;out.results.push(...r.results);}catch(e){out.results.push({file:f.name,error:e.message});}done++;show();}
+  try{for(const f of files){let r;try{const one=[await read(f)];try{r=await api("alert-emails",{client:alState.client,files:one});}catch(e1){if(!/502|503|504|too long/i.test(e1.message))throw e1;await new Promise(z=>setTimeout(z,4000));r=await api("alert-emails",{client:alState.client,files:one});}out.client=r.client||out.client;out.results.push(...r.results);}catch(e){out.results.push({file:f.name,error:e.message});}done++;show();}
     emState.out=out;}catch(e){emState.out={error:e.message};}
   render();
 }
