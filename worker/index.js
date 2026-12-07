@@ -5381,16 +5381,16 @@ function libraryLayout(state, by = "range") {
     const membership = JSON.stringify([key,pmid]);
     if (fallback && assigned.has(membership)) return;
     const clientName = watches.has(key) ? (clients.get(watches.get(key).client) || "No client") : ([...clients.values()].find(n => n === portfolio) || clients.get(state.watches.find(x => x.portfolio === portfolio && x.client)?.client) || "No client");
-    const shared = by !== "client" && (clientsOfName.get(String(name || "").trim().toLowerCase())?.size || 0) > 1;
-    const source = safeName(sourceName), molecule = safeName((name || portfolio) + (shared ? " (" + clientName + ")" : ""));
+    const shared = (clientsOfName.get(String(name || "").trim().toLowerCase())?.size || 0) > 1;
+    const source = safeName(sourceName), molecule = safeName(name || portfolio), label = shared ? safeName((name || portfolio) + " (" + clientName + ")") : molecule;
     const client = safeName(clientName);
     const c = articleCountry(state.articles[pmid]), country = safeName(c.name);
-    const folder = by === "country" ? source + "/" + country + "/" + molecule : by === "client" ? client + "/" + molecule + "/" + range : source + "/" + molecule + "/" + range;
+    const folder = by === "country" ? source + "/" + country + "/" + label : by === "client" ? client + "/" + molecule + "/" + range : source + "/" + label + "/" + range;
     const entryKey = JSON.stringify([client,source,molecule,by === "country" ? country : range,pmid]);
     assigned.add(membership);
     if (seen.has(entryKey)) return;
     seen.add(entryKey);
-    out.push({ pmid, source, client, molecule, range, country, basis:c.basis, folder, ft:Boolean(state.articles[pmid]?.fullTextKey), shot:Boolean(state.articles[pmid]?.screenshotKey) });
+    out.push({ pmid, source, client, molecule, label, range, country, basis:c.basis, folder, ft:Boolean(state.articles[pmid]?.fullTextKey), shot:Boolean(state.articles[pmid]?.screenshotKey) });
   };
   for (const run of [...state.runs].reverse()) {
     if (!["Imported","Running"].includes(run.status)) continue;
@@ -14335,7 +14335,7 @@ async function loadAudit(){
 }
 let libMode="", libModeSet=false;
 let libTraceOut="",libTraceClient="";
-const libKeys=()=>libMode==="country"?["source","country","molecule"]:libMode==="client"?["client","molecule","range"]:["source","molecule","range"];
+const libKeys=()=>libMode==="country"?["source","country","label"]:libMode==="client"?["client","molecule","range"]:["source","label","range"];
 const libIds=path=>{const parts=path==="/"?[]:path.split("/"),keys=libKeys();return [...new Set((data.library||[]).filter(e=>parts.every((p,i)=>e[keys[i]]===p)).map(e=>e.pmid))];};
 function drawProgress(){
   const box=$("progress");if(!box)return;
@@ -14958,6 +14958,8 @@ function cpSettings(){
 // Runs pulls (three at a time, each in the background on the server) and draws one row per molecule as it finishes.
 async function runPullJobs(btn,list,bodyFor,route,done){
   btn.disabled=true;const rows=new Array(list.length).fill(null),prog=new Array(list.length).fill(null),started=Date.now();
+  // The results belong to the client they were pulled for: shown only while that client is chosen, and headed with its name, so two clients' results never mix.
+  const runFor=route==="pull-client"?cpState.client:null,runName=runFor?((data.clients||[]).find(c=>c.id===runFor)||{}).name||"No client":"";
   const tot=k=>rows.reduce((n,x)=>n+(x&&!x.error?(x[k]||0):0),0),num=v=>v==null?"-":String(v);
   const check=x=>{
     if(x.error)return badge(x.error,"red");
@@ -14976,7 +14978,8 @@ async function runPullJobs(btn,list,bodyFor,route,done){
       const cnt=x.storedIds.filter(i=>spec(own.get(i))===x.molecule).length;
       return '<div class="sub" style="color:var(--blue)">'+sh.length+' also found by '+esc(w.join(", "))+' (screened once)'+(once?' · counted here: '+cnt:'')+'</div>';};
     const runIds=rows.filter(x=>x&&x.runId).map(x=>x.runId);
-    cpState.out='<div class="purgesum" style="margin-top:12px"><b>'+fin+' of '+list.length+' molecule'+(list.length===1?"":"s")+' done · '+(idsKnown?ids.size+' unique PMID'+(ids.size===1?"":"s")+' across them · ':'')+tot("retrieved")+' stored per molecule, '+tot("added")+' new this time</b><span class="sub">'+Math.round((Date.now()-started)/1000)+' s'+(late?' · '+late+' not complete: use Retry missing PMIDs':"")+(bad?' · '+bad+' failed: use Try again':"")+'</span>'+(runIds.length?'<span style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap"><button type="button" class="btn outline sm" data-xlsx="'+esc(runIds.join(","))+'">Excel (.xlsx)</button><button type="button" class="btn outline sm" data-recocsv="'+esc(runIds.join(","))+'">Reconciliation (CSV)</button></span>':"")+'</div>'+
+    if(runFor&&cpState.client!==runFor)return;
+    cpState.outFor=runFor;cpState.out='<div class="purgesum" style="margin-top:12px"><b>'+(runName?esc(runName)+': ':'')+fin+' of '+list.length+' molecule'+(list.length===1?"":"s")+' done · '+(idsKnown?ids.size+' unique PMID'+(ids.size===1?"":"s")+' across them · ':'')+tot("retrieved")+' stored per molecule, '+tot("added")+' new this time</b><span class="sub">'+Math.round((Date.now()-started)/1000)+' s'+(late?' · '+late+' not complete: use Retry missing PMIDs':"")+(bad?' · '+bad+' failed: use Try again':"")+'</span>'+(runIds.length?'<span style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap"><button type="button" class="btn outline sm" data-xlsx="'+esc(runIds.join(","))+'">Excel (.xlsx)</button><button type="button" class="btn outline sm" data-recocsv="'+esc(runIds.join(","))+'">Reconciliation (CSV)</button></span>':"")+'</div>'+
     table(["Molecule","PubMed matched","Citation stored","Linked to molecule","Unavailable","New this time","Check",""],list.map((it,i)=>{const x=rows[i];
       if(x)return ['<b>'+esc(x.molecule||it.name)+'</b>'+shareNote(x)+(x.portfolio?'<div class="sub">'+esc(x.portfolio)+(x.names?' · +'+x.names+' approved name'+(x.names===1?"":"s"):"")+'</div>':"")+(x.modeLabel?'<div class="sub">'+esc(x.modeLabel)+' · '+esc(x.dateBasisLabel||"")+(x.from?' · '+esc(x.from)+' to '+esc(x.to)+' inclusive':' · all dates')+(x.queryVersion?' · query v'+esc(String(x.queryVersion)):"")+'</div>':"")+(x.term?'<details class="sub"><summary>Executed term</summary><code>'+esc(x.term)+'</code>'+(x.translation?'<div><b>PubMed read it as</b> <code>'+esc(x.translation)+'</code></div>':"")+'</details>':"")+(x.pubmedUrl?'<div class="sub"><a href="'+esc(x.pubmedUrl)+'" target="_blank" rel="noopener">Same search on PubMed</a></div>':""),
         x.error?"-":num(x.expected),x.error?"-":num(x.withCitation!=null?x.withCitation:x.retrieved),x.error?"-":num(x.linked),x.error?"-":num(x.unavailable),x.error?"-":String(x.added),
@@ -15007,13 +15010,13 @@ async function runClientCompare(btn){
   // Read-only, and exactly what a pull would run: the ticked molecules, each with its saved search, and the same dates and date basis. "Pull exactly these" then sends the same selection.
   const st=cpSavedSettings();if(st._lim&&(!st.from||!st.to))return message("Choose both dates, or clear both to compare all dates.",true);delete st._lim;
   const sel=[...document.querySelectorAll("[data-cpmol]")].filter(x=>x.checked).map(x=>x.dataset.cpmol);if(!sel.length)return message("Tick at least one molecule.",true);
-  const client=$("cpclient").value;btn.disabled=true;cpState.out='<div class="sub" style="margin-top:10px">Asking PubMed, one molecule at a time…</div>';$("cpout").innerHTML=cpState.out;
+  const client=$("cpclient").value;btn.disabled=true;cpState.outFor=client;cpState.out='<div class="sub" style="margin-top:10px">Asking PubMed, one molecule at a time…</div>';$("cpout").innerHTML=cpState.out;
   try{const dates=ssOwnMap(sel),r=await api("compare-client",{...st,client,molecules:sel,dates}),n=x=>x==null?"?":String(x);cpState.compared={client,sel,st:JSON.stringify(st)+JSON.stringify(dates)};
     const basis=r.allDates?"All dates":esc(r.dateBasisLabel)+", "+esc(r.from)+" to "+esc(r.to)+" inclusive";
     cpState.out='<div class="purgesum" style="margin-top:12px"><b>Comparison (nothing pulled)</b><span class="sub">'+basis+(r.saved?" · each molecule with its saved search":"")+'</span><button type="button" class="btn sm" data-cppullsame="1" style="margin-left:auto">Pull exactly these</button></div>'+
       table(["Molecule","This search","PubMed default","Precise","Any date","Stored and linked here",""],r.rows.map(x=>['<b>'+esc(x.molecule)+'</b><div class="sub">'+esc(x.portfolio)+(x.ownDates?' · own dates '+esc(x.from)+' to '+esc(x.to):'')+' · '+esc(x.modeLabel||x.mode)+' · query v'+esc(String(x.queryVersion||1))+'</div><details class="sub"><summary>Executed term and PubMed translation</summary><div><b>Term</b> <code>'+esc(x.term)+'</code></div><div><b>PubMed read it as</b> <code>'+esc(x.translation||"(not given)")+'</code></div>'+(x.warnings&&x.warnings.length?'<div style="color:var(--amber)"><b>PubMed warnings</b> '+esc(x.warnings.join("; "))+'</div>':"")+'</details>','<b>'+n(x.count)+'</b>',n(x.site),n(x.precise),n(x.allTime),String(x.linked),'<a class="btn outline sm" href="'+esc(x.link)+'" target="_blank" rel="noopener">Same search on PubMed</a>']),"")+
       '<p class="sub">"This search" is what a pull with these settings will look for. If only the any-date figure is large, widen the dates.</p>';
-    $("cpout").innerHTML=cpState.out;}catch(err){cpState.out='<div class="sub" style="color:var(--red);margin-top:10px">'+esc(err.message)+'</div>';$("cpout").innerHTML=cpState.out;}
+    if(cpState.client===client&&$("cpout"))$("cpout").innerHTML=cpState.out;}catch(err){cpState.out='<div class="sub" style="color:var(--red);margin-top:10px">'+esc(err.message)+'</div>';if(cpState.client===client&&$("cpout"))$("cpout").innerHTML=cpState.out;}
   btn.disabled=false;
 }
 async function runMoleculePull(f){
@@ -15107,7 +15110,7 @@ function ssDraw(){
     if(matchMedia("(max-width:760px)").matches)$("ssdetail").focus();
   };
 }
-async function cpMolsFill(){const box=$("cpmols");if(!box)return;const c=$("cpclient").value;if(cpState.client!==c){cpState.ssQuery="";cpState.ssSelected="";cpState.ssEdit="";cpState.ssCounts={};cpState.ssOff={};cpState.ssOwn={};}cpState.client=c;if($("ssbulkbox"))$("ssbulkbox").innerHTML=c&&c!=="none"?ssBulkHtml(c,"sp"):"";
+async function cpMolsFill(){const box=$("cpmols");if(!box)return;const c=$("cpclient").value;if(cpState.client!==c){if(cpState.outFor!==c){cpState.out="";cpState.outFor=null;const o=$("cpout");if(o){o.innerHTML="";o.__last="";}}cpState.ssQuery="";cpState.ssSelected="";cpState.ssEdit="";cpState.ssCounts={};cpState.ssOff={};cpState.ssOwn={};}cpState.client=c;if($("ssbulkbox"))$("ssbulkbox").innerHTML=c&&c!=="none"?ssBulkHtml(c,"sp"):"";
   try{const r=await api("saved-searches",{client:c});if($("cpmols")!==box||$("cpclient").value!==c)return;cpState.ssList=r.searches||[];ssDraw();}catch(err){box.innerHTML='<div class="sub" style="color:var(--red)">'+esc(err.message)+'</div>';}}
 async function ssCount(key){cpState.ssCounts=cpState.ssCounts||{};cpState.ssCounts[key]={busy:true};ssDraw();
   try{const r=await api("saved-search",{key,...ssDates(key)});cpState.ssCounts[key]=r.count||{error:"No answer from PubMed."};}catch(err){cpState.ssCounts[key]={error:err.message};}ssDraw();}

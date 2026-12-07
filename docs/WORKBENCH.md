@@ -1357,3 +1357,8 @@ The Calcium alert lists 200 of 469 articles and is 3.5 MB; uploaded from a phone
 
 - **Library layouts.** The Library's "Date range" and "Country" layouts, and the folder tree written on disk, grouped articles as `Source/Molecule/...` with no client in the path. Square's Calcium and USV's Calcium therefore shared one folder. A molecule name followed by more than one client is now written "Calcium (Square)" and "Calcium (USV)" in those layouts. The Client layout (`Client/Molecule/Date range`) was already separate.
 - **Weekly drug numbers.** With "All clients" chosen, every drug was counted with one date basis. Each drug is now counted the way its own client is pulled (`ownBasis`).
+- **Search & Pull results belong to their client.** The results table was one shared panel. After pulling Square's Calcium and switching to USV, Square's results stayed on screen under USV, and a pull still running for one client kept drawing into the other client's view. Now:
+  - results are headed with the client's name;
+  - they are cleared when another client is chosen;
+  - a pull or comparison running for another client no longer writes into the page. It carries on in the background and shows in Background tasks.
+- **Library labels.** The client-labelled molecule name ("Calcium (Square)") is a separate field (`label`), used only by the Date range and Country views. The Client view and the Library links from Watchlists and Background tasks keep the plain molecule name.

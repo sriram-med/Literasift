@@ -34,7 +34,7 @@ test("two clients with the same molecule never share a Library folder", async ()
   const layout = worker.libraryLayout(await t.state());
   const sq = layout.filter(e => e.pmid === "501"), usv = layout.filter(e => e.pmid === "502" || e.pmid === "503");
   assert.ok(sq.length && usv.length, JSON.stringify(layout));
-  assert.ok(sq.every(e => /Calcium \(Square\)/.test(e.folder)), JSON.stringify(sq));
+  assert.ok(sq.every(e => /Calcium \(Square\)/.test(e.folder) && e.label === "Calcium (Square)" && e.molecule === "Calcium"), JSON.stringify(sq));
   assert.ok(usv.every(e => /Calcium \(USV\)/.test(e.folder)), JSON.stringify(usv));
   const folders = new Set(sq.map(e => e.folder)); assert.ok(usv.every(e => !folders.has(e.folder)), "no shared folder");
   const byClient = worker.libraryLayout(await t.state(), "client");
