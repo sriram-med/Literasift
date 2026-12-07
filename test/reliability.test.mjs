@@ -16,12 +16,12 @@ test("a failed day stays visible after a later successful monitor window and a l
   await withFetch(down.handler, async () => {
     const bad = await worker.execute(t.env, WATCH, D4, D4, { mode: "monitor" }); assert.equal(bad.coverage, "failed");
     const later = await worker.execute(t.env, WATCH, D3, D3, { mode: "monitor" }); assert.equal(later.coverage, "reconciled", "a later day succeeds");
-    await worker.execute(t.env, WATCH, dAgo(10), dAgo(1), { mode: "backfill" });   // a backfill on Publication Date covers every day but must not count as monitoring coverage
+    await worker.execute(t.env, WATCH, dAgo(10), dAgo(1), { mode: "backfill" });   // a manual pull of the same search covers the days nobody tried, but not the failed day
   });
   let s = await status(t); const failed = s.missed.find(m => m.state === "failed");
   assert.ok(failed, JSON.stringify(s.missed)); assert.deepEqual([failed.from, failed.to], [D4, D4]); assert.ok(failed.attempts >= 1); assert.match(failed.error, /HTTP 500/);
   assert.ok(!s.missed.some(m => m.from <= D3 && m.to >= D3), "the day that succeeded is not listed");
-  assert.deepEqual(s.missed.filter(m => m.state === "missing").map(m => [m.from, m.to]), [[dAgo(2), dAgo(1)]], "days never attempted are listed too");
+  assert.deepEqual(s.missed.filter(m => m.state === "missing").map(m => [m.from, m.to]), [], "days the manual pull covered are not waiting");
   // the scheduler fills the never-attempted days but must not pretend the failed day is done
   await withFetch(down.handler, () => t.call(MANAGER, "/api/scheduled", {}));
   s = await status(t); assert.deepEqual(s.missed.map(m => m.state), ["failed"]); assert.equal(s.missed[0].from, D4);

@@ -1285,3 +1285,21 @@ The Calcium alert lists 200 of 469 articles and is 3.5 MB; uploaded from a phone
 - **Pulling now (Watchlists).** A card at the top of Watchlists lists every pull that is running, or that finished in the last ten minutes. It covers pulls started from a page (Pull now, custom dates, Search & Pull) and the automatic scheduler's own runs. Each card shows the client, who started it, a progress bar and, per molecule, the stage, the articles stored so far ("of N" PubMed expects) and how many were new. It refreshes every 3 seconds while something runs and every 20 seconds otherwise. The data comes from `/api/pulls-live`. Screeners see only their own pulls and their own portfolios.
 - **Extra articles not in the alert e-mail.** When an uploaded alert e-mail lists every article it found (it is not cut at 200), the app looks at the molecule's pulls that lie wholly inside the e-mail's dates. The PMIDs it holds from those pulls that the e-mail does not list are shown as "N extra in the app". A manager can press **Remove the extra N**. A preview runs first; screened articles are kept; a reason is recorded. This is `/api/molecule-replace` with `remove: [pmids]`, which takes only those PMIDs out of the molecule and leaves everything else.
 - **Search-term extractor and term mapping.** Each uploaded e-mail shows the terms of its search as chips, and says how it was matched (search terms, remembered mapping, or manual mapping). Every matched e-mail is saved automatically in `state.alertMap` (client, search, terms, molecule, last e-mail, uploads). The next e-mail with the same search goes straight to the same molecule. When no molecule matches, a manager can choose one and press **Map and remember**. That saves a manual mapping, which an automatic one never replaces, switches the molecule to the alert's search from the e-mail's first day, and checks the e-mail again. The remembered searches are listed, with **Forget**, in Watchlists (client panel), in Search & Pull (alert e-mails) and on Clients. The API is `/api/alert-map` with `list`, `set` and `delete`.
+
+## Watchlists in step with the Library, and the Background tasks tab
+
+- **Why Watchlists and the Library disagreed.** Only automatic (scheduled) runs counted as a molecule's pulled days. A pull from Search & Pull or Pull now put the articles in the Library, but the molecule kept showing "Waiting", and the scheduler pulled those days again.
+- **What now counts as pulled.** A manual pull counts for a day when all of these hold:
+  - the day had already ended when the pull ran;
+  - the pull used the same date basis, or "any date";
+  - it ran exactly the molecule's own search for that day (its versioned query);
+  - it found everything.
+- **What still waits.** A day an automatic pull failed on stays visible until it is retried. A manual pull with a different search or filters does not count. The article count in Watchlists now uses the same rule as the Library (the molecule's articles, including a renamed portfolio). The count is a link that opens the molecule in the Library.
+- **Background tasks (new tab under Sources, for everyone).** For each client, everything since its watchlist pull time:
+  - articles pulled, and how many are new in the Library;
+  - molecules done, pending (with the days still waiting), pulling now, failed (with the error) and switched off;
+  - the live pulls from the "Pulling now" card;
+  - a log of the last 60 pulls, automatic and manual.
+
+  Filter chips narrow the list by status. Each Library count opens that molecule in the Library. The tab refreshes every 4 seconds while something runs and every 30 seconds otherwise. The data comes from `/api/background-tasks`. Screeners see only the clients they work on.
+- **Pulls cut off by a restart.** A pull marked running while nothing is pulling (neither the scheduler nor a page) is shown as stopped, with the reason, instead of "running" for ever. Pulls started by a person are labelled as manual pulls, not automatic ones.

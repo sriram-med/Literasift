@@ -69,7 +69,11 @@ test("a pull shows in the live list while it runs, with each molecule's articles
   assert.ok(p, JSON.stringify(live)); assert.equal(p.clientName, "Acme"); assert.equal(p.state, "done"); assert.equal(p.kind, "manual");
   assert.equal(p.molecules[0].molecule, "zinc"); assert.equal(p.molecules[0].stage, "done"); assert.equal(p.molecules[0].articles, 2);
   // The scheduler's own runs show as an automatic pull.
-  const st = await t.state(); st.runs.unshift({ id:"auto1", portfolio:"Acme", molecule:"zinc", from:"2026-11-23", to:"2026-11-29", ids:["1", "2", "3"], coverage:"running", time:new Date().toISOString(), windows:[{ state:"reconciled" }, { state:"pending" }] }); await t.BUCKET.put("bench.json", JSON.stringify(st));
+  const st = await t.state(); st.runs.unshift({ id:"auto1", portfolio:"Acme", molecule:"zinc", from:"2026-11-23", to:"2026-11-29", ids:["1", "2", "3"], coverage:"running", time:new Date().toISOString(), windows:[{ state:"reconciled" }, { state:"pending" }] }); st.scheduler = { ...(st.scheduler || {}), running:true }; await t.BUCKET.put("bench.json", JSON.stringify(st));
   const live2 = (await t.call(MANAGER, "/api/pulls-live", {})).body, a = live2.pulls.find(x => x.kind === "auto");
   assert.equal(a.clientName, "Acme"); assert.equal(a.molecules[0].articles, 3); assert.deepEqual([a.molecules[0].windowsDone, a.molecules[0].windows], [1, 2]); assert.equal(live2.running >= 1, true);
+  // With nothing pulling, the same run is shown as stopped, not as running for ever.
+  const st2 = await t.state(); st2.scheduler.running = false; await t.BUCKET.put("bench.json", JSON.stringify(st2));
+  const live3 = (await t.call(MANAGER, "/api/pulls-live", {})).body, a3 = live3.pulls.find(x => x.kind === "auto");
+  assert.equal(a3.state, "failed"); assert.equal(a3.molecules[0].stage, "stopped");
 });
