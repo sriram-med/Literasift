@@ -1357,6 +1357,103 @@ async function fetchLabel(env, name, opts = {}) {
   if (!error) { try { await env.BUCKET.put(key, JSON.stringify(out), { httpMetadata:{ contentType:"application/json" } }); } catch { /* cache only */ } }
   return out;
 }
+// ---- Placebo-adjusted frequency of a drug–event pair (attributable fraction) -------------------------------------------------
+// Method from drug-label-attributable-fractions (MIT, Zhida Xu et al.; see THIRD_PARTY_NOTICES.md): the conventional estimator ("AF 1.0")
+// of that work — Mantel–Haenszel risk ratio over placebo-controlled trials on ClinicalTrials.gov, attributable fraction = 1 − 1/RR — and its
+// arm rules (placebo words, a double-dummy arm that names the drug is not placebo, a "Total" column is not an arm). The hierarchical
+// estimator of the paper (AF 3.x) is not ported; this is the plain pooled estimate, with the same evidence threshold before it is called.
+const PLACEBO_RX = /\b(placebos?|sham|vehicle|dummy|saline|sugar pill|matching tablet|matched tablet)\b/i;
+const TOTAL_ARM_RX = /^(total|all participants|all subjects|all patients|overall|all randomi[sz]ed)\b/i;
+const aeNorm = t => String(t || "").toLowerCase().replace(/\s+/g, " ").trim();
+function mhRiskRatio(rows) {
+  let R = 0, S = 0, V = 0;
+  for (const { a, c, n1, n0 } of rows) { const T = n1 + n0; if (!T) continue; R += a * n0 / T; S += c * n1 / T; V += (n1 * n0 * (a + c) - a * c * T) / (T * T); }
+  if (R <= 0 || S <= 0) return null;
+  const lr = Math.log(R / S), v = V / (R * S), se = v > 0 ? Math.sqrt(v) : NaN;
+  if (!Number.isFinite(se)) return null;
+  const lo = Math.exp(lr - 1.96 * se), hi = Math.exp(lr + 1.96 * se);
+  return { rr:Math.exp(lr), rrLo:lo, rrHi:hi, af:1 - Math.exp(-lr), afLo:1 - 1 / lo, afHi:1 - 1 / hi, logRr:lr, se };
+}
+// One trial's contrast for the event: pooled drug arms against pooled placebo arms. A trial counts only if it lists the event at all (registry convention).
+function trialContrast(study, drugNames, event) {
+  const ps = study.protocolSection || {}, ae = study.resultsSection?.adverseEventsModule, nct = ps.identificationModule?.nctId || "";
+  if (!ae || !nct) return null;
+  const names = drugNames.map(aeNorm).filter(n => n.length >= 3), hasDrug = t => names.some(n => new RegExp("\\b" + n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\b", "i").test(t));
+  const arms = (ps.armsInterventionsModule?.armGroups || []).map(a => ({ label:aeNorm(a.label), type:a.type || "", text:aeNorm((a.label || "") + " " + (a.description || "") + " " + (a.interventionNames || []).join(" ")) }));
+  const role = g => { const title = String(g.title || "").trim(), text = aeNorm(title + " " + (g.description || ""));
+    if (TOTAL_ARM_RX.test(title)) return "";
+    const arm = arms.find(a => a.label && (aeNorm(title) === a.label || text.includes(a.label)));
+    if (arm && /PLACEBO_COMPARATOR|SHAM_COMPARATOR/.test(arm.type)) return "placebo";
+    if (PLACEBO_RX.test(text) && !hasDrug(text)) return "placebo";
+    if (hasDrug(text) || (arm && hasDrug(arm.text))) return "drug";
+    return ""; };
+  const groups = (ae.eventGroups || []).map(g => ({ id:g.id, role:role(g), title:g.title || "" }));
+  const pl = groups.filter(g => g.role === "placebo"), dr = groups.filter(g => g.role === "drug");
+  if (!pl.length || !dr.length) return null;
+  const want = aeNorm(event), hit = { }, atRisk = {};
+  let listed = false;
+  for (const kind of ["seriousEvents", "otherEvents"]) for (const ev of ae[kind] || []) {
+    const match = aeNorm(ev.term) === want; if (match) listed = true;
+    for (const st of ev.stats || []) { if (st.numAtRisk != null) atRisk[st.groupId] = Math.max(atRisk[st.groupId] || 0, Number(st.numAtRisk) || 0);
+      if (match && st.numAffected != null) hit[st.groupId] = Math.max(hit[st.groupId] || 0, Number(st.numAffected) || 0); }
+  }
+  for (const g of groups) if (atRisk[g.id] == null) { const ga = (ae.eventGroups || []).find(x => x.id === g.id); const n = Number(ga?.otherNumAtRisk ?? ga?.seriousNumAtRisk); if (Number.isFinite(n)) atRisk[g.id] = n; }
+  if (!listed) return null;
+  const sum = (gs, m) => gs.reduce((n, g) => n + (m[g.id] || 0), 0);
+  const out = { nct, title:String(ps.identificationModule?.briefTitle || "").slice(0, 200), a:sum(dr, hit), n1:sum(dr, atRisk), c:sum(pl, hit), n0:sum(pl, atRisk), drugArms:dr.map(g => g.title).slice(0, 4), placeboArms:pl.map(g => g.title).slice(0, 4) };
+  return out.n1 > 0 && out.n0 > 0 ? out : null;
+}
+const placeboCache = new Map();
+async function placeboAdjusted(env, drugNames, event, { pages = 4 } = {}) {
+  const key = drugNames.map(aeNorm).join("|") + "#" + aeNorm(event), hit = placeboCache.get(key);
+  if (hit && Date.now() - hit.at < 24 * 3600000) return hit.value;
+  const trials = [], seen = new Set(); let token = "", searched = 0;
+  for (let p = 0; p < pages; p++) {
+    const u = new URL("https://clinicaltrials.gov/api/v2/studies");
+    u.searchParams.set("query.intr", drugNames[0]); u.searchParams.set("query.term", "placebo"); u.searchParams.set("aggFilters", "results:with");
+    u.searchParams.set("fields", "protocolSection.identificationModule,protocolSection.armsInterventionsModule,resultsSection.adverseEventsModule"); u.searchParams.set("pageSize", "50");
+    if (token) u.searchParams.set("pageToken", token);
+    const res = await fetch(u, { signal:AbortSignal.timeout(25000), headers:{ Accept:"application/json" } });
+    if (!res.ok) throw new Error("ClinicalTrials.gov answered HTTP " + res.status + ".");
+    const d = await res.json(); searched += (d.studies || []).length;
+    for (const st of d.studies || []) { const t = trialContrast(st, drugNames, event); if (t && !seen.has(t.nct)) { seen.add(t.nct); trials.push(t); } }
+    token = d.nextPageToken || ""; if (!token) break;
+  }
+  const est = mhRiskRatio(trials), events = trials.reduce((n, t) => n + t.a + t.c, 0);
+  // The same evidence threshold as the source analysis: at least two trials and twenty events before a pooled figure is given.
+  const enough = trials.length >= 2 && events >= 20;
+  const value = { drug:drugNames[0], event, searched, trials, events, estimate:enough ? est : null, enough, asOf:day(),
+    method:"Mantel–Haenszel risk ratio over placebo-controlled trials with results on ClinicalTrials.gov; attributable fraction = 1 − 1/RR (method of drug-label-attributable-fractions, MIT).",
+    note:!trials.length ? "No placebo-controlled trial with results lists this event for this drug." : !enough ? "Too little evidence for a pooled figure (needs at least 2 trials and 20 events); the trials found are listed." : "" };
+  placeboCache.set(key, { at:Date.now(), value }); if (placeboCache.size > 300) placeboCache.delete(placeboCache.keys().next().value);
+  return value;
+}
+// ---- Known drug–drug interactions from the labels ----------------------------------------------------------------------------
+// Idea from pharmaceutical-ai-safety-engine (MIT, K. I. Mexi): its triage shows, for a report with several drugs, the pair most likely to
+// interact and whether that interaction is already known. Its graph model is trained on a DrugBank-derived network that may not be used
+// commercially, so only the "is it known?" half is done here, from the FDA labels (openFDA, CC0): the drug-interaction, contraindication and
+// warning sections of each drug's label are searched for the other drug's names.
+async function fetchInteractionText(env, name) {
+  const key = "ddilabel/" + slugOf(name) + ".json";
+  try { const c = await env.BUCKET.get(key); if (c) { const x = JSON.parse(await c.text()); if (Date.now() - Date.parse(x.fetchedAt) < 30 * 86400000) return x; } } catch { /* refetch */ }
+  const q = encodeURIComponent('openfda.generic_name:"' + name + '"') + "+" + encodeURIComponent('openfda.brand_name:"' + name + '"') + "+" + encodeURIComponent('openfda.substance_name:"' + name + '"');
+  const res = await fetch("https://api.fda.gov/drug/label.json?search=" + q + "&limit=5" + (env.OPENFDA_API_KEY ? "&api_key=" + encodeURIComponent(env.OPENFDA_API_KEY) : ""), { signal:AbortSignal.timeout(15000) });
+  if (!res.ok && res.status !== 404) throw new Error("openFDA answered HTTP " + res.status + ".");
+  const results = res.ok ? (await res.json()).results || [] : [], keys = ["drug_interactions", "contraindications", "warnings_and_cautions", "boxed_warning", "warnings"];
+  const best = results.slice().sort((a, b) => String(b.drug_interactions || "").length - String(a.drug_interactions || "").length)[0];
+  const out = { name, fetchedAt:new Date().toISOString(), found:Boolean(best), setId:best?.set_id || "", effective:best?.effective_time || "", sections:Object.fromEntries(keys.map(k => [k, String((best?.[k] || []).join(" ")).slice(0, 60000)]).filter(([, v]) => v)) };
+  try { await env.BUCKET.put(key, JSON.stringify(out), { httpMetadata:{ contentType:"application/json" } }); } catch { /* cache only */ }
+  return out;
+}
+function interactionMentions(label, otherNames) {
+  const names = [...new Set(otherNames.map(n => String(n || "").trim()).filter(n => n.length >= 4))], out = [];
+  const titles = { drug_interactions:"Drug interactions", contraindications:"Contraindications", warnings_and_cautions:"Warnings and precautions", boxed_warning:"Boxed warning", warnings:"Warnings" };
+  for (const [k, text] of Object.entries(label.sections || {})) for (const sentence of text.split(/(?<=[.;])\s+/)) {
+    const hit = names.find(n => new RegExp("\\b" + n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\b", "i").test(sentence));
+    if (hit && out.length < 6) out.push({ section:titles[k] || k, name:hit, text:sentence.trim().slice(0, 400) });
+  }
+  return out;
+}
 function matchEventInLabel(sections, terms) {
   const order = ["adverse_reactions", "warnings_and_cautions", "warnings", "precautions", "boxed_warning", "contraindications", "overdosage", "pasted"], labels = Object.fromEntries(LABEL_SECTIONS), cleaned = terms.map(t => imeNorm(t)).filter(t => t.length >= 4);
   let similar = null;
@@ -11077,6 +11174,27 @@ async function apiCore(request, env, path) {
     return json({ ok:true });
   }
   if (path === "/api/suggest-synonyms") return json(await suggestSynonyms(body.name));
+  if (path === "/api/placebo-adjusted" && viewer) {
+    const drug = String(body.drug || "").trim().slice(0, 100), event = String(body.event || "").trim().slice(0, 120);
+    if (drug.length < 2 || event.length < 2) return json({ error:"Enter a drug and an event." }, 400);
+    const kb = await loadKb(env).catch(() => null), hit = kb ? kbLookup(kb, drug) : null;
+    const names = [...new Set([hit?.name || drug, drug, ...((hit && hit.brands) || [])].map(String))].slice(0, 12);
+    try { return json(await placeboAdjusted(env, names, event)); } catch (error) { return json({ error:"ClinicalTrials.gov could not be reached: " + String(error.message || error).slice(0, 160) }, 502); }
+  }
+  if (path === "/api/interaction-check" && viewer) {
+    const drugs = [...new Set((Array.isArray(body.drugs) ? body.drugs : []).map(x => String(x || "").trim().slice(0, 100)).filter(x => x.length >= 3))].slice(0, 8);
+    if (drugs.length < 2) return json({ error:"A case needs at least two drugs to check interactions." }, 400);
+    const labels = {}; const errors = [];
+    await Promise.all(drugs.map(async d => { try { labels[d] = await fetchInteractionText(env, d); } catch (e) { errors.push(d + ": " + String(e.message || e).slice(0, 120)); } }));
+    const pairs = [];
+    for (let i = 0; i < drugs.length; i++) for (let j = i + 1; j < drugs.length; j++) {
+      const a = drugs[i], b = drugs[j], ab = labels[a] ? interactionMentions(labels[a], [b]) : [], ba = labels[b] ? interactionMentions(labels[b], [a]) : [];
+      pairs.push({ a, b, known:ab.length + ba.length > 0, mentions:[...ab.map(m => ({ ...m, label:a })), ...ba.map(m => ({ ...m, label:b }))].slice(0, 6) });
+    }
+    pairs.sort((x, y) => Number(y.known) - Number(x.known));
+    return json({ drugs, pairs, labels:Object.fromEntries(Object.entries(labels).map(([k, v]) => [k, { found:v.found, setId:v.setId, effective:v.effective }])), errors, asOf:day(),
+      note:"From the FDA labels (openFDA): a pair is shown as known when one drug's interaction, contraindication or warning section names the other. Not finding it does not mean the drugs do not interact." });
+  }
   if (path === "/api/faers") {
     const names = Array.isArray(body.names) ? body.names.map(String) : [];
     try { return json({ result:await faersReactions(names) }); } catch (error) { return json({ error:error.message }, 502); }
@@ -12755,7 +12873,7 @@ async function loadReview(){
   const meta=(data.caseMeta||{})[curCase.id]||{};
   h+='<div class="card" style="padding:10px;margin-bottom:10px"><b>Where it is</b> '+stageBadge(caseStage(curCase))+' <span class="sub">'+esc(((data.profiles||[]).find(p=>p.email===curCase.assignee)||{}).name||curCase.assignee||"nobody")+'</span><div style="margin-top:6px">'+(meta.timeline?'<b>'+esc(meta.timeline.category)+'</b><div style="margin-top:4px">'+clockHtml(curCase)+'</div>':"")+'</div><div style="margin-top:8px">'+clinHtml(curCase)+'</div>'+(kbCard?'<div style="margin-top:8px">'+kbCard+'</div>':"")+'</div>';
   h+='<div class="card" style="padding:10px;margin-bottom:10px"><b>Triage, causality, signal context and privacy</b><div style="margin:6px 0">'+triageBadge(curCase)+'</div>'+crossLinks(data.articles[curCase.pmid]||{id:curCase.pmid})+
-    '<div class="sub">Per event: Naranjo and WHO-UMC calculators (nothing changes until you apply a result), and FAERS reporting context from openFDA (a screening aid, not causality).</div>'+d.events.map((e,i)=>'<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:6px"><b>'+esc((e.verbatim&&e.verbatim.value)||"event "+(i+1))+'</b><button type="button" class="btn outline sm" data-p8="cause|'+i+'">Causality…</button><button type="button" class="btn outline sm" data-p8="faers|'+i+'">FAERS context</button>'+((e.causality_suggestions||[]).some(x=>x.state==="machine_suggestion")?badge("machine suggestion on file","amber"):"")+(e.naranjo?badge("Naranjo "+e.naranjo.score+" "+e.naranjo.category,"blue"):"")+'</div>').join("")+'<div id="faersres" style="margin-top:8px"></div><div style="margin-top:10px"><button type="button" class="btn outline sm" data-p8="phi">Scan for patient-identifying data</button></div><div id="phires" style="margin-top:6px"></div></div>';
+    '<div class="sub">Per event: Naranjo and WHO-UMC calculators (nothing changes until you apply a result), FAERS reporting context from openFDA, and the placebo-adjusted frequency from placebo-controlled trials (screening aids, not causality). Interactions are checked against the FDA labels.</div>'+d.events.map((e,i)=>'<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:6px"><b>'+esc((e.verbatim&&e.verbatim.value)||"event "+(i+1))+'</b><button type="button" class="btn outline sm" data-p8="cause|'+i+'">Causality…</button><button type="button" class="btn outline sm" data-p8="faers|'+i+'">FAERS context</button><button type="button" class="btn outline sm" data-p8="placebo|'+i+'">Placebo-adjusted</button>'+((e.causality_suggestions||[]).some(x=>x.state==="machine_suggestion")?badge("machine suggestion on file","amber"):"")+(e.naranjo?badge("Naranjo "+e.naranjo.score+" "+e.naranjo.category,"blue"):"")+'</div>').join("")+'<div id="faersres" style="margin-top:8px"></div><div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn outline sm" data-p8="ddi">Check drug interactions</button><button type="button" class="btn outline sm" data-p8="phi">Scan for patient-identifying data</button></div><div id="ddires" style="margin-top:8px"></div><div id="phires" style="margin-top:6px"></div></div>';
   h+='<div class="card" style="padding:10px;margin-bottom:10px"><b>Tags</b> <span class="sub">Labels for seriousness criteria and listedness. They also drive the Serious, Non-serious, Listed and Unlisted filters. Each change is recorded with your name.</span><div style="margin:6px 0">'+((curCase.tags||[]).length?curCase.tags.map(t=>'<span class="badge" title="added by '+esc(t.by)+'">'+esc(t.tag)+' <a href="#" data-p5="cuntag|'+esc(t.tag)+'" aria-label="Remove tag" style="text-decoration:none">x</a></span>').join(" "):'<span class="sub">No tags yet.</span>')+'</div><div style="display:flex;gap:6px;flex-wrap:wrap"><select id="ct_tag" aria-label="Tag">'+(data.standardTags||[]).map(t=>'<option>'+esc(t)+'</option>').join("")+'</select><input id="ct_custom" placeholder="or your own tag" style="width:140px"><button type="button" class="btn outline sm" data-p5="ctag">Add tag</button></div></div>';
   if(data.viewer.role==="manager"||(data.memberships||[]).some(m=>m.email===data.viewer.email&&m.role==="medical_reviewer"))h+='<div class="card" style="padding:10px;margin-bottom:10px"><b>Route this case</b><div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px"><button type="button" class="btn outline sm" data-p4="caseroute|draft">Send back to Draft (clears approval)</button><select id="routeto" aria-label="Person">'+(data.profiles||[]).filter(p=>p.active).map(p=>'<option value="'+esc(p.email)+'"'+(p.email===curCase.assignee?" selected":"")+'>'+esc(p.name||p.email)+'</option>').join("")+'</select><button type="button" class="btn outline sm" data-p4="caseroute|person">Reassign case</button><button type="button" class="btn outline sm" data-p4="routecase">Route to a stage or person…</button></div></div>';
   h+='<div class="card" style="padding:10px"><b>Version history</b>'+versions.map(v=>'<div class="sub">v'+v.n+" · "+esc(v.action)+" · "+esc(v.by||"")+" · "+esc(istT(v.at))+(v.note?" · "+esc(v.note):"")+'</div>').join("")+'</div>';
@@ -14203,6 +14321,28 @@ async function faersPanel(index){
     const row=r.rows[0];box.innerHTML='<div><b>'+esc(drug)+' and '+esc(row.reaction)+'</b> '+(row.signal?badge("Possible signal","amber"):badge("No signal by the usual rule",""))+'</div><div class="sub">'+row.a+' reports with both, of '+r.reportsDrug+' for the drug and '+(row.a+row.c)+' for the event, among '+r.reportsAll+' ('+esc(r.asOf)+'). PRR '+(row.prr===null?"n/a":row.prr.toFixed(2)+' (95% CI '+row.lcl.toFixed(2)+' to '+row.ucl.toFixed(2)+')')+', chi-square '+(row.chi2===null?"n/a":row.chi2.toFixed(1))+'.</div><div class="sub">'+esc(r.rule)+' '+esc(r.caveat)+'</div>'+(r.cached?'<div class="sub">Cached answer.</div>':"");
   }catch(e){box.innerHTML='<div class="sub">'+esc(e.message)+'</div>';}
 }
+// Placebo-adjusted frequency: how much of this event on the drug is above what placebo arms report, from ClinicalTrials.gov results.
+async function placeboPanel(index){
+  const ev=curCase.data.events[index],prod=(curCase.data.products||[]).find(p=>p.role==="suspect")||(curCase.data.products||[])[0]||{},drug=(prod.name&&prod.name.value)||curCase.molecule||"",evn=(ev.pt&&ev.pt.value)||(ev.verbatim&&ev.verbatim.value)||"";
+  const box=$("faersres");box.innerHTML='<div class="sub">Reading placebo-controlled trials of '+esc(drug)+' on ClinicalTrials.gov for '+esc(evn)+'…</div>';
+  const pct=x=>Math.round(x*100)+"%";
+  try{const r=await api("placebo-adjusted",{drug,event:evn}),e=r.estimate;
+    let head;
+    if(e){const bg=e.af<0.5;head='<div><b>'+esc(drug)+' and '+esc(evn)+'</b> '+(e.af<=0?badge("No excess over placebo",""):bg?badge("Mostly background","blue"):badge("Mostly drug-attributable","amber"))+'</div><div class="sub">'+(e.af<=0?'Reported about as often on placebo (risk ratio '+e.rr.toFixed(2)+', 95% CI '+e.rrLo.toFixed(2)+' to '+e.rrHi.toFixed(2)+').':'About '+pct(e.af)+' of reports of this event on the drug are above placebo (95% CI '+pct(Math.max(-9,e.afLo))+' to '+pct(e.afHi)+'); risk ratio '+e.rr.toFixed(2)+'.')+' From '+r.trials.length+' placebo-controlled trial'+(r.trials.length===1?"":"s")+', '+r.events+' events.</div>';}
+    else head='<div><b>'+esc(drug)+' and '+esc(evn)+'</b> '+badge("No pooled figure","")+'</div><div class="sub">'+esc(r.note)+'</div>';
+    const rows=r.trials.slice(0,12).map(t=>'<tr><td><a href="https://clinicaltrials.gov/study/'+esc(t.nct)+'" target="_blank" rel="noopener">'+esc(t.nct)+'</a></td><td>'+t.a+' / '+t.n1+'</td><td>'+t.c+' / '+t.n0+'</td></tr>').join("");
+    box.innerHTML=head+(rows?'<table class="tbl" style="margin-top:6px"><thead><tr><th>Trial</th><th>Drug arms</th><th>Placebo arms</th></tr></thead><tbody>'+rows+'</tbody></table>':'')+'<div class="sub" style="margin-top:4px">'+esc(r.method)+' Trials searched: '+r.searched+', '+esc(r.asOf)+'. Context for the assessment only; it does not decide causality for this patient.</div>';
+  }catch(e){box.innerHTML='<div class="sub">'+esc(e.message)+'</div>';}
+}
+// Known interactions between the drugs of this case, from the FDA labels.
+async function ddiPanel(){
+  const drugs=[...new Set((curCase.data.products||[]).map(p=>(p.name&&p.name.value)||"").filter(Boolean))],box=$("ddires");
+  if(drugs.length<2){box.innerHTML='<div class="sub">This case has fewer than two drugs, so there is no pair to check.</div>';return;}
+  box.innerHTML='<div class="sub">Reading the FDA labels of '+esc(drugs.join(", "))+'…</div>';
+  try{const r=await api("interaction-check",{drugs});
+    box.innerHTML=r.pairs.map(p=>'<div style="margin:6px 0"><b>'+esc(p.a)+' + '+esc(p.b)+'</b> '+(p.known?badge("Named in a label","amber"):badge("Not named in either label",""))+p.mentions.map(m=>'<div class="sub">'+esc(m.label)+' label, '+esc(m.section)+': '+esc(m.text)+'</div>').join("")+'</div>').join("")+(r.errors.length?'<div class="sub" style="color:var(--red)">'+esc(r.errors.join("; "))+'</div>':'')+'<div class="sub">'+esc(r.note)+'</div>';
+  }catch(e){box.innerHTML='<div class="sub">'+esc(e.message)+'</div>';}
+}
 async function p8action(target){
   const parts=target.dataset.p8.split("|"),act=parts[0],a1=parts.slice(1).join("|");
   try{
@@ -14216,6 +14356,8 @@ async function p8action(target){
     if(act==="similar"){dsc.q=a1;dsc.res=null;tab="Discover";render();await runDiscover();return;}
     if(act==="cause"){await causalityDialog(Number(a1));return;}
     if(act==="faers"){await faersPanel(Number(a1));return;}
+    if(act==="placebo"){await placeboPanel(Number(a1));return;}
+    if(act==="ddi"){await ddiPanel();return;}
     if(act==="phi"){const r=await api("phi-scan",{caseId:curCase.id}),box=$("phires");box.innerHTML=r.clean?badge("No identifying data found","green")+' <span class="sub">'+esc(r.note)+'</span>':badge(r.findings.length+" field"+(r.findings.length===1?"":"s")+" with identifying data","red")+r.findings.map(f=>'<div class="sub"><b>'+esc(f.field)+'</b>: '+Object.entries(f.types).map(e=>esc(e[0])+" ×"+e[1]).join(", ")+'</div>').join("")+'<div class="sub">'+esc(r.note)+'</div>';return;}
   }catch(e){message(e.message,true);}
 }
