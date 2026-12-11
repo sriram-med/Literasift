@@ -734,26 +734,51 @@ const isLinked = (state, run, id) => state.assignments.some(a => a.pmid === id &
 // The reconciliation of a run, PMID by PMID: the set PubMed returns for the run's exact term (or, above 10,000, the union of its window searches), the set stored
 // on the run, the subset with a stored citation, the subset linked to the molecule, and the missing, unexpected and unavailable sets. Missing PMIDs are fetched and
 // linked; the sets are kept in storage (runs/<id>/recon.json) and their sizes on the run.
+// A count is not proof of completeness unless every returned identifier is valid and unique.
+function verifiedPmidSet(result) {
+  if (!result || !Array.isArray(result.idlist) || !/^\d+$/.test(String(result.count ?? ""))) return null;
+  const count = Number(result.count), ids = result.idlist.map(String);
+  if (!Number.isSafeInteger(count) || count < 0 || ids.length !== count || ids.some(id => !/^[1-9]\d*$/.test(id)) || new Set(ids).size !== ids.length) return null;
+  return ids;
+}
+// Re-query the saved exact terms, with a bounded request budget. Never call a cached union an independent check.
+async function independentPullSet(run, term, total, search, maxWindows = 24) {
+  const warnings = [];
+  if (term && (total == null || total <= 9999)) {
+    try { const ids = verifiedPmidSet(await search(term)); if (ids) return { ids, source:"PubMed search of the run's exact term", independent:true, warnings }; }
+    catch { warnings.push("Exact-term replay failed."); }
+  }
+  const windows = run.windows || [];
+  if (windows.length && windows.length <= maxWindows && windows.every(w => typeof w.term === "string" && w.term.trim())) {
+    const all = new Set(); let complete = true;
+    for (const w of windows) {
+      try { const ids = verifiedPmidSet(await search(w.term)); if (!ids) { complete = false; break; } for (const id of ids) all.add(id); }
+      catch { complete = false; break; }
+    }
+    if (complete) return { ids:[...all], source:"PubMed independent replay of saved window terms", independent:true, warnings };
+    warnings.push("At least one saved window could not be independently verified.");
+  } else warnings.push("Saved-window replay unavailable or exceeds the request budget.");
+  return { ids:uniq(windows.flatMap(w => w.pmids || []).map(String)).filter(id => /^[1-9]\d*$/.test(id)), source:"union of the window searches (cached; not independently verified)", independent:false, warnings };
+}
 async function reconcileRun(env, runId, { term, total = null, fill = true } = {}) {
   let st = (await load(env)).state, run = st.runs.find(x => x.id === runId); if (!run) return null;
   term ||= run.snapshot?.term || "";
-  let expected = null, source = "";
-  if (term && total != null && total <= 10000) {
-    const { esearchresult: r } = await withRetry(env, () => pubmed(env, "esearch", { term, retmode:"json", retmax:String(Math.max(1, total)) }));
-    const listed = uniq(r?.idlist || []); if (Number(r?.count) <= listed.length) { expected = listed; source = "PubMed search of the run's exact term"; }
-  }
-  if (!expected) { expected = uniq((run.windows || []).flatMap(w => w.pmids || [])); source = total != null && total > 10000 ? "union of the window searches (more than 10,000: PubMed returns at most 10,000 per search)" : "union of the window searches"; }
+  const proof = await independentPullSet(run, term, total, async q => {
+    const { esearchresult:r } = await withRetry(env, () => pubmed(env, "esearch", { term:q, retmode:"json", retmax:"9999" }), { tries:3 });
+    return r;
+  });
+  const expected = proof.ids, source = proof.source;
   let filled = 0;
-  const gapOf = () => { const have = new Set([...(run.ids || []), ...(run.unavailable || [])]); return expected.filter(id => !have.has(id)); };
+  const gapOf = () => { const have = new Set([...(run.ids || []).filter(id => st.articles[id]), ...(run.unavailable || [])]); return expected.filter(id => !have.has(id)); };
   if (fill && gapOf().length) { const done = await storeAndLink(env, runId, gapOf(), term); filled = done.stored.length; }
   // links of PMIDs already stored are repaired too
   await write(env, data => { const r2 = data.runs.find(x => x.id === runId); if (r2) linkRun(data, r2); });
   st = (await load(env)).state; run = st.runs.find(x => x.id === runId);
   const stored = uniq(run.ids || []), exp = new Set(expected), unavailable = uniq(run.unavailable || []), withCitation = stored.filter(id => st.articles[id]);
-  const linked = withCitation.filter(id => isLinked(st, run, id)), missing = expected.filter(id => !stored.includes(id) && !unavailable.includes(id)), unexpected = source.startsWith("PubMed") ? stored.filter(id => !exp.has(id)) : [];
-  const sets = { runId, term, expectedSource:source, expected, stored, withCitation, linked, missing, unexpected, unavailable, checkedAt:new Date().toISOString() };
+  const linked = withCitation.filter(id => isLinked(st, run, id)), missing = expected.filter(id => !withCitation.includes(id) && !unavailable.includes(id)), unexpected = proof.independent ? stored.filter(id => !exp.has(id)) : [];
+  const sets = { runId, term, expectedSource:source, independent:proof.independent, warnings:proof.warnings, unlinked:withCitation.filter(id => !linked.includes(id)), expected, stored, withCitation, linked, missing, unexpected, unavailable, checkedAt:new Date().toISOString() };
   await env.BUCKET.put("runs/" + runId + "/recon.json", JSON.stringify(sets), { httpMetadata:{ contentType:"application/json" } }).catch(() => {});
-  const counts = { expected:expected.length, stored:stored.length, withCitation:withCitation.length, linked:linked.length, missing:missing.length, unexpected:unexpected.length, unavailable:unavailable.length, filled, expectedSource:source, checkedAt:sets.checkedAt };
+  const counts = { expected:expected.length, stored:stored.length, withCitation:withCitation.length, linked:linked.length, missing:missing.length, unexpected:unexpected.length, unavailable:unavailable.length, unlinked:sets.unlinked.length, independent:proof.independent, warnings:proof.warnings, filled, expectedSource:source, checkedAt:sets.checkedAt };
   await write(env, data => { const r2 = data.runs.find(x => x.id === runId); if (r2) r2.recon = counts; });
   return { ...counts, sets };
 }
@@ -17387,7 +17412,7 @@ async function portalPage(request, env, path) {
   return new Response(page, { headers:{ ...headers, "Content-Type":"text/html; charset=utf-8", "Content-Security-Policy":"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" } });
 }
 export default {
-  sptk:{ spTokens, spCheck, spFormat, spNormalize, spStats, spDiff, spTermRows, spOrParts, spPmids, spDateClause, spWindowPlan, spRequests, spCatalog, SP_TOOLS, SP_RULES },
+  sptk:{ verifiedPmidSet, independentPullSet, spTokens, spCheck, spFormat, spNormalize, spStats, spDiff, spTermRows, spOrParts, spPmids, spDateClause, spWindowPlan, spRequests, spCatalog, SP_TOOLS, SP_RULES },
   pushNote, manualReview, buildPdf, logoLockup, FAVICON, parseDmeWorkbook, parseEuActions, euActionsFor, nextPaderPeriod, paderDue, suggestDecision, readAlertEmail, alertTermList, searchSpec, scheduleSlots, primaryMolecule, overlapCounts, pdfToText, buildFullTextEvidence, autoAdvance, addWorkingDays, workingDaysBetween, workItems, timelines, dashboardFor, deskQueues, assessmentMatrix, formatAgreement, jobsBoard, evidenceKind, deadlineBasis, istStamp, extractInvestigations, extractClinical, zipFiles, stageOf, eventSeriousness, redactPhi, phiLeaks, prrStats, naranjoScore, whoUmcCategory, mergeDiscovered, buildUnits, segmentPatients, rolesIn, mayAccess, buildNarrative, validateE2b, assessMinimumCriteria, duplicateSignals, diffCaseData, execute, libraryLayout, maskPii, parsePmidList, captureFromPreprint, captureFromWiley, captureFromElsevier, captureFromCore, captureFromRxiv, applyDetection, seriesSummary, robustHikes, ciomsPdf, fhirBundle, lineListing, e2bBatch, caseNarrativeText, normalizeCase, readXlsx, parseImeWorkbook, audit, verifyAuditChain, auditAnchor,
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
