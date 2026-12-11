@@ -491,12 +491,17 @@ function tiabOf(query) {
     if (!tag) return /^(AND|OR|NOT)$/.test(t) ? t : t + "[tiab]";
     return TIAB_TAGS.test(tag) ? t + "[tiab]" : m; });
 }
+// The last time PubMed (or another source) answered with an error that is being tried again: the live pull cards show it, so a pull waiting on a busy
+// PubMed says so instead of sitting on "pulling" for minutes.
+const retryNote = { at:0, error:"", attempt:0, tries:0 };
 async function withRetry(env, fn, { tries = 7 } = {}) {
   for (let attempt = 0; ; attempt++) {
-    try { return await fn(); }
+    try { const out = await fn(); if (attempt) retryNote.at = 0; return out; }
     catch (error) {
       const retryable = /HTTP (429|5\d\d)|timed? ?out|aborted|fetch failed|network|incomplete/i.test(String(error.message));
-      if (!retryable || attempt >= tries - 1) throw error;
+      if (!retryable || attempt >= tries - 1) { retryNote.at = 0; throw error; }
+      Object.assign(retryNote, { at:Date.now(), error:String(error.message || error).slice(0, 120), attempt:attempt + 1, tries });
+      if (schedSession.state === "running") schedSession.lastAt = Date.now();
       await sleep(Number(env.RETRY_BASE_MS ?? 700) * 2 ** attempt + Math.random() * 100);
     }
   }
@@ -1409,17 +1414,20 @@ const schedLive = h => Boolean(h?.running) && Date.now() - Date.parse(h.lastBeat
 const probeLog = { at:"", due:[], retry:false };
 // One scheduled pull, from its first batch to its last. The scheduler pulls in short batches, and between them nothing is "running", so without this a whole
 // scheduled pull could finish between two looks of the page and never be seen. It is kept in memory, shown live, and for ten minutes after it ends.
-const schedSession = { id:"", kind:"auto", state:"", startedAt:0, lastAt:0, finishedAt:0, mols:new Map() };
+// "active" counts the scheduler calls pulling in it right now: the host's check and a Pull now can overlap, and one that finds nothing to pull must not close
+// the pull the other is still working on (it showed as a second, "stopped" card).
+const schedSession = { id:"", kind:"auto", state:"", startedAt:0, lastAt:0, finishedAt:0, active:0, mols:new Map() };
 function schedBegin(kind) {
   const now = Date.now();
-  if (schedSession.state !== "running" || now - schedSession.lastAt > 5 * 60000) Object.assign(schedSession, { id:crypto.randomUUID(), kind, state:"running", startedAt:now, finishedAt:0, mols:new Map() });
-  schedSession.lastAt = now; return schedSession;
+  if (schedSession.state !== "running" || now - schedSession.lastAt > 5 * 60000) Object.assign(schedSession, { id:crypto.randomUUID(), kind, state:"running", startedAt:now, finishedAt:0, active:0, mols:new Map() });
+  schedSession.active++; schedSession.lastAt = now; return schedSession;
 }
+const schedBusy = () => schedSession.state === "running" && schedSession.active > 0 && Date.now() - schedSession.lastAt < 5 * 60000;
 function schedMol(watch) { const k = watchKey(watch); let m = schedSession.mols.get(k);
   if (!m) { m = { key:k, client:watch.client || "", portfolio:watch.portfolio, molecule:watch.molecule || watch.portfolio, stage:"waiting", articles:0, added:0, windows:0, windowsDone:0, error:"", from:"", to:"" }; schedSession.mols.set(k, m); }
   return m; }
-function schedEnd(remaining) { const now = Date.now(); schedSession.lastAt = now;
-  if (!remaining) { schedSession.state = [...schedSession.mols.values()].some(m => m.error) ? "failed" : "done"; schedSession.finishedAt = now; } }
+function schedEnd(remaining, leaving = false) { const now = Date.now(); schedSession.lastAt = now; if (leaving) schedSession.active = Math.max(0, schedSession.active - 1);
+  if (!remaining && !schedSession.active) { schedSession.state = [...schedSession.mols.values()].some(m => m.error) ? "failed" : "done"; schedSession.finishedAt = now; } }
 // Pull jobs are recorded in the state as well as in memory, with the request that started them, so a pull cut off by a restart is picked up again by the scheduler.
 async function recordJob(env, rec) { await write(env, data => { const list = (data.pullJobs ||= []), i = list.findIndex(x => x.id === rec.id); if (i >= 0) list[i] = { ...list[i], ...rec, heartbeat:Date.now() }; else list.unshift({ ...rec, heartbeat:Date.now() }); data.pullJobs = list.slice(0, 100); }).catch(() => {}); }
 async function resumePullJobs(env) {
@@ -8892,6 +8900,7 @@ async function apiCore(request, env, path) {
   }
   if (path === "/api/pulls-live" && viewer) {
     // A run still marked running is live only while something is pulling (the scheduler or a page's pull); otherwise it was cut off, e.g. by a restart.
+    const retrying = () => Date.now() - retryNote.at < 90000 ? "PubMed is busy (" + retryNote.error.replace(/^PubMed returned /, "") + "); trying again, attempt " + retryNote.attempt + " of " + retryNote.tries + "." : "";
     const busy = scheduledBg.running || schedLive(state.scheduler) || (schedSession.state === "running" && Date.now() - schedSession.lastAt < 5 * 60000) || [...pullJobs.values()].some(j => j.state === "running");
     // Every pull running now, or finished in the last ten minutes: those started from a page and the automatic ones, with the articles each molecule holds so far.
     const isMgr = viewer.role === "manager" || viewer.canManageClients === true, runs = new Map((state.runs || []).map(r => [r.id, r])), seen = new Set(), out = [], now = Date.now();
@@ -8904,7 +8913,7 @@ async function apiCore(request, env, path) {
       if (job.state !== "running" && now - (job.finishedAt || job.startedAt) > 600000) continue;
       const mols = (job.progress || []).map((p, i) => { const r = p.runId && runs.get(p.runId), res = job.results[i]; if (p.runId) seen.add(p.runId);
         return { molecule:p.molecule || "", stage:res ? (res.error ? "failed" : "done") : p.stage || "waiting", articles:res ? Number(res.count ?? res.retrieved ?? 0) : r ? (r.ids || []).length : 0, added:res && !res.error ? Number(res.added || 0) : null,
-          expected:p.expected ?? res?.expected ?? null, windowsDone:winsDone(r), windows:(r?.windows || []).length, error:res?.error ? String(res.error).slice(0, 160) : "" }; });
+          expected:p.expected ?? res?.expected ?? null, windowsDone:winsDone(r), windows:(r?.windows || []).length, error:res?.error ? String(res.error).slice(0, 160) : "", note:!res && job.state === "running" && p.stage && p.stage !== "waiting" ? retrying() : "" }; });
       const cid = job.client || clientOf(job.progress?.[0]?.portfolio, job.progress?.[0]?.molecule);
       out.push({ id:job.id, kind:"manual", by:job.by, client:cid, clientName:cname(cid), state:job.state, startedAt:new Date(job.startedAt).toISOString(), total:job.total, done:job.results.filter(Boolean).length, molecules:mols, error:job.error || "" });
     }
@@ -8915,7 +8924,8 @@ async function apiCore(request, env, path) {
       for (const [cid, ms] of byC) { const fin = ms.filter(m => m.stage === "done" || m.stage === "failed").length;
         out.push({ id:"sched-" + ss.id + "-" + cid, kind:ss.kind === "manual" ? "manual" : "auto", by:ss.kind === "manual" ? "Pull now" : "scheduler", client:cid, clientName:cname(cid),
           state:ssLive ? "running" : ss.state === "running" ? "failed" : ms.some(m => m.error) ? "failed" : "done", startedAt:new Date(ss.startedAt).toISOString(), total:ms.length, done:fin,
-          molecules:ms.map(m => ({ molecule:m.molecule, stage:!ssLive && m.stage !== "done" && m.stage !== "failed" ? "stopped" : m.stage, articles:m.articles, added:null, expected:null, windowsDone:m.windowsDone, windows:m.windows, from:m.from, to:m.to, error:m.error })), error:"" }); } }
+          molecules:ms.map(m => ({ molecule:m.molecule, stage:!ssLive && m.stage !== "done" && m.stage !== "failed" ? "stopped" : m.stage, articles:m.articles, added:m.added,
+          note:ssLive && m.stage === "pulling" && m.key === ss.current ? retrying() : "", expected:null, windowsDone:m.windowsDone, windows:m.windows, from:m.from, to:m.to, error:m.error })), error:"" }); } }
     // The scheduler's own runs (no page started them): grouped by client.
     const auto = new Map();
     for (const r of state.runs || []) {
@@ -10496,7 +10506,8 @@ async function apiCore(request, env, path) {
       Object.assign(scheduledBg, { running:true, since:Date.now(), client:String(body.client || "") });
       (async () => { try { for (let i = 0; i < 60; i++) {
           const r = await api(new Request("http://localhost/api/scheduled", { method:"POST", headers:{ Authorization:"Bearer " + env.RUN_TOKEN, "Content-Type":"application/json" }, body:JSON.stringify({ force:true, client:String(body.client || "") }) }), env, "/api/scheduled");
-          const d = await r.json().catch(() => ({})); if (!r.ok || !d.remaining) { const st2 = (await load(env)).state; if (!(st2.runs || []).some(x => x.windows?.some(w => w.state === "pending"))) break; } } }
+          const d = await r.json().catch(() => ({})); if (!r.ok) await sleep(Number(env.RETRY_BASE_MS ?? 700) * 4);
+          if (!r.ok || !d.remaining) { const st2 = (await load(env)).state; if (!(st2.runs || []).some(x => x.windows?.some(w => w.state === "pending"))) break; } } }
         catch (error) { console.error("Background pull:", error.message); } finally { scheduledBg.running = false; } })();
       await audit(env, { by:email, action:"pull.background", target:String(body.client || "all clients") });
       return json({ started:true });
@@ -10533,7 +10544,7 @@ async function apiCore(request, env, path) {
       for (const { watch, m } of plan) { const e = schedMol(watch); if (e.stage === "done" || e.stage === "failed") { e.stage = "waiting"; } e.windows = e.windowsDone + plan.filter(x => x.watch === watch).length; if (!e.from || m.from < e.from) e.from = m.from; if (!e.to || m.to > e.to) e.to = m.to; }
       for (const { watch } of plan.slice(0, maxWatchesPerRun)) schedMol(watch).stage = "pulling"; }
     for (const { watch, m } of plan.slice(0, maxWatchesPerRun)) {
-      const se = schedMol(watch);
+      const se = schedMol(watch); schedSession.current = se.key;
       try {
         // The daily pull runs the molecule's saved search exactly as a manual pull does.
         const dspec = watch.molecule ? searchSpec(st, watch, {}) : null, daily = dspec ? dspec.query : "", broad = daily && daily !== watch.query && daily.length <= 1500 ? daily : "";
@@ -10542,9 +10553,11 @@ async function apiCore(request, env, path) {
         const current = queryAt(watch,through);
         const effective = broad && current.query === watch.query ? { ...watch, query:broad,
           versions:(watch.versions || [current]).map(v => v.version === current.version ? { ...v, query:broad } : v) } : watch;
-        const done0 = slim(await execute(env,effective,m.from,m.to,{ mode:"monitor", dateField:fieldFor(st, watch) })); results.push(done0);
+        const held0 = new Set((await load(env)).state.assignments.filter(a => samePf(watch, a.portfolio) && (a.molecules || []).includes(watch.molecule)).map(a => a.pmid));
+        const run0 = await execute(env,effective,m.from,m.to,{ mode:"monitor", dateField:fieldFor(st, watch) }), done0 = slim(run0); results.push(done0);
         tries.set(watchKey(watch), done0.error ? done0.error : "");
-        se.windowsDone++; se.articles += Number(done0.retrieved) || 0; if (done0.error) se.error = String(done0.error).slice(0, 160);
+        schedSession.lastAt = Date.now(); se.windowsDone++; se.articles += Number(done0.retrieved) || 0; se.added += uniq((run0?.ids || []).map(String)).filter(id => !held0.has(id)).length;
+        if (se.windowsDone >= se.windows) se.stage = se.error ? "failed" : "done"; if (done0.error) se.error = String(done0.error).slice(0, 160);
       }
       catch (error) { results.push({ portfolio:watch.portfolio, molecule:watch.molecule || "", from:m.from, to:m.to, error:error.message }); tries.set(watchKey(watch), String(error.message || error)); se.windowsDone++; se.error = String(error.message || error).slice(0, 160); }
     }
@@ -10578,8 +10591,8 @@ async function apiCore(request, env, path) {
     if (tries.size) await write(env, data => { const t = data.autoTries ||= {}; for (const [k, err] of tries) { if (!err) { delete t[k]; continue; } const was = t[k] || { n:0 }; t[k] = { n:(was.n || 0) + 1, at:new Date().toISOString(), error:String(err).slice(0, 200) }; } });
     if (plan.length) { const left0 = new Set(plan.slice(maxWatchesPerRun).map(x => watchKey(x.watch)));
       for (const { watch } of plan.slice(0, maxWatchesPerRun)) { const e = schedMol(watch); e.stage = left0.has(e.key) ? "waiting" : e.error ? "failed" : "done"; }
-      schedEnd(left0.size); }
-    else if (schedSession.state === "running" && body.probe !== true) schedEnd(0);
+      schedEnd(left0.size, true); }
+    else if (schedSession.state === "running" && body.probe !== true && !schedBusy()) schedEnd(0);
     const remaining = Math.max(0, plan.length - maxWatchesPerRun), failed = results.filter(r => r.error), good = results.filter(r => !r.error && r.runId && ["reconciled", "zero_results"].includes(r.coverage)).pop();
     await resumePullJobs(env).catch(() => []);
     // The scheduled call only takes a few; the background queue on the host works through the backlog, so the pull schedule is never held up by it.
@@ -13924,11 +13937,13 @@ if(typeof MutationObserver!=="undefined")new MutationObserver(()=>{if(document.q
 let wlPulls={data:null,timer:0,busy:false};
 // "Pulling now": every pull that is running (from a page or the automatic schedule), with what each molecule holds so far. Adapted from the Search & Pull progress table.
 function wlPullStage(m){return m.stage==="done"?"Done":m.stage==="stopped"?"Stopped":m.stage==="failed"?"Failed":m.stage==="names"?"Preparing the search…":m.stage==="counting"?"Asking PubMed how many…":m.stage==="checking"?"Comparing every PMID with PubMed…":m.stage==="finishing"?"Storing…":m.stage==="resuming"?"Resuming after a restart…":m.stage==="waiting"?"Waiting…":"Pulling"+(m.windows?" · "+m.windowsDone+" of "+m.windows+" search windows":"");}
+// PubMed's own errors in words: a 5xx or 429 is PubMed being busy or down, not a fault in the search, and the days are tried again.
+function pmErr(e){e=String(e||"");const m=/HTTP (429|5\d\d)/.exec(e);return m?"PubMed was unavailable (HTTP "+m[1]+"). These days are tried again by the next automatic pull, or now with Pull now.":e;}
 function wlPullsHtml(d){if(!d||!(d.pulls||[]).length)return "";const num=v=>Number(v||0).toLocaleString("en-IN");
   return d.pulls.map(p=>{const run=p.state==="running",bad=p.state==="failed"||p.molecules.some(m=>m.error),tot=p.molecules.reduce((n,m)=>n+(m.articles||0),0),added=p.molecules.reduce((n,m)=>n+(m.added||0),0),fin=p.molecules.filter(m=>m.stage==="done"||m.stage==="failed").length,pct=p.kind==="auto"?Math.round(100*p.molecules.reduce((n,m)=>n+(m.windows?m.windowsDone/m.windows:0),0)/Math.max(1,p.molecules.length)):Math.round(100*(run?fin:p.total)/Math.max(1,p.total));
-    const who=p.kind==="auto"?"Automatic pull":p.by?"Pull by "+p.by:"Manual pull",title=(p.clientName||"No client")+" · "+who;
+    const who=p.kind==="auto"?"Automatic pull":p.by==="Pull now"?"Pull now":p.by?"Pull by "+p.by:"Manual pull",title=(p.clientName||"No client")+" · "+who;
     const st=run?badge("Running","blue"):p.state==="failed"?badge("Failed","red"):badge("Finished","green");
-    const rows=p.molecules.map(m=>'<span><b>'+esc(m.molecule)+'</b></span><span class="sub"'+(m.error?' style="color:var(--red,#c0392b)"':'')+'>'+esc(m.error||wlPullStage(m))+(m.from?' · '+esc(m.from)+' to '+esc(m.to):'')+'</span><span class="n">'+num(m.articles||0)+(m.expected!=null&&m.stage!=="done"?' <span class="sub">of '+num(m.expected)+'</span>':'')+(m.added!=null?' <span class="sub">· '+num(m.added)+' new</span>':'')+'</span>').join("");
+    const rows=p.molecules.map(m=>'<span><b>'+esc(m.molecule)+'</b></span><span class="sub"'+(m.error?' style="color:var(--red,#c0392b)"':m.note?' style="color:var(--amber,#b26a00)"':'')+'>'+esc(m.error?pmErr(m.error):m.note||wlPullStage(m))+(m.from?' · '+esc(m.from)+' to '+esc(m.to):'')+'</span><span class="n">'+num(m.articles||0)+(m.expected!=null&&m.stage!=="done"?' <span class="sub">of '+num(m.expected)+'</span>':'')+(m.added!=null?' <span class="sub">· '+num(m.added)+' new</span>':'')+'</span>').join("");
     const many=p.molecules.length>8;
     return '<section class="plv'+(bad?" bad":run?"":" fin")+'" aria-live="polite"><div class="plv-h"><b>'+esc(title)+'</b>'+st+'<span class="sub">'+(p.kind==="auto"?p.molecules.length+" molecule"+(p.molecules.length===1?"":"s"):fin+" of "+p.total+" molecule"+(p.total===1?"":"s")+" done")+(p.startedAt?" · started "+esc(istT(p.startedAt)):"")+'</span><span class="plv-tot">'+num(tot)+' article'+(tot===1?"":"s")+(run?"":" · "+num(added)+" new")+'</span></div>'+
       '<div class="plv-bar" role="progressbar" aria-label="'+esc(title)+'" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+pct+'"><i style="width:'+pct+'%"></i></div>'+
@@ -13964,9 +13979,9 @@ function wlAutoIssues(c,ws,s){const out=[],h=s.heartbeat||{},today=istToday(),of
   if(!c.auto)out.push(["amber","This client is paused, so it is not pulled on its schedule.",'<button type="button" class="btn sm" data-apon="'+esc(c.id)+'">Resume this client</button>']);
   if(!ws.length)out.push(["amber","This client has no molecules yet, so there is nothing to pull.",""]);
   else if(off.length)out.push(["amber",off.length+" of "+ws.length+" molecule"+(ws.length===1?"":"s")+(off.length===1?" is":" are")+" switched off, so not pulled on the schedule"+(off.length<=4?": "+off.map(w=>w.molecule||w.portfolio).join(", "):"")+".",'<button type="button" class="btn sm" data-apallon="'+esc(c.id)+'">Switch '+(off.length===1?"it":"them all")+' on</button>']);
-  if(!h.lastBeatAt)out.push(["red","The scheduler has not run yet on this server. It checks every few minutes once the server is up.",'<button type="button" class="btn outline sm" data-clientpull="'+esc(c.id)+'">Pull now</button>']);
+  if(!h.lastBeatAt)out.push(["blue","The scheduler makes its first check within two minutes of the server starting, then every few minutes. Pull now works at once.",'<button type="button" class="btn outline sm" data-clientpull="'+esc(c.id)+'">Pull now</button>']);
   else if(s.stale)out.push(["red","The scheduler last ran "+wlAgo(h.lastBeatAt)+" (it should check every few minutes). Pull now works meanwhile; if this stays, the server needs a restart.",'<button type="button" class="btn outline sm" data-clientpull="'+esc(c.id)+'">Pull now</button>']);
-  if(h.lastError&&h.failures)out.push(["amber","The last scheduled run had an error: "+h.lastError,""]);
+  if(h.lastError&&h.failures)out.push(["amber","The last scheduled run had an error: "+pmErr(h.lastError),""]);
   if(c.startFrom&&c.startFrom>today)out.push(["blue","Pulling starts from "+wlDayText(c.startFrom)+": nothing before that date is pulled, and its first pull is the day after.",""]);
   else if(c.startFrom===today)out.push(["blue",(data.config&&data.config.pullWeek?"The start date is today. Pulls take complete Monday-to-Sunday weeks, so this week is first pulled next Monday at ":"The start date is today. Each pull takes complete days only (up to yesterday), so today is first pulled tomorrow at ")+(sc.time||"06:00")+". Use Pull now for articles already out.",""]);
   if(c.until&&c.until<today)out.push(["amber","Pulling stopped on "+wlDayText(c.until)+" (the end date set for this client).",'<button type="button" class="btn outline sm" data-apnountil="'+esc(c.id)+'">Remove the end date</button>']);
@@ -13988,7 +14003,7 @@ function wlAutoPanel(c,ws,s){const wk=!!(data.config&&data.config.pullWeek),sc=c
     '<label class="fl"><span class="sub">Stop after (optional)</span><input type="date" data-apf="until" value="'+esc(c.until||"")+'"></label>'+
     '<button type="button" class="btn" data-apsave="'+id+'">Save schedule</button></div><div class="sub ap-help">'+(wk?'Every Monday, within five minutes of this time, the Monday-to-Sunday week that has just ended is pulled (and any earlier week not pulled yet), one week at a time, by ':'The pull starts within five minutes of this time and takes every complete day up to yesterday (India time) that is not pulled yet, by ')+(c.countBy==="alerts"?"the date articles were added to PubMed, like the alert e-mails":"publication date")+'. Leave the start date empty to begin from the first pull.</div></div></section>';}
 function wlGlobalAuto(s){const h=s.heartbeat||{},cl=(s.perClient||[]).filter(c=>c.id),paused=cl.filter(c=>!c.auto);
-  const st=!s.autoPull?badge("Switched off for every client","red"):!h.lastBeatAt?badge("Scheduler has not run yet","red"):s.stale?badge("Scheduler not running","red"):badge("On","green");
+  const st=!s.autoPull?badge("Switched off for every client","red"):!h.lastBeatAt?badge("Starting: first check within a few minutes","blue"):s.stale?badge("Scheduler not running","red"):badge("On","green");
   const nx=cl.filter(c=>c.auto&&c.nextPull).sort((a,b)=>a.nextPull.localeCompare(b.nextPull))[0];
   return '<section class="appanel"><div class="ap-top"><div class="ap-when">'+(nx&&s.autoPull?'<span class="sub">Next automatic pull</span><b class="ap-big">'+esc(nx.name)+' · '+esc(slotText(nx.nextPull))+'</b><span class="ap-count" data-countdown="'+esc(nx.nextPull)+'">'+esc(untilText(nx.nextPull))+'</span>':'<b class="ap-big">No automatic pull is planned</b>')+'</div><div class="ap-side"><div><span class="sub">Automatic pull</span> '+st+'</div><div><span class="sub">Scheduler last ran</span> '+esc(wlAgo(h.lastBeatAt))+'</div><div><span class="sub">Clients paused</span> '+(paused.length?esc(paused.map(c=>c.name).join(", ")):"none")+'</div>'+(s.autoPull?"":'<div class="ap-btns"><form data-route="settings" style="margin:0"><input type="hidden" name="autoPull" value="on"><button class="btn sm">Switch automatic pull on</button></form></div>')+'</div></div><div class="sub ap-help">Choose a client on the left to see its schedule, why it would not pull, and to change it.</div></section>';}
 function wlRows(list){return list.map(w=>{const k=wlClockOf(c=>c.portfolio===w.portfolio&&(c.molecule||"")===(w.molecule||"")),e=w.effective||{};return [w.molecule||w.portfolio,(w.names||[]).join(", "),String(w.articles||0),wlAgo(w.lastRunAt),WL_CHIP[wlFlag(w)][1],k.n?k.n+" open · "+(k.worst?(k.worst.left<0?Math.abs(k.worst.left)+" d over":k.worst.left+" d left"):"no date"):"none",w.auto?"On":"Off",(e.from?"from "+e.from:"no start limit")+(e.until?" until "+e.until:"")];});}
@@ -14093,7 +14108,7 @@ async function loadAutoPull(){
     }
     const next=h.lastBeatAt?new Date(Date.parse(h.lastBeatAt)+s.everyMinutes*60000):null, missing=s.perWatch.reduce((n,w)=>n+(w.auto?w.missing:0),0);
     const state=!s.autoPull?badge("Paused","amber"):!h.lastBeatAt?badge("Waiting for first run","amber"):s.stale?badge("Not running","red"):badge("On","green");
-    const head='<div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;justify-content:space-between"><div><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><b style="font-size:16px">Automatic PubMed pull</b>'+state+'<span class="ap-now"><span class="sub">India time</span> <b data-clock="1">'+esc(istStamp())+'</b></span></div><div class="sub" style="margin-top:4px">'+(s.autoPull?'Each client is pulled on its own schedule, through yesterday: like PubMed alerts (by the date articles are added to PubMed) or by publication date. Last check <b>'+esc(when(h.lastBeatAt))+'</b>'+(next&&!s.stale?' · next check <b>'+esc(when(next))+'</b> (<span data-countdown="'+esc(new Date(next.getTime()+5.5*36e5).toISOString().slice(0,16).replace("T"," "))+'"></span>)':"")+(missing?' · '+missing+' day-range'+(missing===1?"":"s")+' waiting':' · nothing waiting')+(h.lastError?'<div style="color:var(--red);margin-top:4px">Last problem'+(h.failures>1?' ('+h.failures+' runs in a row)':"")+': '+esc(String(h.lastError).slice(0,200))+'</div>':"")+(s.stale?'<div style="color:var(--red);margin-top:4px">The scheduler has not run for '+(h.ageMinutes!==null&&h.ageMinutes!==undefined?h.ageMinutes+" minutes":"a long time")+'. On the server run: <code>systemctl status literasift</code> and see the runbook.</div>':""):'Nothing is pulled automatically while this is paused.')+'</div></div>'+
+    const head='<div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;justify-content:space-between"><div><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><b style="font-size:16px">Automatic PubMed pull</b>'+state+'<span class="ap-now"><span class="sub">India time</span> <b data-clock="1">'+esc(istStamp())+'</b></span></div><div class="sub" style="margin-top:4px">'+(s.autoPull?'Each client is pulled on its own schedule, '+(data.config&&data.config.pullWeek?'one finished Monday-to-Sunday week at a time':'through yesterday')+', by the date articles are added to PubMed (like PubMed alerts) unless the client is set to publication date. Last check <b>'+esc(when(h.lastBeatAt))+'</b>'+(next&&!s.stale?' · checked every few minutes; next full run <b>'+esc(when(next))+'</b> (<span data-countdown="'+esc(new Date(next.getTime()+5.5*36e5).toISOString().slice(0,16).replace("T"," "))+'"></span>)':"")+(missing?' · '+missing+' day-range'+(missing===1?"":"s")+' waiting':' · nothing waiting')+(h.lastError?'<div style="color:var(--red);margin-top:4px">Last problem'+(h.failures>1?' ('+h.failures+' runs in a row)':"")+': '+esc(pmErr(String(h.lastError).slice(0,200)))+'</div>':"")+(s.stale&&h.lastBeatAt?'<div style="color:var(--red);margin-top:4px">The scheduler has not run for '+(h.ageMinutes!==null&&h.ageMinutes!==undefined?h.ageMinutes+" minutes":"a long time")+'. On the server run: <code>systemctl status literasift</code> and see the runbook.</div>':""):'Nothing is pulled automatically while this is paused.')+'</div></div>'+
       '<div style="display:flex;gap:8px"><form data-route="settings" style="margin:0"><input type="hidden" name="autoPull" value="'+(s.autoPull?"off":"on")+'"><button class="btn outline">'+(s.autoPull?"Pause":"Turn on")+'</button></form><button type="button" class="btn" data-autorun="1">Pull now</button></div></div>'+
       '<form data-route="settings" style="margin:12px 0 0;display:flex;gap:8px;align-items:end;flex-wrap:wrap"><label style="margin:0">Start pulling from<input type="date" name="autoPullFrom" value="'+esc(s.autoPullFrom||"")+'"></label><button class="btn outline">Save start date</button>'+(s.autoPullFrom?'<button class="btn outline" name="autoPullFrom" value="">Clear</button>':"")+'<span class="sub">'+(s.autoPullFrom?(s.autoPullFrom>istToday()?'Pulling starts on '+esc(s.autoPullFrom)+'. Nothing is pulled before then.':'Every day from '+esc(s.autoPullFrom)+' is pulled, including earlier days not yet covered.'):'Empty: pulling starts from the first day already covered, or yesterday for a new molecule.')+'</span></form>';
     const win=w=>{const e=w.effective||{};return (e.from?'from '+esc(e.from):'<span class="sub">no start limit</span>')+(e.until?' · until '+esc(e.until):' · <span class="sub">until paused</span>');};
@@ -14904,7 +14919,7 @@ function spSettingsHtml(withSafety,datesOnly){
   const ck=(k,l)=>'<label class="check"><input type="checkbox" data-sp="'+k+'"'+(spState[k]?" checked":"")+'>&nbsp;'+l+'</label>';
   return '<section class="spset"><div class="body"><div class="sp-grid">'+
     '<div class="sp-col"><span class="sp-h">Dates</span><div class="fbar" style="margin:0 0 8px">'+chip("all","All dates")+chip("7","Past week")+chip("30","Last 30 days")+chip("90","Last 3 months")+chip("365","Last 12 months")+'</div><div class="sp-row"><label>From<input type="date" data-sp="from" value="'+esc(spState.from)+'" max="'+today+'"></label><label>Through<input type="date" data-sp="to" value="'+esc(spState.to)+'" max="'+today+'"></label></div><span class="sp-h" style="margin-top:8px">Count by</span>'+(datesOnly?'<div class="sub" style="margin:2px 0 4px"><b>'+esc(SP_BASIS_LABEL[spState.basis]||SP_BASIS_LABEL.crdt)+'</b>. This is the setting of the client, and every pull of its molecules uses it: the automatic pull, Pull now and this page. Change it in Settings or in the pull settings of the client.</div>':'<div class="basisseg'+(has?"":" off")+'" id="spbasisseg" role="radiogroup" aria-label="Which date the range applies to">'+[["crdt","Date added","to PubMed [crdt], like alerts"],["pdat","Published","publication date"],["any","Either","added or published"]].map(x=>'<label title="'+SP_BASIS_LABEL[x[0]]+'"><input type="radio" name="spbasis" data-sp="basis" value="'+x[0]+'"'+(spState.basis===x[0]?" checked":"")+'><span><b>'+x[1]+'</b><small>'+x[2]+'</small></span></label>').join("")+'</div>')+'<span class="sub" id="spdatehint">'+spDateHint()+'</span></div>'+
-    (datesOnly?'<div class="sp-col"><span class="sp-h">Search</span><span class="sub">Each molecule runs its own saved search: its names, its mode and its filters, shown below. The daily automatic pull runs the same saved search, so the two cannot differ. Only the dates are chosen here.</span></div>':'<div class="sp-col"><span class="sp-h">Search</span><label class="check"><input type="radio" name="spmode" data-sp="mode" value="broad"'+(spState.broad?" checked":"")+'>&nbsp;<b>PubMed default</b>: automatic term mapping, as on the website</label><label class="check"><input type="radio" name="spmode" data-sp="mode" value="precise"'+(spState.broad?"":" checked")+'>&nbsp;<b>Precise</b>: quoted names in title/abstract, MeSH, supplementary concept</label><span class="sub">Only the molecule and its approved names are searched, never its client or portfolio. A molecule with an approved custom expression always runs it as written (Custom).</span></div>')+
+    (datesOnly?'<div class="sp-col"><span class="sp-h">Search</span><span class="sub">Each molecule runs its own saved search: its names, its mode and its filters, shown below. The automatic pull runs the same saved search, so the two cannot differ. Only the dates are chosen here.</span></div>':'<div class="sp-col"><span class="sp-h">Search</span><label class="check"><input type="radio" name="spmode" data-sp="mode" value="broad"'+(spState.broad?" checked":"")+'>&nbsp;<b>PubMed default</b>: automatic term mapping, as on the website</label><label class="check"><input type="radio" name="spmode" data-sp="mode" value="precise"'+(spState.broad?"":" checked")+'>&nbsp;<b>Precise</b>: quoted names in title/abstract, MeSH, supplementary concept</label><span class="sub">Only the molecule and its approved names are searched, never its client or portfolio. A molecule with an approved custom expression always runs it as written (Custom).</span></div>')+
     '<div class="sp-col"><span class="sp-h">NCBI sources</span><label class="check"><input type="checkbox" checked disabled>&nbsp;PubMed</label>'+ck("pmc","PubMed Central (full texts)")+'<span class="sub">PubMed Central finds papers that name the drug only in the body text.</span></div>'+
     (datesOnly?"":'<div class="sp-col"><span class="sp-h">Filters (optional)</span>'+ck("humans","Humans")+ck("caseReports","Case reports")+ck("english","English")+ck("noReviews","No reviews")+(withSafety?ck("safety","Safety articles only"):"")+'</div>')+
   '</div>'+(((data.config||{}).ncbi||{}).keySet?"":'<div class="sp-tip"><b>Pull about three times faster:</b> PubMed allows 3 requests a second without a key and 10 with a free NCBI API key. <button type="button" class="btn outline sm" data-tab="Settings">Add the key in Settings</button></div>')+'</div></section>';
@@ -14927,7 +14942,7 @@ function spClientHtml(){
   return panel("Saved searches",'<div class="grid"><label>Client<select id="cpclient">'+opts.map(x=>'<option value="'+esc(x[0])+'"'+(x[0]===cpState.client?" selected":"")+'>'+esc(x[1])+' ('+clientMols(x[0]).length+')</option>').join("")+'</select></label>'+
     (mgr?'<div class="wide" id="ssbulkbox">'+(cpState.client&&cpState.client!=="none"?ssBulkHtml(cpState.client,"sp"):"")+'</div>':"")+
     '<div class="wide"><span class="sub">One saved search per molecule. Untick a molecule to leave it out of this pull.</span><div class="sslist" id="cpmols"><div class="sub">Loading the saved searches…</div></div></div>'+
-    '<div class="wide" style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn" data-cppull="1">Pull this client</button><button type="button" class="btn outline" data-cpcompare="1">Compare with PubMed</button></div></div><div id="cpout">'+(cpState.out||"")+'</div>',mgr?"Every ticked molecule runs its saved search for the dates above, one at a time, and each row compares the stored PMIDs with the exact set PubMed returns. Edit a saved search to change what is searched; the change applies to pulls and to the daily automatic pull from today.":"The molecules of this client that you work on run their saved searches, into your own queue.");
+    '<div class="wide" style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn" data-cppull="1">Pull this client</button><button type="button" class="btn outline" data-cpcompare="1">Compare with PubMed</button></div></div><div id="cpout">'+(cpState.out||"")+'</div>',mgr?"Every ticked molecule runs its saved search for the dates above, one at a time, and each row compares the stored PMIDs with the exact set PubMed returns. Edit a saved search to change what is searched; the change applies to pulls and to the automatic pull from today.":"The molecules of this client that you work on run their saved searches, into your own queue.");
 }
 function spMoleculeHtml(){
   return panel("Pull one molecule",'<form class="grid" id="molpullform" data-own="1" data-pull="1">'+drugFinderHtml()+'<label>Molecule (INN)<input name="molecule" required placeholder="Filled by the lookup, or type it"></label><label>Other names, optional (brands, salts)<input name="synonyms" placeholder="Zovirax, acyclovir"></label>'+
@@ -15119,7 +15134,7 @@ async function ssCount(key){cpState.ssCounts=cpState.ssCounts||{};cpState.ssCoun
   try{const r=await api("saved-search",{key,...ssDates(key)});cpState.ssCounts[key]=r.count||{error:"No answer from PubMed."};}catch(err){cpState.ssCounts[key]={error:err.message};}ssDraw();}
 async function ssPreview(key,save,btn){const d=ssDraft(key);if(!d)return;btn.disabled=true;const out=$("sspv-"+key);
   try{const r=await api("saved-search",{...d,...ssDates(key),save:!!save,count:true});
-    if(save){const i=(cpState.ssList||[]).findIndex(x=>x.key===key);if(i>=0&&r.search)cpState.ssList[i]=r.search;cpState.ssEdit="";cpState.ssCounts=cpState.ssCounts||{};if(r.count)cpState.ssCounts[key]=r.count;ssDraw();message("Saved search updated. Pulls and the daily automatic pull use it from today.");try{await refresh();}catch(_){}return;}
+    if(save){const i=(cpState.ssList||[]).findIndex(x=>x.key===key);if(i>=0&&r.search)cpState.ssList[i]=r.search;cpState.ssEdit="";cpState.ssCounts=cpState.ssCounts||{};if(r.count)cpState.ssCounts[key]=r.count;ssDraw();message("Saved search updated. Pulls and the automatic pull use it from today.");try{await refresh();}catch(_){}return;}
     if(r.comparison){
       const c=r.comparison;
       if(out)out.innerHTML=!c.complete?'<p role="alert">'+esc(c.error)+'</p>':

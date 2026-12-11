@@ -9,7 +9,7 @@ const CLIENT = { id: "syn1", name: "Acme Synthetic" };
 const W = [{ portfolio: "Acme Synthetic", molecule: "zolmitriptan", query: "x", client: "syn1" }, { portfolio: "Acme Synthetic", molecule: "zolmitriptan and naproxen", query: "x", client: "syn1" }];
 const RECS = [{ pmid: "39000001", date: dAgo(4), title: "Zolmitriptan and naproxen in migraine" }, { pmid: "39000002", date: dAgo(3), title: "Zolmitriptan nasal spray" }, { pmid: "39000003", date: dAgo(2), title: "Zolmitriptan reply" }];
 const env = (extra = {}) => makeEnv({ profiles: [{ email: MANAGER, name: "Boss", role: "manager", active: true }, { email: SCREENER, name: "Asha", role: "reviewer", portfolio: "Acme Synthetic", active: true }],
-  memberships: [{ email: SCREENER, portfolio: "Acme Synthetic", role: "screener" }], clients: [CLIENT], watches: W.map(w => ({ ...w })), settings: { autoPullFrom: dAgo(5) }, ...extra });
+  memberships: [{ email: SCREENER, portfolio: "Acme Synthetic", role: "screener" }], clients: [CLIENT], watches: W.map(w => ({ ...w })), settings: { autoPullFrom: dAgo(5), pullWeek: "off" }, ...extra });
 // Everything that is not NCBI E-utilities fails, as if full-text sources, Unpaywall and the screenshot service were down.
 const evidenceDown = ncbi => async (url, init) => /eutils\.ncbi\.nlm\.nih\.gov/.test(String(url)) ? ncbi.handler(url, init) : Promise.reject(new Error("evidence source unavailable (rehearsal)"));
 const assignmentsOf = s => s.assignments.filter(a => a.portfolio === "Acme Synthetic");

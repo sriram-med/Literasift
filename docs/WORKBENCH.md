@@ -1369,3 +1369,17 @@ The Calcium alert lists 200 of 469 articles and is 3.5 MB; uploaded from a phone
 - **What is used instead.** Every pull counts by the date added to PubMed (`[crdt]`). This covers clients with no setting, clients set to "date added (like alerts)", and the Settings choice "alerts". "Either date" and "Publication date" remain explicit choices.
 - **Old requests.** A request for the old `alert` basis is answered with the date-added search.
 - **Re-pulling.** Days that were pulled with the MeSH-date search no longer count as pulled (`ledgerFor` skips windows whose term has `[mhda]`), so the next scheduled pull or Pull now fetches them again by the date added.
+
+## Automatic pull and Watchlists: fixes from a local end-to-end inspection (Dec 2026)
+
+- One scheduled pull stays one card. The host's check every few minutes can overlap a Pull now. A check that finds nothing to pull no longer closes the pull the other call is still working on. Before this fix it showed as a second "done · stopped" card for the same client.
+- The live card counts new articles for scheduled pulls and Pull now (it used to show "0 new"). Each molecule shows Done or Failed as soon as it finishes, not at the end of the batch.
+- While PubMed answers 429 or 5xx and the pull tries again, the molecule being pulled says "PubMed is busy (HTTP 502); trying again, attempt n of 7" instead of sitting on "Pulling".
+- PubMed outages read as "PubMed was unavailable (HTTP 502). These days are tried again…". This applies on the live card, in Last problem and in the client warnings.
+- Wording:
+  - A server that has not run its first check yet is no longer shown as "has not run for a long time" or as "Needs attention".
+  - "Pull by Pull now" now reads "Pull now".
+  - "daily automatic pull" now reads "automatic pull".
+  - The header says weekly mode pulls one finished Monday-to-Sunday week at a time.
+- Pull now's background loop pauses briefly after a failed call instead of calling again at once.
+- Tests: the shared test settings now pin daily mode (`pullWeek: "off"`). Weekly-mode tests set their mode themselves. Before this, 14 tests passed or failed depending on the weekday.
