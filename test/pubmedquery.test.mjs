@@ -48,3 +48,17 @@ test("the Excel export has the tutorial's columns, one row per stored article, a
   assert.equal((sheet.match(/<row /g) || []).length, 3, "a header and two articles");
   assert.ok(!sheet.includes("pubmed.ncbi.nlm.nih.gov/501") && !cells.includes("DOI") && !cells.includes("URL"), "no links or DOI"); assert.ok(cells.some(c => /Calcium acetate and phosphate/.test(c)), "the title is inside the citation"); assert.ok(sheet.includes("Dhaka Medical College &amp; Hospital"), "every author's affiliation is listed");
 });
+
+test("a PubMed query pull names the client's molecules found in each article, keeps the pull's label, and counts articles per molecule", async () => {
+  const t = await makeEnv({ watches: [{ portfolio: "Renal", molecule: "calcium acetate", query: "x" }, { portfolio: "Renal", molecule: "sevelamer", query: "x", names: ["Renvela"] }, { portfolio: "Other", molecule: "lanthanum", query: "x" }] });
+  const recs = [{ pmid: "601", date: dAgo(2), title: "Calcium acetate in dialysis" }, { pmid: "602", date: dAgo(3), title: "Renvela versus calcium acetate" }, { pmid: "603", date: dAgo(4), title: "Phosphate and lanthanum" }], ncbi = fakeNcbi(recs);
+  const r = await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/pull-query", { query: "phosphate binders", portfolio: "Renal", label: "Binders", from: dAgo(30), to: dAgo(0) }));
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const x = r.body.results[0];
+  assert.deepEqual(x.byMolecule, { "calcium acetate": 2, sevelamer: 1 });
+  assert.equal(x.noMolecule, 1, "the lanthanum article belongs to another client's molecule, so it has none here");
+  const st = await t.state(), mols = id => st.assignments.find(a => a.portfolio === "Renal" && a.pmid === id).molecules;
+  assert.deepEqual(mols("601"), ["Binders", "calcium acetate"]);
+  assert.deepEqual(mols("602"), ["Binders", "calcium acetate", "sevelamer"]);
+  assert.deepEqual(mols("603"), ["Binders"]);
+});

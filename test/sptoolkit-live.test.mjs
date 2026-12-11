@@ -66,6 +66,7 @@ test("batch 6: which saved searches find a PMID, what each filter removes, previ
   assert.equal(fi.table.rows[1][2], "66.7% fewer");
   const pv = await run("preview", { query:"metformin OR glucophage", from:"2026-01-01", to:"2026-12-31", basis:"crdt" });
   assert.deepEqual(pv.table.rows.filter(r => r[1] === "new").map(r => r[0]), ["38000007"]); assert.match(pv.summary, /1 of the listed are new/);
+  assert.deepEqual(pv.table.headers, ["PMID", "In the app", "Molecules"]); assert.ok(pv.table.rows.filter(r => r[1] === "yes").every(r => r[2]), "known PMIDs show their molecules");
   const se = await run("sensitivity", { query:"metformin", text:"38000004 38000007 38000001" });
   assert.deepEqual(se.table.rows, [["38000004", "yes"], ["38000007", "missed"], ["38000001", "yes"]]); assert.match(se.summary, /2 of 3 found \(67% sensitivity\)/); assert.equal(se.verdict, "error");
 });
