@@ -94,7 +94,7 @@ Tests use synthetic data only.
    - Remaining hardening: `'unsafe-inline'` in the CSP (see 1).
    - Outbound fetches to ClinicalTrials.gov and openFDA use fixed hosts with encoded parameters (no SSRF surface).
 
-## 4. Release E1 (this release)
+## 4. Release E1
 
 | Item | Detail |
 |---|---|
@@ -124,11 +124,44 @@ Tests use synthetic data only.
 - It runs from the Node host's probe; the Cloudflare Worker variant has no 15-minute cron.
 - The flag panel has no per-client scope yet.
 
-## 5. Roadmap
+## 5. Release E2: surveillance completeness and indexing delay
 
-- **E2:**
-  - Port main's reconciliation lane (daily 7-day reconciliation and rolling 30-day audit) onto the coverage ledger, behind a flag.
-  - Indexing-delay report: the gap between entry date and publication date per molecule.
+**Scope decision:** `main`'s rolling 30-day audit and daily reconciliation are already covered in production, so they were not ported again:
+- the daily late-arrival sweep re-searches 60 days and imports anything missing;
+- the weekly missed-article check re-searches the previous week by each client's own date basis.
+
+What was missing was a way to **measure** completeness. E2 adds that measurement.
+
+| Item | Detail |
+|---|---|
+| Entry and publication dates | Every article pulled from now on stores its PubMed entry date (`entrezDate`, from the ESummary history) and its publication date (`pubSortDate`). |
+| Completeness report | Background tasks → "Surveillance completeness" (managers and client admins). Per molecule over the last 30 days it shows: scheduled windows searched; windows awaiting a retry; articles found by the scheduled pull; articles recovered later (sweep, alert e-mail, continuous surveillance), split into **missed** (entry date inside a window already searched), **early pick-ups** (found before their window was searched) and **other**; completeness % = found ÷ (found + missed); median indexing delay; articles indexed more than 30 days after publication. CSV download. Read-only: no PubMed calls. |
+| Flag | `completeness_report` (on by default). Off makes the endpoint return 403 and hides the panel. |
+| Module | `worker/modules/completeness.js`: pure functions, unit-tested. |
+
+**Changed files:**
+- `worker/index.js`
+- `worker/modules/completeness.js` (new)
+- `worker/modules/flags.js`
+- `test/helpers.mjs` (the fake PubMed summary now carries an entry date)
+- `test/enterprise-e2.test.mjs` (new, 4 tests)
+- `docs/ENTERPRISE_ASSESSMENT.md`
+- `docs/WORKBENCH.md`
+
+**Migration:** none. Existing articles have no stored entry date, so they appear in counts but not in delay figures. Their recovery is classed as "other" rather than "missed", so nothing is wrongly reported as missed.
+
+**Rollback:** switch the flag off, or rely on the auto-updater's `.prev` copy.
+
+**Tests:** `npm test`: 425 tests, 424 pass, 0 fail, 1 skipped. Also checked in a browser against the local synthetic server: the panel renders, stays open across the 30-second refresh, and there are no page errors.
+
+**Known limitations:**
+- Delay figures start with articles pulled after this release.
+- Only PubMed is measured.
+- The report period is fixed at 30 days in the UI; the API accepts 7–365.
+
+## 6. Roadmap
+
+- **E2 (done):** surveillance completeness and indexing-delay report.
 - **E3:**
   - Normalize runs, assignments and audit into SQLite tables, with a reversible migration and concurrency tests.
 - **E4:**

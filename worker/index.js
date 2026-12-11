@@ -1,5 +1,6 @@
 import { placeboAdjusted, fetchInteractionText, interactionMentions } from "./modules/medical-context.js";
 import { FLAGS, flagOn, flagList } from "./modules/flags.js";
+import { esummaryDates, completenessRows, completenessTotals, completenessCsv } from "./modules/completeness.js";
 const KEY = "bench.json";
 const blank = () => ({ profiles: [], watches: [], articles: {}, assignments: [], runs: [], cases: [] });
 const day = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
@@ -561,7 +562,7 @@ async function fetchCitations(env, ids) {
       if (!citation.title) citation.title = title;
       found.push(id);
       articles[id] = { id, source:"PubMed", title:citation.title, journal:citation.fulljournalname, date:citation.pubdate, doi:citation.articleids?.find(a => a.idtype === "doi")?.value || "", pmcid:citation.articleids?.find(a => a.idtype === "pmc")?.value || "",
-        pubmedRetracted:(citation.pubtype || []).includes("Retracted Publication"), url:"https://pubmed.ncbi.nlm.nih.gov/" + id + "/" };
+        pubmedRetracted:(citation.pubtype || []).includes("Retracted Publication"), url:"https://pubmed.ncbi.nlm.nih.gov/" + id + "/", ...esummaryDates(citation) };
     }
     const raw = {};
     const details0 = found.length ? await withRetry(env, () => fetchPubmedDetails(env, found, raw)).catch(error => ({ __error:error.message })) : {};
@@ -9322,6 +9323,20 @@ async function apiCore(request, env, path) {
     await audit(env, { by:email, action:"drugkb.sync", target:mode, detail:{ pulled:done.length, remaining:Math.max(0, todo.length - done.length), failed:failed.slice(0, 5).join("; ") } });
     return json({ ok:true, mode, pulled:done.length, remaining:Math.max(0, todo.length - done.length), failed });
   }
+  if (path === "/api/surveillance-completeness" && viewer) {
+    // Surveillance completeness and indexing delay (enterprise E2): read-only, built from stored runs and articles; no PubMed call.
+    if (!flagOn(state, "completeness_report")) return json({ error:"This feature is switched off in Settings (feature flags)." }, 403);
+    if (viewer.role !== "manager" && viewer.canManageClients !== true) return json({ error:"The completeness report is for managers." }, 403);
+    const days = Math.min(365, Math.max(7, Math.round(Number(body.days) || 30))), to = day(), from = addDays(to, -(days - 1)), through = pullThrough(state);
+    const cid = typeof body.client === "string" && body.client ? body.client : "";
+    const watches = state.watches.filter(w => w.molecule && (!cid || (w.client || "") === cid));
+    const cname = w => (state.clients || []).find(c => c.id === (w.client || ""))?.name || "No client";
+    const rows = completenessRows(state, watches, { from, to, clientName:cname,
+      outstanding:w => missedWindows(state, w, through, fieldFor(state, w)).filter(m => ["missing", "failed", "partial"].includes(m.state)).length });
+    rows.sort((a, b) => (b.missedByScheduled - a.missedByScheduled) || (b.outstanding - a.outstanding) || a.client.localeCompare(b.client) || a.molecule.localeCompare(b.molecule));
+    if (body.csv === true) return new Response("\ufeff" + completenessCsv(rows, { from, to }), { headers:{ "Content-Type":"text/csv; charset=utf-8", "Cache-Control":"private, no-store", "Content-Disposition":'attachment; filename="literasift-completeness-' + to + '.csv"' } });
+    return json({ from, to, days, through, totals:completenessTotals(rows), rows });
+  }
   if ((path === "/api/placebo-adjusted" && !flagOn(state, "placebo_context")) || (path === "/api/interaction-check" && !flagOn(state, "interaction_check"))) return json({ error:"This feature is switched off in Settings (feature flags)." }, 403);
   if (path === "/api/feature-flags" && viewer) {
     if (body.id !== undefined) {
@@ -13987,7 +14002,31 @@ function bgHtml(){const d=bgState.data;if(!d)return '<div class="skel"></div>';i
       r.lastRunAt?esc(when(r.lastRunAt)):'<span class="sub">never</span>']),"No molecules.");
     return '<section class="bg-c">'+head+tbl+'</section>';}).join("")||'<div class="empty">Nothing '+esc((BG_LABEL[bgState.f]||"").toLowerCase())+' right now.</div>';
   const log=d.recent.length?'<details class="appanel"><summary><b>Pull log</b> <span class="sub">the last '+d.recent.length+' pulls, automatic and manual</span></summary>'+table(["When","Client","Molecule","Kind","Dates","Articles","Result"],d.recent.map(r=>[esc(when(r.time)),esc(r.client),'<b>'+esc(r.molecule)+'</b>',esc(r.kind||r.mode),esc((r.from||"")+(r.to?" to "+r.to:"")),'<span class="bg-n">'+nf(r.articles)+'</span>','<span class="bg-st '+(r.status==="done"?"done":r.status==="running"?"running":r.status==="partial"?"pending":"failed")+'">'+esc(r.status)+'</span>'+(r.error?'<div class="sub" style="color:var(--red)">'+esc(r.error)+'</div>':"")]),"")+'</details>':"";
-  return tiles+schLine+(live?'<h3 class="mqh" style="margin:6px 0">Running now</h3>'+live:"")+'<h3 class="mqh" style="margin:14px 0 4px">Since the watchlist pull time</h3>'+chips+cl+log;}
+  return tiles+schLine+cmpHtml()+(live?'<h3 class="mqh" style="margin:6px 0">Running now</h3>'+live:"")+'<h3 class="mqh" style="margin:14px 0 4px">Since the watchlist pull time</h3>'+chips+cl+log;}
+// Surveillance completeness (enterprise E2): loaded on request, kept in cmpState so the 30-second background refresh repaints it.
+const cmpState={data:null,busy:false,open:false};
+function cmpHtml(){if(!flagOnC("completeness_report")||!data.viewer||(data.viewer.role!=="manager"&&!data.viewer.canManageClients))return "";
+  const d=cmpState.data,nf=v=>v==null?"–":Number(v).toLocaleString("en-IN"),pc=v=>v==null?"–":v+"%";
+  let body='<p class="sub" style="margin:4px 0 8px">Over the last 30 days: how many articles the scheduled pull found, and how many were brought in later by the late-arrival sweep, alert e-mails or continuous surveillance. An article counts as <b>missed</b> only when its PubMed entry date falls in a window the scheduled pull had already searched. Indexing delay is the days from publication to entry in PubMed.</p>'
+    +'<div class="row" style="gap:8px;margin-bottom:8px;justify-content:flex-start"><button type="button" class="btn sm" data-cmp="load">'+(cmpState.busy?"Working…":d?"Refresh":"Build report")+'</button>'+(d&&!d.error?'<button type="button" class="btn sm" data-cmp="csv">Download CSV</button>':"")+'</div>';
+  if(d&&d.error)body+='<div class="sub" style="color:var(--red)">'+esc(d.error)+'</div>';
+  else if(d){const t=d.totals;
+    body+='<div class="bg-tiles"><div class="bg-tile"><span class="sub">Completeness</span><b>'+pc(t.completeness)+'</b><span class="sub">'+nf(t.scheduledFound)+' found on schedule</span></div>'
+      +'<div class="bg-tile'+(t.missedByScheduled?" bad":"")+'"><span class="sub">Missed, recovered later</span><b>'+nf(t.missedByScheduled)+'</b></div>'
+      +'<div class="bg-tile"><span class="sub">Early pick-ups</span><b>'+nf(t.earlyPickUps)+'</b><span class="sub">before their window</span></div>'
+      +'<div class="bg-tile'+(t.outstanding?" warn":"")+'"><span class="sub">Windows awaiting retry</span><b>'+nf(t.outstanding)+'</b></div>'
+      +'<div class="bg-tile"><span class="sub">Indexed &gt;30 days late</span><b>'+nf(t.lateIndexed)+'</b></div></div>'
+      +table(["Client","Molecule","Windows","Awaiting retry","Found on schedule","Missed","Early","Other","Completeness","Median delay","Late indexed"],d.rows.map(r=>[esc(r.client),'<b>'+esc(r.molecule)+'</b>',nf(r.windows),nf(r.outstanding),nf(r.scheduledFound),
+        r.missedByScheduled?'<span style="color:var(--red)">'+nf(r.missedByScheduled)+'</span><div class="sub">'+esc(r.missedPmids.slice(0,5).join(", "))+(r.missedPmids.length>5?"…":"")+'</div>':"0",
+        nf(r.earlyPickUps),nf(r.otherRecovered),pc(r.completeness),r.medianDelayDays==null?"–":nf(r.medianDelayDays)+" d",nf(r.lateIndexed)]),"No molecules.");}
+  return '<details class="appanel" data-cmpbox'+(cmpState.open?" open":"")+'><summary><b>Surveillance completeness</b> <span class="sub">'+(d&&!d.error?esc(d.from)+" to "+esc(d.to):"last 30 days")+'</span></summary>'+body+'</details>';}
+async function cmpLoad(){if(cmpState.busy)return;cmpState.busy=true;cmpState.open=true;bgPaint();
+  try{cmpState.data=await api("surveillance-completeness",{days:30});}catch(e){cmpState.data={error:e.message};}
+  cmpState.busy=false;bgPaint();}
+document.addEventListener("click",e=>{const b=e.target.closest&&e.target.closest("[data-cmp]");if(!b)return;
+  if(b.dataset.cmp==="load")cmpLoad();
+  if(b.dataset.cmp==="csv")downloadPost("/api/surveillance-completeness",{days:30,csv:true},"literasift-completeness.csv").catch(x=>alert(x.message));});
+document.addEventListener("toggle",e=>{if(e.target&&e.target.hasAttribute&&e.target.hasAttribute("data-cmpbox"))cmpState.open=e.target.open;},true);
 function bgPaint(){const b=$("bgbox");if(!b)return;const h=bgHtml();if(b.__last!==h){const y=window.scrollY,open=[...b.querySelectorAll("details")].map(x=>x.open);b.innerHTML=h;b.__last=h;b.querySelectorAll("details").forEach((x,i)=>{if(open[i])x.open=true;});window.scrollTo(0,y);}}
 async function bgLoad(){clearTimeout(bgState.timer);bgState.timer=0;if(!$("bgbox")||bgState.busy)return;bgState.busy=true;
   try{const [d,l]=await Promise.all([api("background-tasks",{}),api("pulls-live",{}).catch(()=>null)]);bgState.data=d;if(l)wlPulls.data=l;}catch(e){if(!bgState.data)bgState.data={error:e.message};}
@@ -14555,7 +14594,7 @@ let toastTimer;
 const message = (value, error=false) => { const t=$("toast"); t.textContent=value; t.className="show"+(error?" err":""); clearTimeout(toastTimer); toastTimer=setTimeout(()=>t.className="",error?6000:2800); };
 // Requests that only read are tried again when the server is briefly unreachable (HTTP 502/503/504 from the proxy, or a dropped connection),
 // so a progress check during a busy moment does not mark a pull that is still running as failed. Requests that change data are never repeated.
-const API_READS=/^(pull-job|pulls-live|background-tasks|scheduler-status|state|run-summary|team-counts|this-week|dashboard|planner|saved-searches|alerts-preview|watch-preview|drug-lookup|search|abstracts|pulled-articles|alert-map|case-versions|drug-week-stats|meddra-search|library-trace)$/;
+const API_READS=/^(pull-job|pulls-live|background-tasks|surveillance-completeness|scheduler-status|state|run-summary|team-counts|this-week|dashboard|planner|saved-searches|alerts-preview|watch-preview|drug-lookup|search|abstracts|pulled-articles|alert-map|case-versions|drug-week-stats|meddra-search|library-trace)$/;
 async function api(route, body) {
   const url=route.startsWith("/")?route:"/api/"+route, opts=body === undefined ? {} : { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body) };
   const tries=API_READS.test(String(route).replace("/api/","").split("?")[0])||(body&&body.action==="list"&&route==="alert-map")?4:1;
