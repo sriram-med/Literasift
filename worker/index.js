@@ -5799,8 +5799,8 @@ const SP_TOOLS = [
     run:(i, ctx) => { const cut = addDays(day(), -spNum(i.days, 90, 1, 3650)), by = new Map(); for (const w of spWatches(ctx).filter(x => x.molecule)) for (const r of spRunsOf(ctx.state, w)) { if (String(r.time || "").slice(0, 10) < cut || (r.source && r.source !== "PubMed")) continue; const k = w.client || ""; const m = by.get(k) || new Map(); const f = r.dateFieldLabel || DATE_FIELDS[r.dateField]?.label || r.dateField || "unknown"; m.set(f, (m.get(f) || 0) + 1); by.set(k, m); }
       return spTable(["Client", "Date bases used", "Mixed"], [...by.entries()].map(([k, m]) => [(ctx.state.clients || []).find(c => c.id === k)?.name || "No client", [...m.entries()].map(([f, n]) => f + " (" + n + ")").join("; "), m.size > 1 ? "yes" : ""])); } },
   { id:"dupsearch", group:"plan", label:"Same search saved twice", features:["Molecules with the same saved search"], help:"Molecules whose saved searches are the same once field tags, quotes and case are set aside. One of them may be filed twice.", fields:[],
-    run:(i, ctx) => { const g = new Map(); for (const w of spWatches(ctx).filter(x => x.molecule)) { let q = ""; try { q = normQuery(searchSpec(ctx.state, w).query); } catch { q = ""; } if (!q) continue; g.set(q, [...(g.get(q) || []), spWatchLabel(ctx.state, w)]); }
-      const rows = [...g.entries()].filter(([, l]) => l.length > 1).map(([q, l]) => [l.join("; "), l.length, q.slice(0, 200)]); return spTable(["Molecules", "How many", "Search"], rows, { summary:rows.length + " shared search" + (rows.length === 1 ? "" : "es") + "." }); } },
+    run:(i, ctx) => { const g = new Map(); for (const w of spWatches(ctx).filter(x => x.molecule)) { let q = ""; try { q = normQuery(searchSpec(ctx.state, w).query); } catch { q = ""; } if (!q) continue; const e = g.get(q) || { query:searchSpec(ctx.state, w).query, list:[] }; e.list.push(spWatchLabel(ctx.state, w)); g.set(q, e); }
+      const rows = [...g.values()].filter(e => e.list.length > 1).map(e => [e.list.join("; "), e.list.length, e.query.slice(0, 300)]); return spTable(["Molecules", "How many", "Search"], rows, { summary:rows.length + " shared search" + (rows.length === 1 ? "" : "es") + "." }); } },
   { id:"emptysearch", group:"plan", label:"Molecules with no search", features:["Molecules whose saved search is empty"], help:"Molecules that have no names and no saved query, so a pull of them searches nothing.", fields:[],
     run:(i, ctx) => { const rows = spWatches(ctx).filter(w => w.molecule).filter(w => { try { return !searchSpec(ctx.state, w).query.trim(); } catch { return true; } }).map(w => [spWatchLabel(ctx.state, w), (w.names || []).length]);
       return spTable(["Molecule", "Names"], rows, { summary:rows.length + " molecule" + (rows.length === 1 ? "" : "s") + " without a search." }); } },
@@ -5944,7 +5944,7 @@ function spToolList(ctx) {
 }
 async function spRun(ctx, id, input) {
   const tool = SP_TOOLS.find(t => t.id === id); if (!tool) throw spErr("Unknown tool.");
-  const clean = {}; for (const f of tool.fields) { const v = input?.[f.name]; clean[f.name] = f.type === "check" ? v === true : f.type === "multi" ? (Array.isArray(v) ? v.map(String) : spList(v)) : v === undefined || v === null ? "" : String(v).slice(0, 60000); }
+  const clean = {}; for (const f of tool.fields) { const v = input?.[f.name]; clean[f.name] = f.type === "check" ? (v === undefined ? f.value === true : v === true) : f.type === "multi" ? (Array.isArray(v) ? v.map(String) : spList(v)) : v === undefined || v === null ? "" : String(v).slice(0, 60000); }
   const out = await tool.run(clean, ctx);
   if (out?.table) out.table.rows = out.table.rows.slice(0, 2000).map(r => r.map(c => typeof c === "number" ? c : String(c ?? "")));
   return { tool:id, label:tool.label, ...out };
