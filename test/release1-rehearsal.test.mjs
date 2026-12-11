@@ -5,11 +5,16 @@ import assert from "node:assert/strict";
 import { MANAGER, SCREENER, fakeNcbi, withFetch, makeEnv } from "./helpers.mjs";
 
 const dAgo = n => new Date(Date.now() + 5.5 * 3600000 - n * 86400000).toISOString().slice(0, 10);
+// Scheduled pulls take complete Monday-to-Sunday weeks (IST). The rehearsal's articles sit in the last complete week, so the pull covers them
+// whatever weekday the suite runs on. wk(0) is that week's Monday and wk(6) its Sunday.
+const addD = (d, n) => new Date(Date.parse(d + "T00:00:00Z") + n * 86400000).toISOString().slice(0, 10);
+const isoDow = d => new Date(d + "T00:00:00Z").getUTCDay() || 7;
+const LAST_SUNDAY = addD(dAgo(0), -isoDow(dAgo(0))), wk = n => addD(LAST_SUNDAY, n - 6);
 const CLIENT = { id: "syn1", name: "Acme Synthetic" };
 const W = [{ portfolio: "Acme Synthetic", molecule: "zolmitriptan", query: "x", client: "syn1" }, { portfolio: "Acme Synthetic", molecule: "zolmitriptan and naproxen", query: "x", client: "syn1" }];
-const RECS = [{ pmid: "39000001", date: dAgo(4), title: "Zolmitriptan and naproxen in migraine" }, { pmid: "39000002", date: dAgo(3), title: "Zolmitriptan nasal spray" }, { pmid: "39000003", date: dAgo(2), title: "Zolmitriptan reply" }];
+const RECS = [{ pmid: "39000001", date: wk(1), title: "Zolmitriptan and naproxen in migraine" }, { pmid: "39000002", date: wk(2), title: "Zolmitriptan nasal spray" }, { pmid: "39000003", date: wk(3), title: "Zolmitriptan reply" }];
 const env = (extra = {}) => makeEnv({ profiles: [{ email: MANAGER, name: "Boss", role: "manager", active: true }, { email: SCREENER, name: "Asha", role: "reviewer", portfolio: "Acme Synthetic", active: true }],
-  memberships: [{ email: SCREENER, portfolio: "Acme Synthetic", role: "screener" }], clients: [CLIENT], watches: W.map(w => ({ ...w })), settings: { autoPullFrom: dAgo(5) }, ...extra });
+  memberships: [{ email: SCREENER, portfolio: "Acme Synthetic", role: "screener" }], clients: [CLIENT], watches: W.map(w => ({ ...w })), settings: { autoPullFrom: wk(0) }, ...extra });
 // Everything that is not NCBI E-utilities fails, as if full-text sources, Unpaywall and the screenshot service were down.
 const evidenceDown = ncbi => async (url, init) => /eutils\.ncbi\.nlm\.nih\.gov/.test(String(url)) ? ncbi.handler(url, init) : Promise.reject(new Error("evidence source unavailable (rehearsal)"));
 const assignmentsOf = s => s.assignments.filter(a => a.portfolio === "Acme Synthetic");
@@ -33,7 +38,7 @@ test("scheduled pull: every PMID is stored once for the client, overlapping mole
 test("interrupted pull: a failed window is repeated without duplicating assignments or losing a decision taken meanwhile", async () => {
   const t = await env();
   // 1. PubMed keeps failing for the window: nothing is stored and the window is recorded as failed, not as "no results"
-  await withFetch(evidenceDown(fakeNcbi(RECS, { failWindows: { [dAgo(5)]: 99 } })), () => t.call(MANAGER, "/api/scheduled", { force: true }));
+  await withFetch(evidenceDown(fakeNcbi(RECS, { failWindows: { [wk(0)]: 99 } })), () => t.call(MANAGER, "/api/scheduled", { force: true }));
   let s = await t.state();
   assert.ok(s.runs.filter(x => x.portfolio === "Acme Synthetic").flatMap(x => x.windows).some(w => w.state === "failed"), "the interrupted window is recorded as failed");
   assert.equal(assignmentsOf(s).length, 0);
@@ -48,8 +53,8 @@ test("interrupted pull: a failed window is repeated without duplicating assignme
   // a window left "running" by a crashed worker (lease expired) is picked up again
   s = await t.state(); const run = s.runs.find(x => x.portfolio === "Acme Synthetic"); run.windows[0].state = "running"; run.windows[0].claimUntil = new Date(Date.now() - 60000).toISOString(); run.coverage = "running"; await t.BUCKET.put("bench.json", JSON.stringify(s));
   await withFetch(evidenceDown(healthy), () => t.call(MANAGER, "/api/scheduled", { force: true }));
-  for (const w of W) await withFetch(evidenceDown(healthy), () => t.call(MANAGER, "/api/missed-retry", { portfolio: w.portfolio, molecule: w.molecule, from: dAgo(5), to: dAgo(1) }));
-  await withFetch(evidenceDown(healthy), () => t.call(MANAGER, "/api/pull-client", { client: "syn1", from: dAgo(5), to: dAgo(1), dateField: "crdt" }));
+  for (const w of W) await withFetch(evidenceDown(healthy), () => t.call(MANAGER, "/api/missed-retry", { portfolio: w.portfolio, molecule: w.molecule, from: wk(0), to: wk(6) }));
+  await withFetch(evidenceDown(healthy), () => t.call(MANAGER, "/api/pull-client", { client: "syn1", from: wk(0), to: wk(6), dateField: "crdt" }));
   s = await t.state();
   const mine = assignmentsOf(s);
   assert.equal(mine.length, 3, "no duplicate assignment after the repeats");
@@ -97,7 +102,7 @@ test("alert e-mail reconciliation: the e-mail's PMIDs are compared with what the
 test("run summary: exact search, basis and window, new versus already held, and every unresolved difference with its action", async () => {
   const held = { id: "39000002", title: "Zolmitriptan nasal spray", abstract: "x", authors: [] };
   const t = await env({ articles: { 39000002: held }, assignments: [{ id: "old", pmid: "39000002", portfolio: "Other Synthetic", molecules: ["x"], status: "Pending" }] });
-  const ncbi = fakeNcbi([...RECS, { pmid: "39000004", date: dAgo(2), title: "Unretrievable" }], { dropSummary: ["39000004"] });
+  const ncbi = fakeNcbi([...RECS, { pmid: "39000004", date: wk(3), title: "Unretrievable" }], { dropSummary: ["39000004"] });
   await withFetch(evidenceDown(ncbi), () => t.call(MANAGER, "/api/scheduled", { force: true }));
   const s = await t.state(), run = s.runs.find(r => r.portfolio === "Acme Synthetic" && r.molecule === "zolmitriptan");
   const r = (await t.call(MANAGER, "/api/run-summary", { runId: run.id })).body;

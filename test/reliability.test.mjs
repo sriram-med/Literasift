@@ -11,7 +11,7 @@ const dAgo = n => new Date(Date.now() + 5.5 * 3600000 - n * 86400000).toISOStrin
 const status = t => t.call(MANAGER, "/api/scheduler-status", {}).then(r => r.body);
 
 test("a failed day stays visible after a later successful monitor window and a later backfill, and only a real retry clears it", async () => {
-  const t = await makeEnv({ watches: [WATCH] }), D4 = dAgo(4), D3 = dAgo(3), recs = [{ pmid: "11", date: D4 }, { pmid: "12", date: D3 }];
+  const t = await makeEnv({ settings: { qcPotentialIcsr: true, countDefault: "publication", pullWeek: "off" }, watches: [WATCH] }), D4 = dAgo(4), D3 = dAgo(3), recs = [{ pmid: "11", date: D4 }, { pmid: "12", date: D3 }];
   const down = fakeNcbi(recs, { failWindows: { [D4.replaceAll("-", "-")]: 99 } }), up = fakeNcbi(recs);
   await withFetch(down.handler, async () => {
     const bad = await worker.execute(t.env, WATCH, D4, D4, { mode: "monitor" }); assert.equal(bad.coverage, "failed");
@@ -31,7 +31,7 @@ test("a failed day stays visible after a later successful monitor window and a l
 });
 
 test("windows are retried a bounded number of times with a pause, then stay visible as exhausted until a manager retries", async () => {
-  const t = await makeEnv({ watches: [WATCH] }), D2 = dAgo(2), down = fakeNcbi([{ pmid: "21", date: D2 }], { failWindows: { [D2]: 999 } });
+  const t = await makeEnv({ settings: { qcPotentialIcsr: true, countDefault: "publication", pullWeek: "off" }, watches: [WATCH] }), D2 = dAgo(2), down = fakeNcbi([{ pmid: "21", date: D2 }], { failWindows: { [D2]: 999 } });
   await withFetch(down.handler, async () => { await worker.execute(t.env, WATCH, D2, D2, { mode: "monitor" }); });
   let run = (await t.state()).runs[0], w = run.windows[0]; assert.equal(w.state, "failed"); assert.ok(w.attempts >= 1 && w.attempts <= 2, "at most two tries per call, with the source's own retries inside each");
   const before = w.attempts; await withFetch(down.handler, () => t.call(MANAGER, "/api/scheduled", {}));
@@ -68,7 +68,7 @@ test("overlapping runs share one run per window, and give one assignment per por
 });
 
 test("a scheduled run works with no user signed in: the bundled runner script calls the Site with the run token only", async () => {
-  const D = dAgo(1), ncbi = fakeNcbi([{ pmid: "51", date: D }, { pmid: "52", date: D }]), t = await makeEnv({ watches: [WATCH] });
+  const D = dAgo(1), ncbi = fakeNcbi([{ pmid: "51", date: D }, { pmid: "52", date: D }]), t = await makeEnv({ settings: { qcPotentialIcsr: true, countDefault: "publication", pullWeek: "off" }, watches: [WATCH] });
   const seen = [];
   const server = createServer(async (req, res) => { const body = await new Promise(r => { let b = ""; req.on("data", c => b += c); req.on("end", () => r(b)); });
     seen.push({ path: req.url, auth: req.headers.authorization, user: req.headers["oai-authenticated-user-email"] || null, sites: req.headers["oai-sites-authorization"] });

@@ -40,7 +40,7 @@ test("a running flag left over from a restart does not show as pulling", async (
 });
 
 test("a scheduled pull shows as one live pull from its first batch to its last, and stays listed as finished", async () => {
-  const t = await makeEnv({ clients:[{ id:"c1", name:"Acme", schedule:{ every:"weekly", weekday:1, time:"00:00" } }], watches:[{ portfolio:"Acme", molecule:"zinc", query:"zinc", client:"c1", startFrom:ago(30) }] });
+  const t = await makeEnv({ settings: { qcPotentialIcsr: true, countDefault: "publication", pullWeek: "off" }, clients:[{ id:"c1", name:"Acme", schedule:{ every:"weekly", weekday:1, time:"00:00" } }], watches:[{ portfolio:"Acme", molecule:"zinc", query:"zinc", client:"c1", startFrom:ago(30) }] });   // free schedule, so the run does not depend on the weekday the suite runs
   const ncbi = fakeNcbi([{ pmid:"43700001", date:ago(3) }, { pmid:"43700002", date:ago(10) }]);
   const auth = { Authorization:"Bearer " + "x".repeat(40) };
   let seenRunning = false, b, n = 0;

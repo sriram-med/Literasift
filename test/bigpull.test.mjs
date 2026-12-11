@@ -41,7 +41,7 @@ test("a molecule whose pull fails waits before the next try, and the reason is s
 
 test("Pull now starts in the background and answers at once; the articles arrive", async () => {
   const ncbi = fakeNcbi(many(30, 6, 43000000));
-  const t = await makeEnv({ clients:[{ id:"c1", name:"Acme" }], watches:[{ portfolio:"Acme", molecule:"zinc", query:"zinc", client:"c1", startFrom:ago(10) }] });
+  const t = await makeEnv({ settings: { qcPotentialIcsr: true, countDefault: "publication", pullWeek: "off" }, clients:[{ id:"c1", name:"Acme" }], watches:[{ portfolio:"Acme", molecule:"zinc", query:"zinc", client:"c1", startFrom:ago(10) }] });   // daily: the articles are from this week
   await withFetch(ncbi.handler, async () => {
     const r = await t.call(MANAGER, "/api/scheduled", { force:true, client:"c1", background:true });
     assert.deepEqual(r.body, { started:true });
