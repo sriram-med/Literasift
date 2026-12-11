@@ -6065,10 +6065,12 @@ const hasTerm = (text, term) => (termPatterns.get(term) || termPatterns.set(term
 const termHitsIn = (text, terms) => { const hits = terms.filter(t => hasTerm(text, t)); return hits.filter(t => !hits.some(o => o !== t && o.startsWith(t))); };
 // Indexing may be missing on new citations. A case-report label, age, sex, or the word
 // "patient" alone can describe a veterinary case, so none of them establishes human evidence.
+const SPECIES_RX = /\b(rats?|mice|mouse|murine|rodents?|zebrafish|rabbits?|canine|feline|porcine|bovine|ovine|sheep|cattle|cows?|pigs?|dogs?|cats?|horses?|equine|macaques?|monkeys?)\b/;
+const LAB_RX = /\b(in vitro|cell lines?|cultured cells)\b/;
 function screeningPopulation(article, text, title) {
   const mesh = (article.meshTerms || []).map(term => String(term).toLowerCase().trim());
-  const species = /\b(rats?|mice|mouse|murine|rodents?|zebrafish|rabbits?|canine|feline|porcine|bovine|ovine|sheep|cattle|cows?|pigs?|dogs?|cats?|horses?|equine|macaques?|monkeys?)\b/;
-  const lab = /\b(in vitro|cell lines?|cultured cells)\b/.test(text);
+  const species = SPECIES_RX;
+  const lab = LAB_RX.test(text);
   const veterinary = /\b(veterinary (case|patient|medicine|clinical)|animal (patient|model))\b/.test(text);
   const human = mesh.includes("humans") ||
     /\b(humans?|women|woman|men|man|girls?|boys?|children|child|infants?|neonates?|adolescents?|pregnant (patient|person)|healthy volunteers?)\b/.test(text) ||
@@ -6085,14 +6087,19 @@ function screeningPopulation(article, text, title) {
 }
 // A suggested screening decision from the title, abstract and publication type. It is only a suggestion: the DE decides, and a decision taken
 // from a suggestion records that it was suggested.
-function suggestDecision(article, molecules) {
+const SINGLE_PATIENT_RX = /\b(a|an)\s+\d{1,3}[- ](year|month|week|day)[- ]old\b|\bwe (report|describe|present) (a|an|the) (case|patient)\b|\bcase (report|of a|of an)\b/;
+// What the title, abstract and publication type say, shared by the suggested decision and the manual-review label.
+function screeningSignals(article, molecules) {
   const a = article || {}, title = String(a.title || ""), abs = String(a.abstract || ""), text = (title + " " + abs).toLowerCase(), types = (a.pubTypes || []).join(" ").toLowerCase();
-  if (!title) return null;
   const names = (molecules || []).map(m => String(m).toLowerCase()).filter(Boolean);
   const detected = (a.events || []).map(e => e.term || e.name || e.pt || e.verbatim || "").filter(Boolean).map(String);
   const safety = [...detected, ...termHitsIn(text.replace(/\b(no|not|without|denied|absence of|negative for|free of|never)\b[^.;,]{0,40}/g, " "), [...safetyTerms, "lactic acidosis"])];
-  const singlePatient = /case report/.test(types) || /\b(a|an)\s+\d{1,3}[- ](year|month|week|day)[- ]old\b/.test(text) || /\bwe (report|describe|present) (a|an|the) (case|patient)\b/.test(text) || /\bcase (report|of a|of an)\b/.test(text);
-  const population = screeningPopulation(a, text, title);
+  const singlePatient = /case report/.test(types) || SINGLE_PATIENT_RX.test(text);
+  return { a, title, abs, text, types, names, detected, safety, singlePatient, population:title ? screeningPopulation(a, text, title) : "unknown" };
+}
+function suggestDecision(article, molecules) {
+  if (!String(article?.title || "")) return null;
+  const { a, title, abs, text, types, names, detected, safety, singlePatient, population } = screeningSignals(article, molecules);
   if (population === "nonhuman") return { value:"excluded", reason:"No individual patient (aggregate or study data only)", why:"Animal or laboratory study", sure:"high" };
   if (population === "mixed" || (population === "unknown" && singlePatient)) return null;
   if (names.length && abs && !names.some(n => text.includes(n))) return { value:"excluded", reason:"No suspect product", why:"The drug is not named in the title or abstract", sure:"medium" };
@@ -6103,6 +6110,22 @@ function suggestDecision(article, molecules) {
   if (/systematic review|meta-analysis|review/.test(types) && !singlePatient) return safety.length ? { value:"aggregate_safety", reason:"", why:"A review that reports " + safety.slice(0, 2).map(termLabel).join(", "), sure:"medium" } : { value:"excluded", reason:"Not a drug safety report (review, background, or editorial)", why:"A review without safety findings", sure:"high" };
   if (safety.length) return { value:"aggregate_safety", reason:"", why:"Safety findings in a study: " + safety.slice(0, 3).map(x => detected.includes(x) ? x : termLabel(x)).join(", "), sure:"medium" };
   if (abs) return { value:"excluded", reason:"No adverse event", why:"No adverse event terms in the title or abstract", sure:"medium" };
+  return null;
+}
+// When no decision is suggested because it is not clear whether the evidence is about people, the article is labelled for manual review, with the
+// reason and the sentence that makes it unclear (roadmap 2.3). The label is never a decision: it has no value to accept and bulk actions ignore it.
+// Pass the suggestion when it is already known, so it is not worked out twice.
+function evidenceSentence(title, abstract, rx) {
+  const sentences = [title, ...String(abstract || "").split(/(?<=[.!?])\s+(?=[A-Z0-9(])/)].map(x => String(x || "").replace(/\s+/g, " ").trim()).filter(Boolean);
+  const hit = sentences.find(x => rx.test(x)) || sentences[0] || "";
+  return hit.length > 300 ? hit.slice(0, 297) + "…" : hit;
+}
+function manualReview(article, molecules, suggested) {
+  if (!String(article?.title || "") || (suggested === undefined ? suggestDecision(article, molecules) : suggested)) return null;
+  const s = screeningSignals(article, molecules), ci = rx => new RegExp(rx.source, "i");
+  if (s.population === "mixed") return { why:"Human and animal or laboratory evidence: check which one the findings come from", sentence:evidenceSentence(s.title, s.abs, new RegExp(SPECIES_RX.source + "|" + LAB_RX.source, "i")) };
+  if (s.population === "unknown" && s.singlePatient) return { why:"A single case, but the text does not say the patient is a person", sentence:evidenceSentence(s.title, s.abs, ci(SINGLE_PATIENT_RX)) };
+  if (s.population === "unknown" && s.safety.length) return { why:"Safety findings, but the text does not say they were seen in people", sentence:evidenceSentence(s.title, s.abs, new RegExp("\\b" + s.safety[0].replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i")) };
   return null;
 }
 // Automatic listedness: each detected event of a suspected valid case is looked up in the product label (FDA SPL through openFDA, cached 30 days; a stand-in for the EU SmPC section 4.8, which a reviewer still confirms).
@@ -7351,7 +7374,7 @@ async function apiCore(request, env, path) {
     const missedAlerts = (state.missedAlerts || []).filter(x => manager || state.watches.some(w => w.client === x.client && myPf.includes(w.portfolio))).map(x => ({ ...x, clientName:(state.clients || []).find(c => c.id === x.client)?.name || "" }));
     const visibleCases = (state.cases || []).filter(c => caseVisible(state, viewer, c));
     const byPmid = new Map(); for (const x of state.assignments) { if (!byPmid.has(x.pmid)) byPmid.set(x.pmid, []); byPmid.get(x.pmid).push(x); }
-    const assignments = state.assignments.filter(a => !a.archived && mayAccess(state, viewer, a)).map(a => ({ ...((byPmid.get(a.pmid) || []).length > 1 ? { others:sameArticleElsewhere(state, a, byPmid) } : {}), ...a, ird:irdOf(state, a), wdLeft:a.dueAt ? workingDaysBetween(day(), a.dueAt, timelines(state)) : null, ...(a.synchrony ? { synchrony:{ status:a.synchrony.status, mode:a.synchrony.mode, at:a.synchrony.at, issues:a.synchrony.issues, patients:a.synchrony.patients, created:a.synchrony.created, ai:a.synchrony.ai, shadowCount:a.synchrony.shadowCount, error:a.synchrony.error } } : {}), ...scoreArticle(state.articles[a.pmid], a.molecules), ...(!a.disposition ? { suggest:suggestDecision(state.articles[a.pmid], a.molecules), tag:screenTag(state.articles[a.pmid]) } : {}), client:clientIdFor(state, a), ...((a.molecules || []).length > 1 ? { countedUnder:primaryMolecule(a.molecules), overlap:overlapOf(state, clientIdFor(state, a)) } : {}) }));
+    const assignments = state.assignments.filter(a => !a.archived && mayAccess(state, viewer, a)).map(a => ({ ...((byPmid.get(a.pmid) || []).length > 1 ? { others:sameArticleElsewhere(state, a, byPmid) } : {}), ...a, ird:irdOf(state, a), wdLeft:a.dueAt ? workingDaysBetween(day(), a.dueAt, timelines(state)) : null, ...(a.synchrony ? { synchrony:{ status:a.synchrony.status, mode:a.synchrony.mode, at:a.synchrony.at, issues:a.synchrony.issues, patients:a.synchrony.patients, created:a.synchrony.created, ai:a.synchrony.ai, shadowCount:a.synchrony.shadowCount, error:a.synchrony.error } } : {}), ...scoreArticle(state.articles[a.pmid], a.molecules), ...(!a.disposition ? (sg => ({ suggest:sg, ...(sg ? {} : { manual:manualReview(state.articles[a.pmid], a.molecules, sg) || undefined }), tag:screenTag(state.articles[a.pmid]) }))(suggestDecision(state.articles[a.pmid], a.molecules)) : {}), client:clientIdFor(state, a), ...((a.molecules || []).length > 1 ? { countedUnder:primaryMolecule(a.molecules), overlap:overlapOf(state, clientIdFor(state, a)) } : {}) }));
     return json({ viewer, clients:(state.clients || []).map(c => ({ ...c, portal:c.portal ? { createdAt:c.portal.createdAt, expires:c.portal.expires, views:c.portal.views || 0, lastView:c.portal.lastView || "" } : undefined, molecules:state.watches.filter(w => w.client === c.id).map(w => ({ portfolio:w.portfolio, molecule:w.molecule || "", ...(w.overlap ? { overlap:w.overlap } : {}) })) })), library:manager ? libraryLayout(state) : (() => { const ok = new Set(state.assignments.filter(a => mayAccess(state, viewer, a)).map(a => a.pmid)); return libraryLayout(state).filter(e => ok.has(e.pmid)); })(),
       cases:await Promise.all(visibleCases.map(async c => { const a = localAssessment(c.data); return { ...c, evidenceReviewPending:caseEvidenceDelta(state, c).changes.length>0, canEdit:canEditCase(state, viewer, c), signature_intact:await signatureIntact("case", c, state.articles[c.pmid]), assessment:{ valid:a.validity.valid_icsr, missing:a.validity.missing, score:a.qc.score, ready:a.qc.ready_for_medical_review } }; })),
       routing, archivedArticles, missedAlerts, missedCheck:state.missedCheck || null, dictionaries:manager ? (state.dictionaries || {}) : {}, memberships:manager ? (state.memberships || []) : [], meddraInfo:state.meddra || null, stages:STAGE_LABEL, caseMeta:Object.fromEntries(visibleCases.map(c => [c.id, { timeline:caseTimeline(state, c), clinical:clinicalSummary(c), triage:triageFor(state, c), ird:caseIrd(state, c), stageDue:caseStageDue(state, c), wdLeft:(() => { const d = caseStageDue(state, c); return d ? workingDaysBetween(day(), d, timelines(state)) : null; })(), client:watchFor(state, c.portfolio, c.molecule || "")?.client || "" }])), assignmentStages:Object.fromEntries(state.assignments.filter(a => mayAccess(state, viewer, a)).map(a => [a.id, stageOf(a)])), caseFolders:state.caseFolders || [], standardTags:STANDARD_TAGS, archiveReasons:ARCHIVE_REASONS, deletedCases:manager ? (state.deletedCases || []).slice(-200) : [], viewerRoles:[...new Set([...(state.memberships || []).filter(m => m.email === viewer?.email).map(m => m.role), ...(state.profiles.find(p => p.email === viewer?.email && p.role === "reviewer" && !p.roles && legacyScreens(state, p)) ? ["screener"] : [])])],
@@ -12016,7 +12039,7 @@ function weekLabel(due,today){
 }
 function queueCard(i,today){
   const ageDays=Math.max(0,Math.round((Date.parse(today)-Date.parse(i.ird))/864e5)),act=i.kind==="case"?'<button type="button" class="btn sm" data-opencase="'+esc(i.id)+'">Open</button>':'<button type="button" class="btn sm" data-review="'+esc(i.id)+'">Open</button>';
-  const asg0=i.kind==="article"&&mqState.wf==="screening"?(data.assignments||[]).find(x=>x.id===i.id):null,sgHtml=(asg0&&asg0.tag?" "+tagHtml(asg0.tag,asg0.suggest):"")+(asg0&&asg0.suggest?" "+sgBadge(asg0.suggest):"")+(asg0&&asg0.others?" "+othersHtml(asg0.others):"");
+  const asg0=i.kind==="article"&&mqState.wf==="screening"?(data.assignments||[]).find(x=>x.id===i.id):null,sgHtml=(asg0&&asg0.tag?" "+tagHtml(asg0.tag,asg0.suggest):"")+(asg0&&asg0.suggest?" "+sgBadge(asg0.suggest):"")+(asg0&&asg0.manual?" "+mrBadge(asg0.manual):"")+(asg0&&asg0.others?" "+othersHtml(asg0.others):"");
   const fullArticle=i.workflow==="screening"||i.workflow==="qc"?fullArticleActions(data.articles?.[i.pmid],i.pmid):"";
   const pick=mqPickOn&&i.kind==="article"?'<input type="checkbox" class="mqpick" data-mqpick="'+esc(i.id)+'"'+(mqSel.has(i.id)?" checked":"")+' aria-label="Select">':"";
   return '<article class="acard mq'+(i.overdue?" r-red":i.daysLeft!==null&&i.daysLeft<=NEAR_DAYS?" r-amber":"")+(pick?" haspick":"")+'">'+pick+'<div class="ac-main"><div class="ac-meta" style="margin:0 0 6px">'+prioBadge(i.priority)+' <span class="agechip" title="Weeks since the IRD">In queue week '+(Math.floor(ageDays/7)+1)+'</span>'+sgHtml+' '+(i.also&&i.also.length?'<span class="badge blue" title="Also found by these searches. Screened once.">also '+esc(i.also.join(", "))+'</span> ':"")+(i.flags||[]).map(f=>'<span class="badge '+(f==="serious"||f==="returned"?"red":"blue")+'">'+({icsr:"Likely ICSR",serious:"Serious",returned:"Returned"})[f]+'</span>').join(" ")+'</div><div class="ac-title" style="-webkit-line-clamp:2">'+esc(i.title)+'</div><div class="ac-meta">'+esc(i.ref)+(i.clientName?' · '+esc(i.clientName):"")+(i.molecule?' · '+esc(i.molecule):"")+'</div>'+irdLine(i.ird,i.due,i.daysLeft,WF_NAME[i.workflow]+" due")+(i.override?'<div class="sub">Date set by a manager'+(i.override.reason?': '+esc(i.override.reason):"")+'</div>':"")+'</div><div class="ac-side"><div class="sub">'+dueText(i)+'</div>'+fullArticle+act+'</div></article>';
@@ -12033,6 +12056,8 @@ function tagHtml(t,sg,full){if(!t)return "";let h="";
   else if(sg&&sg.value==="potential_icsr")h+=' <span class="badge" title="The label check runs automatically in the background">SmPC check queued</span>';
   return h;}
 const sgBadge=sg=>sg?'<span class="badge '+(sg.value==="excluded"?"":sg.value==="potential_icsr"?"red":"amber")+' sgb" title="'+esc(sg.why)+' (suggestion: you decide)">Suggests: '+esc(SG_LABEL[sg.value]||sg.value)+(sg.reason?" · "+esc(sg.reason.split(" (")[0]):"")+'</span>':"";
+// Manual review: no suggestion, because it is unclear whether the evidence is about people. The reason and the sentence come with it; nothing to accept.
+const mrBadge=m=>m?'<span class="badge amber sgb" title="'+esc(m.why)+(m.sentence?' · '+esc(m.sentence):'')+'">Manual review</span>':"";
 // One-by-one screening with the keyboard. R reject, I potential ICSR, S safety (aggregate), F full text needed, A accept the suggestion,
 // arrows or J/K to move, O to open PubMed, Esc to close. Keys are ignored while typing in the comment box.
 // Abstracts are not in the page data (they are long). absOf returns the cached text; absLoad fetches the missing ones for the given PMIDs.
@@ -12089,6 +12114,7 @@ function fcDraw(){const d=$("fcdlg");if(!d)return;const L=fcState.list,a=L[fcSta
     '<div class="fcgrid"><div class="fcread">'+jump+'<div class="fcabs" id="fcabs">'+body+'</div></div>'+
     '<aside class="fcside" aria-label="Decision">'+
     (sg?'<div class="fcsg">'+sgBadge(sg)+' <span class="sub">'+esc(sg.why)+'</span> <button type="button" class="btn sm" data-fcact="accept">Accept suggestion <kbd>A</kbd></button></div>':"")+
+    (!sg&&a.manual?'<div class="fcsg" style="display:grid;gap:4px">'+mrBadge(a.manual)+'<span class="sub">'+esc(a.manual.why)+'</span>'+(a.manual.sentence?'<span class="sub">“'+esc(a.manual.sentence)+'”</span>':'')+'</div>':"")+
     (art.smpc&&art.smpc.checks&&art.smpc.checks.length?'<div class="fcsg" style="display:grid"><span style=\"font-weight:700;color:var(--fg)\">Label check (SmPC)</span>'+art.smpc.checks.slice(0,5).map(c=>'<span class="sub"><b>'+esc(c.term)+'</b>: '+esc(c.listedness==='listed'?'listed':c.listedness==='similar'?'similar wording':'not found')+(c.section?' · '+esc(c.section):'')+'</span>').join('')+'<span class="sub">'+esc(art.smpc.note||'')+'</span></div>':'')+
     (a.others&&a.others.length?'<div class="fcsg" style="background:color-mix(in srgb,var(--blue) 10%,var(--card))"><b>Same article for other clients:</b> '+a.others.map(x=>esc(x.client)+": <b>"+esc(x.decision)+"</b>"+(x.reason?" ("+esc(x.reason.split(" (")[0])+")":"")).join(" · ")+'</div>':"")+
     '<label class="sub" for="fcreason">Reason, if rejecting</label><select id="fcreason">'+reasonsFor(a.client).map(r=>'<option value="'+esc(r)+'"'+(r===reason?" selected":"")+'>'+esc(reasonLabel(a.client,r))+'</option>').join("")+'</select>'+
@@ -16663,7 +16689,7 @@ async function portalPage(request, env, path) {
   return new Response(page, { headers:{ ...headers, "Content-Type":"text/html; charset=utf-8", "Content-Security-Policy":"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" } });
 }
 export default {
-  pushNote, buildPdf, logoLockup, FAVICON, parseDmeWorkbook, parseEuActions, euActionsFor, nextPaderPeriod, paderDue, suggestDecision, readAlertEmail, alertTermList, searchSpec, scheduleSlots, primaryMolecule, overlapCounts, pdfToText, buildFullTextEvidence, autoAdvance, addWorkingDays, workingDaysBetween, workItems, timelines, dashboardFor, deskQueues, assessmentMatrix, formatAgreement, jobsBoard, evidenceKind, deadlineBasis, istStamp, extractInvestigations, extractClinical, zipFiles, stageOf, eventSeriousness, redactPhi, phiLeaks, prrStats, naranjoScore, whoUmcCategory, mergeDiscovered, buildUnits, segmentPatients, rolesIn, mayAccess, buildNarrative, validateE2b, assessMinimumCriteria, duplicateSignals, diffCaseData, execute, libraryLayout, maskPii, parsePmidList, captureFromPreprint, captureFromWiley, captureFromElsevier, captureFromCore, captureFromRxiv, applyDetection, seriesSummary, robustHikes, ciomsPdf, fhirBundle, lineListing, e2bBatch, caseNarrativeText, normalizeCase, readXlsx, parseImeWorkbook, audit, verifyAuditChain, auditAnchor,
+  pushNote, manualReview, buildPdf, logoLockup, FAVICON, parseDmeWorkbook, parseEuActions, euActionsFor, nextPaderPeriod, paderDue, suggestDecision, readAlertEmail, alertTermList, searchSpec, scheduleSlots, primaryMolecule, overlapCounts, pdfToText, buildFullTextEvidence, autoAdvance, addWorkingDays, workingDaysBetween, workItems, timelines, dashboardFor, deskQueues, assessmentMatrix, formatAgreement, jobsBoard, evidenceKind, deadlineBasis, istStamp, extractInvestigations, extractClinical, zipFiles, stageOf, eventSeriousness, redactPhi, phiLeaks, prrStats, naranjoScore, whoUmcCategory, mergeDiscovered, buildUnits, segmentPatients, rolesIn, mayAccess, buildNarrative, validateE2b, assessMinimumCriteria, duplicateSignals, diffCaseData, execute, libraryLayout, maskPii, parsePmidList, captureFromPreprint, captureFromWiley, captureFromElsevier, captureFromCore, captureFromRxiv, applyDetection, seriesSummary, robustHikes, ciomsPdf, fhirBundle, lineListing, e2bBatch, caseNarrativeText, normalizeCase, readXlsx, parseImeWorkbook, audit, verifyAuditChain, auditAnchor,
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
     if (path === "/mcp" && request.method === "POST") return mcp(request,env);
