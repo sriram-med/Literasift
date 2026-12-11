@@ -25,7 +25,7 @@ export function fakeNcbi(records, options = {}) {
     }
     if (op === "esummary.fcgi") {
       const result = { uids: [] };
-      for (const id of (u.searchParams.get("id") || "").split(",")) { const r = records.find(x => x.pmid === id); if (r && !dropSummary.has(id)) result[id] = { title: noTitle.has(id) ? "" : r.title || "Case " + id, fulljournalname: "J Test", pubdate: r.date, articleids: [{ idtype: "doi", value: "10.1234/" + id }], pubtype: [] }; }
+      for (const id of (u.searchParams.get("id") || "").split(",")) { const r = records.find(x => x.pmid === id); if (r && !dropSummary.has(id)) result[id] = { title: noTitle.has(id) ? "" : r.title || "Case " + id, fulljournalname: "J Test", pubdate: r.date, history: [{ pubstatus: "entrez", date: r.date.replaceAll("-", "/") + " 00:00" }], sortpubdate: (r.pub || r.date).replaceAll("-", "/") + " 00:00", articleids: [{ idtype: "doi", value: "10.1234/" + id }], pubtype: [] }; }
       return new Response(JSON.stringify({ result }), { status: 200 });
     }
     if (op === "efetch.fcgi") {

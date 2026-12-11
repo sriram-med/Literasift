@@ -1,3 +1,6 @@
+import { placeboAdjusted, fetchInteractionText, interactionMentions } from "./modules/medical-context.js";
+import { FLAGS, flagOn, flagList } from "./modules/flags.js";
+import { esummaryDates, completenessRows, completenessTotals, completenessCsv } from "./modules/completeness.js";
 const KEY = "bench.json";
 const blank = () => ({ profiles: [], watches: [], articles: {}, assignments: [], runs: [], cases: [] });
 const day = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
@@ -456,7 +459,7 @@ async function importPmidList(env, list, portfolio, molecule, windowTo = "", cli
       state.assignments.push(item); placedIds.push(id);
     }
     // The batch lists only what is new to this client: an article it already held keeps its place in its folder instead of appearing again under today's range.
-    const made = { id:crypto.randomUUID(), source:"PubMed", portfolio, molecule, from:today, to:today, count:placedIds.length, ids:placedIds, requested:list.length, newCount:newIds.length, heldCount:heldIds.length, time:new Date().toISOString(), query:"PMID list (" + list.length + " requested)", status:"Imported" };
+    const made = { id:crypto.randomUUID(), source:"PubMed", portfolio, molecule, from:today, to:today, count:placedIds.length, ids:placedIds, requested:list.length, newCount:newIds.length, heldCount:heldIds.length, time:new Date().toISOString(), mode:"pmids", query:"PMID list (" + list.length + " requested)", status:"Imported" };
     for (const id of newIds) if (state.articles[id] && !state.articles[id].firstRunId) { state.articles[id].firstRunId = made.id; state.articles[id].firstSeenAt = made.time; }
     state.runs.unshift(made);
     return made;
@@ -574,7 +577,7 @@ async function fetchCitations(env, ids) {
       if (!citation.title) citation.title = title;
       found.push(id);
       articles[id] = { id, source:"PubMed", title:citation.title, journal:citation.fulljournalname, date:citation.pubdate, doi:citation.articleids?.find(a => a.idtype === "doi")?.value || "", pmcid:citation.articleids?.find(a => a.idtype === "pmc")?.value || "",
-        pubmedRetracted:(citation.pubtype || []).includes("Retracted Publication"), url:"https://pubmed.ncbi.nlm.nih.gov/" + id + "/" };
+        pubmedRetracted:(citation.pubtype || []).includes("Retracted Publication"), url:"https://pubmed.ncbi.nlm.nih.gov/" + id + "/", ...esummaryDates(citation) };
     }
     const raw = {};
     const details0 = found.length ? await withRetry(env, () => fetchPubmedDetails(env, found, raw)).catch(error => ({ __error:error.message })) : {};
@@ -775,6 +778,39 @@ async function completeRun(env, runId, { total = null, rounds = 6 } = {}) {
   }
   return run;
 }
+// Continuous surveillance (feature flag "continuous_surveillance", enterprise release E1). Every 15 minutes each molecule's saved search is run for the
+// last three days of articles added to PubMed, and articles not held yet are imported at once. Nothing is recorded as a pull run, so discovery never
+// counts as coverage: the scheduled pull still searches its whole window and reconciles it independently (articles already held are not duplicated).
+const CONTINUOUS_EVERY_MS = 15 * 60000;
+function continuousDue(state, now = Date.now()) {
+  if (!flagOn(state, "continuous_surveillance") || state.settings?.autoPull === false) return [];
+  const last = state.continuous || {}, paused = w => (state.clients || []).find(c => c.id === w.client)?.autoPull === false;
+  return state.watches.filter(w => w.molecule && w.auto !== false && !paused(w) && now - Date.parse(last[watchKey(w)]?.at || 0) >= CONTINUOUS_EVERY_MS)
+    .sort((a, b) => String(last[watchKey(a)]?.at || "").localeCompare(String(last[watchKey(b)]?.at || "")));
+}
+async function continuousPass(env, { limit = 10 } = {}) {
+  const { state } = await load(env), due = continuousDue(state).slice(0, limit), cfg = withSettings(env, state), today = day(), out = [];
+  for (const w of due) {
+    const k = watchKey(w), at = new Date().toISOString();
+    try {
+      const rng = pullRange(state, w), from = [addDays(today, -2), rng.from].filter(isDate).sort().pop(), to = rng.until && rng.until < today ? rng.until : today;
+      if (from > to) { out.push({ k, w, at, found:0, added:0, skipped:true }); continue; }
+      const spec = searchSpec(state, w, {}), term = searchTerm(spec.query, from, to, queryFieldFor(state, w));
+      const { esearchresult: r } = await withRetry(cfg, () => pubmed(cfg, "esearch", { term, retmode:"json", retmax:"10000" }));
+      if (spec.mode === "pubmed" && looseNames(spec, warnList(r)).length) { out.push({ k, w, at, found:0, added:0, error:looseError(looseNames(spec, warnList(r))).slice(0, 200) }); continue; }
+      const cur = (await load(env)).state, held = new Set(cur.assignments.filter(a => samePf(w, a.portfolio) && (a.molecules || []).includes(w.molecule) && cur.articles[a.pmid]).map(a => a.pmid));
+      const fresh = uniq((r?.idlist || []).map(String)).filter(id => /^\d+$/.test(id) && !held.has(id)).slice(0, 500);
+      let added = 0; if (fresh.length) { const got = await importPmidList(env, fresh.map(pmid => ({ pmid })), w.portfolio, w.molecule, "", w.client || ""); added = got.added.length; }
+      out.push({ k, w, at, found:fresh.length, added, from, to });
+    } catch (error) { out.push({ k, w, at, found:0, added:0, error:String(error.message || error).slice(0, 200) }); }
+  }
+  if (out.length) await write(env, data => {
+    data.continuous ||= {}; for (const x of out) data.continuous[x.k] = { at:x.at, found:x.found, added:x.added, ...(x.error ? { error:x.error } : {}) };
+    const keep = new Set(data.watches.map(watchKey)); for (const k of Object.keys(data.continuous)) if (!keep.has(k)) delete data.continuous[k];
+    data.continuousLog = [{ at:new Date().toISOString(), checked:out.length, added:out.reduce((n, x) => n + x.added, 0), errors:out.filter(x => x.error).length, molecules:out.filter(x => x.added).map(x => ({ client:x.w.portfolio, molecule:x.w.molecule, added:x.added })).slice(0, 20) }, ...(data.continuousLog || [])].slice(0, 50);
+  });
+  return { checked:out.length, added:out.reduce((n, x) => n + x.added, 0), errors:out.filter(x => x.error).map(x => ({ portfolio:x.w.portfolio, molecule:x.w.molecule, error:x.error })), remaining:Math.max(0, continuousDue((await load(env)).state).length) };
+}
 async function runImport(env, runId, budget = 12, { respectBackoff = false } = {}) {
   env = withSettings(env, (await load(env)).state);
   const tried = new Map(), lanes = Math.max(1, Math.min(6, Number(env.IMPORT_LANES ?? 1)));
@@ -852,6 +888,9 @@ function ledgerFor(state, watch, field = AUTO_FIELD) {
     // by the same date basis (or "any date", which covers both), with exactly the molecule's own search for that day, and only where it found everything.
     // It fills days no automatic pull has tried; a day an automatic pull failed on stays visible until it is retried.
     if (r.portfolio !== watch.portfolio || (r.molecule || "") !== (watch.molecule || "")) continue;
+    // A PMID-list import (late-arrival sweep, alert e-mail, continuous discovery) fetched named articles, not a searched date range: it never counts as coverage.
+    // Older records have no mode, so they are recognised by their query text.
+    if (r.mode === "pmids" || /^PMID list \(/.test(r.query || "")) continue;
     if (r.mode && r.mode !== "monitor") { if ((r.dateField || "crdt") === field || r.dateField === "any") manual.push(r); continue; }
     if ((r.dateField || "crdt") !== field) continue;
     const wins = r.windows?.length ? r.windows : [{ from:r.from, to:r.to, state:r.status === "Imported" ? "reconciled" : "failed", attempts:0, error:r.error || "" }];
@@ -7893,7 +7932,7 @@ async function apiCore(request, env, path) {
       cases:await Promise.all(visibleCases.map(async c => { const a = localAssessment(c.data); return { ...c, evidenceReviewPending:caseEvidenceDelta(state, c).changes.length>0, canEdit:canEditCase(state, viewer, c), signature_intact:await signatureIntact("case", c, state.articles[c.pmid]), assessment:{ valid:a.validity.valid_icsr, missing:a.validity.missing, score:a.qc.score, ready:a.qc.ready_for_medical_review } }; })),
       routing, archivedArticles, missedAlerts, missedCheck:state.missedCheck || null, dictionaries:manager ? (state.dictionaries || {}) : {}, memberships:manager ? (state.memberships || []) : [], meddraInfo:state.meddra || null, stages:STAGE_LABEL, caseMeta:Object.fromEntries(visibleCases.map(c => [c.id, { timeline:caseTimeline(state, c), clinical:clinicalSummary(c), triage:triageFor(state, c), ird:caseIrd(state, c), stageDue:caseStageDue(state, c), wdLeft:(() => { const d = caseStageDue(state, c); return d ? workingDaysBetween(day(), d, timelines(state)) : null; })(), client:watchFor(state, c.portfolio, c.molecule || "")?.client || "" }])), assignmentStages:Object.fromEntries(state.assignments.filter(a => mayAccess(state, viewer, a)).map(a => [a.id, stageOf(a)])), caseFolders:state.caseFolders || [], standardTags:STANDARD_TAGS, archiveReasons:ARCHIVE_REASONS, deletedCases:manager ? (state.deletedCases || []).slice(-200) : [], viewerRoles:[...new Set([...(state.memberships || []).filter(m => m.email === viewer?.email).map(m => m.role), ...(state.profiles.find(p => p.email === viewer?.email && p.role === "reviewer" && !p.roles && legacyScreens(state, p)) ? ["screener"] : [])])],
       notify:(() => { const mine = (state.notifications || []).filter(n => n.to === email); return { unread:mine.filter(n => !n.read).length, items:mine.slice(-20).reverse() }; })(), monitoring:monitoringCounts(state, viewer), caseQc:{ codes:CASE_QC_CODES, checklist:DEFAULT_QC_CHECKLIST, mrChecklist:DEFAULT_MR_CHECKLIST },
-      series:seriesSummary(visibleCases.filter(c => !c.archived)), config:{ pullWeek:weekMode(state), defaultSchedule:scheduleOf(state.settings?.defaultSchedule), syncAiAuthorizedText:manager && state.settings?.syncAiAuthorizedText === true, timelines:timelines(state), myPortfolios:myPf, syncAutoScreen:state.settings?.syncAutoScreen !== false, syncActivePortfolios:state.settings?.syncActivePortfolios || [], syncMode:syncMode(state), syncAiPortfolios:manager ? (state.settings?.syncAiPortfolios || []) : [], automation:{ submit:state.settings?.automation?.submit !== false, auto:state.settings?.automation?.auto !== false, smpc:state.settings?.automation?.smpc !== false, ai:state.settings?.automation?.ai === true }, ai:(() => { const c = aiConfig(env, state); return { available:c.enabled && c.hasKey && c.monthlyTokens > 0, paused:c.paused, ...(manager ? { enabled:state.settings?.ai?.enabled === true, model:c.model, monthlyTokens:c.monthlyTokens, perCaseTokens:c.perCaseTokens, hasKey:c.hasKey, keySource:c.keySource, used:aiUsed(state), month:aiMonth() } : {}) }; })(), retrievalKeys:{ core:Boolean(env.CORE_API_KEY || state.settings?.coreApiKey), springer:Boolean(env.SPRINGER_API_KEY || state.settings?.springerApiKey), wiley:Boolean(env.WILEY_TDM_TOKEN || state.settings?.wileyTdmToken), elsevier:Boolean(env.ELSEVIER_API_KEY || state.settings?.elsevierApiKey), elsevierInst:Boolean(env.ELSEVIER_INSTTOKEN || state.settings?.elsevierInsttoken) }, sender:{ org:state.settings?.senderOrg || "", name:state.settings?.senderName || "", email:state.settings?.senderEmail || "", phone:state.settings?.senderPhone || "", country:state.settings?.senderCountry || "", type:state.settings?.senderType || "" }, whoUmc:WHO_UMC, ageGroups:AGE_GROUPS, proxyPrefix:state.settings?.proxyPrefix || "", autoIcsr:state.settings?.autoIcsr !== false, qcAllExcluded:state.settings?.qcAllExcluded !== false, irdWeekday:irdWeekday(state), countDefault:["publication", "any"].includes(state.settings?.countDefault) ? state.settings.countDefault : "alerts", qcCodes:QC_CODES, overlapDefault:state.settings?.overlapDefault === "once" ? "once" : "each", autoArchiveRejected:state.settings?.autoArchiveRejected !== false, autoAssignCases:state.settings?.autoAssignCases !== false, e2b:{ sender:state.settings?.senderId || "", receiver:state.settings?.receiverId || "" }, esign:{ approvers:state.settings?.esignApprovers || "manager", fourEyes:state.settings?.esignFourEyes === true, reauth:Boolean(env.HOST_ACCOUNTS) }, ime:await loadIme(env).then(v => v?.info?.count ? { loaded:true, ...v.info } : { loaded:false }), imePromotions:manager ? state.settings?.imePromotions || [] : [], ma:state.settings?.marketAuth || [], countries:COUNTRIES.map(c => c[0]), caseStatuses, pvNexus:{ url:manager ? state.settings?.pvNexusUrl || "" : "", urlFromEnv:Boolean(env.PV_NEXUS_URL), tokenSet:Boolean(env.PV_NEXUS_TOKEN || state.settings?.pvNexusToken), configured:Boolean(env.PV_NEXUS_URL || state.settings?.pvNexusUrl) }, ncbi:{ email:state.settings?.ncbiEmail || "", emailFromEnv:Boolean(env.NCBI_EMAIL), keySet:Boolean(env.NCBI_API_KEY || state.settings?.ncbiApiKey), keyFromEnv:Boolean(env.NCBI_API_KEY) }, sources:sourceRegistry, libraryPath:env.LIBRARY_PATH || "", storeRestricted:state.settings?.storeRestricted !== false, grobid:Boolean(env.GROBID_URL), docxIntake:Boolean(env.DOCX_TEXT_FN), terms:safetyTerms, accounts:Boolean(env.HOST_ACCOUNTS), screenshots:Boolean(env.SCREENSHOT_FN || (env.SCREENSHOT_ENDPOINT && env.SCREENSHOT_TOKEN)), unpaywall:Boolean(env.UNPAYWALL_EMAIL || state.settings?.unpaywallEmail), unpaywallFromEnv:Boolean(env.UNPAYWALL_EMAIL),
+      series:seriesSummary(visibleCases.filter(c => !c.archived)), config:{ flags:Object.fromEntries(flagList(state).map(f => [f.id, f.on])), pullWeek:weekMode(state), defaultSchedule:scheduleOf(state.settings?.defaultSchedule), syncAiAuthorizedText:manager && state.settings?.syncAiAuthorizedText === true, timelines:timelines(state), myPortfolios:myPf, syncAutoScreen:state.settings?.syncAutoScreen !== false, syncActivePortfolios:state.settings?.syncActivePortfolios || [], syncMode:syncMode(state), syncAiPortfolios:manager ? (state.settings?.syncAiPortfolios || []) : [], automation:{ submit:state.settings?.automation?.submit !== false, auto:state.settings?.automation?.auto !== false, smpc:state.settings?.automation?.smpc !== false, ai:state.settings?.automation?.ai === true }, ai:(() => { const c = aiConfig(env, state); return { available:c.enabled && c.hasKey && c.monthlyTokens > 0, paused:c.paused, ...(manager ? { enabled:state.settings?.ai?.enabled === true, model:c.model, monthlyTokens:c.monthlyTokens, perCaseTokens:c.perCaseTokens, hasKey:c.hasKey, keySource:c.keySource, used:aiUsed(state), month:aiMonth() } : {}) }; })(), retrievalKeys:{ core:Boolean(env.CORE_API_KEY || state.settings?.coreApiKey), springer:Boolean(env.SPRINGER_API_KEY || state.settings?.springerApiKey), wiley:Boolean(env.WILEY_TDM_TOKEN || state.settings?.wileyTdmToken), elsevier:Boolean(env.ELSEVIER_API_KEY || state.settings?.elsevierApiKey), elsevierInst:Boolean(env.ELSEVIER_INSTTOKEN || state.settings?.elsevierInsttoken) }, sender:{ org:state.settings?.senderOrg || "", name:state.settings?.senderName || "", email:state.settings?.senderEmail || "", phone:state.settings?.senderPhone || "", country:state.settings?.senderCountry || "", type:state.settings?.senderType || "" }, whoUmc:WHO_UMC, ageGroups:AGE_GROUPS, proxyPrefix:state.settings?.proxyPrefix || "", autoIcsr:state.settings?.autoIcsr !== false, qcAllExcluded:state.settings?.qcAllExcluded !== false, irdWeekday:irdWeekday(state), countDefault:["publication", "any"].includes(state.settings?.countDefault) ? state.settings.countDefault : "alerts", qcCodes:QC_CODES, overlapDefault:state.settings?.overlapDefault === "once" ? "once" : "each", autoArchiveRejected:state.settings?.autoArchiveRejected !== false, autoAssignCases:state.settings?.autoAssignCases !== false, e2b:{ sender:state.settings?.senderId || "", receiver:state.settings?.receiverId || "" }, esign:{ approvers:state.settings?.esignApprovers || "manager", fourEyes:state.settings?.esignFourEyes === true, reauth:Boolean(env.HOST_ACCOUNTS) }, ime:await loadIme(env).then(v => v?.info?.count ? { loaded:true, ...v.info } : { loaded:false }), imePromotions:manager ? state.settings?.imePromotions || [] : [], ma:state.settings?.marketAuth || [], countries:COUNTRIES.map(c => c[0]), caseStatuses, pvNexus:{ url:manager ? state.settings?.pvNexusUrl || "" : "", urlFromEnv:Boolean(env.PV_NEXUS_URL), tokenSet:Boolean(env.PV_NEXUS_TOKEN || state.settings?.pvNexusToken), configured:Boolean(env.PV_NEXUS_URL || state.settings?.pvNexusUrl) }, ncbi:{ email:state.settings?.ncbiEmail || "", emailFromEnv:Boolean(env.NCBI_EMAIL), keySet:Boolean(env.NCBI_API_KEY || state.settings?.ncbiApiKey), keyFromEnv:Boolean(env.NCBI_API_KEY) }, sources:sourceRegistry, libraryPath:env.LIBRARY_PATH || "", storeRestricted:state.settings?.storeRestricted !== false, grobid:Boolean(env.GROBID_URL), docxIntake:Boolean(env.DOCX_TEXT_FN), terms:safetyTerms, accounts:Boolean(env.HOST_ACCOUNTS), screenshots:Boolean(env.SCREENSHOT_FN || (env.SCREENSHOT_ENDPOINT && env.SCREENSHOT_TOKEN)), unpaywall:Boolean(env.UNPAYWALL_EMAIL || state.settings?.unpaywallEmail), unpaywallFromEnv:Boolean(env.UNPAYWALL_EMAIL),
       unpaywallEmail:manager ? state.settings?.unpaywallEmail || "" : "" },
       profiles:manager ? state.profiles : [viewer], people:state.profiles.filter(p => p.active).map(p => ({ email:p.email, name:p.name, role:p.role, active:true })), clientAdmin:manager || viewer.canManageClients === true, watches:manager ? state.watches : (viewer.canManageClients === true ? state.watches : state.watches.filter(w => myPf.includes(w.portfolio))).map(w => ({ portfolio:w.portfolio, molecule:w.molecule || "", client:w.client || "" })),
       runs:manager ? state.runs : [], assignments,
@@ -9837,6 +9876,52 @@ async function apiCore(request, env, path) {
     await audit(env, { by:email, action:"drugkb.sync", target:mode, detail:{ pulled:done.length, remaining:Math.max(0, todo.length - done.length), failed:failed.slice(0, 5).join("; ") } });
     return json({ ok:true, mode, pulled:done.length, remaining:Math.max(0, todo.length - done.length), failed });
   }
+  if (path === "/api/surveillance-completeness" && viewer) {
+    // Surveillance completeness and indexing delay (enterprise E2): read-only, built from stored runs and articles; no PubMed call.
+    if (!flagOn(state, "completeness_report")) return json({ error:"This feature is switched off in Settings (feature flags)." }, 403);
+    if (viewer.role !== "manager" && viewer.canManageClients !== true) return json({ error:"The completeness report is for managers." }, 403);
+    const days = Math.min(365, Math.max(7, Math.round(Number(body.days) || 30))), to = day(), from = addDays(to, -(days - 1)), through = pullThrough(state);
+    const cid = typeof body.client === "string" && body.client ? body.client : "";
+    const watches = state.watches.filter(w => w.molecule && (!cid || (w.client || "") === cid));
+    const cname = w => (state.clients || []).find(c => c.id === (w.client || ""))?.name || "No client";
+    const rows = completenessRows(state, watches, { from, to, clientName:cname,
+      outstanding:w => missedWindows(state, w, through, fieldFor(state, w)).filter(m => ["missing", "failed", "partial"].includes(m.state)).length });
+    rows.sort((a, b) => (b.missedByScheduled - a.missedByScheduled) || (b.outstanding - a.outstanding) || a.client.localeCompare(b.client) || a.molecule.localeCompare(b.molecule));
+    if (body.csv === true) return new Response("\ufeff" + completenessCsv(rows, { from, to }), { headers:{ "Content-Type":"text/csv; charset=utf-8", "Cache-Control":"private, no-store", "Content-Disposition":'attachment; filename="literasift-completeness-' + to + '.csv"' } });
+    return json({ from, to, days, through, totals:completenessTotals(rows), rows });
+  }
+  if ((path === "/api/placebo-adjusted" && !flagOn(state, "placebo_context")) || (path === "/api/interaction-check" && !flagOn(state, "interaction_check"))) return json({ error:"This feature is switched off in Settings (feature flags)." }, 403);
+  if (path === "/api/feature-flags" && viewer) {
+    if (body.id !== undefined) {
+      if (viewer.role !== "manager") return json({ error:"Only a manager can change feature flags." }, 403);
+      const id = String(body.id), on = body.on === true; if (!FLAGS.some(f => f.id === id)) return json({ error:"Unknown feature flag." }, 400);
+      await write(env, data => { data.settings ||= {}; data.settings.flags ||= {}; data.settings.flags[id] = on; });
+      await audit(env, { by:email, action:"flag.set", target:id, detail:{ on } });
+      return json({ flags:flagList((await load(env)).state) });
+    }
+    return json({ flags:flagList(state) });
+  }
+  if (path === "/api/placebo-adjusted" && viewer) {
+    const drug = String(body.drug || "").trim().slice(0, 100), event = String(body.event || "").trim().slice(0, 120);
+    if (drug.length < 2 || event.length < 2) return json({ error:"Enter a drug and an event." }, 400);
+    const kb = await loadKb(env).catch(() => null), hit = kb ? kbLookup(kb, drug) : null;
+    const names = [...new Set([hit?.name || drug, drug, ...((hit && hit.brands) || [])].map(String))].slice(0, 12);
+    try { return json(await placeboAdjusted(env, names, event)); } catch (error) { return json({ error:"ClinicalTrials.gov could not be reached: " + String(error.message || error).slice(0, 160) }, 502); }
+  }
+  if (path === "/api/interaction-check" && viewer) {
+    const drugs = [...new Set((Array.isArray(body.drugs) ? body.drugs : []).map(x => String(x || "").trim().slice(0, 100)).filter(x => x.length >= 3))].slice(0, 8);
+    if (drugs.length < 2) return json({ error:"A case needs at least two drugs to check interactions." }, 400);
+    const labels = {}; const errors = [];
+    await Promise.all(drugs.map(async d => { try { labels[d] = await fetchInteractionText(env, d); } catch (e) { errors.push(d + ": " + String(e.message || e).slice(0, 120)); } }));
+    const pairs = [];
+    for (let i = 0; i < drugs.length; i++) for (let j = i + 1; j < drugs.length; j++) {
+      const a = drugs[i], b = drugs[j], ab = labels[a] ? interactionMentions(labels[a], [b]) : [], ba = labels[b] ? interactionMentions(labels[b], [a]) : [];
+      pairs.push({ a, b, known:ab.length + ba.length > 0, mentions:[...ab.map(m => ({ ...m, label:a })), ...ba.map(m => ({ ...m, label:b }))].slice(0, 6) });
+    }
+    pairs.sort((x, y) => Number(y.known) - Number(x.known));
+    return json({ drugs, pairs, labels:Object.fromEntries(Object.entries(labels).map(([k, v]) => [k, { found:v.found, setId:v.setId, effective:v.effective }])), errors, asOf:day(),
+      note:"From the FDA labels (openFDA): a pair is shown as known when one drug's interaction, contraindication or warning section names the other. Not finding it does not mean the drugs do not interact." });
+  }
   if (["/api/discover", "/api/discover-export", "/api/faers-context"].includes(path) && viewer) {
     const cfg = withSettings(env, state);
     if (path === "/api/discover-export") {
@@ -10771,7 +10856,7 @@ async function apiCore(request, env, path) {
     const recent = (state.runs || []).filter(r => !mine || mine.has(r.portfolio)).slice(0, 400).sort((a, b) => String(b.time).localeCompare(String(a.time))).slice(0, 60).map(r => { const cid = watchClient.get(r.portfolio + "|" + (r.molecule || "")) || "";
       return { id:r.id, time:r.time || "", client:((state.clients || []).find(c => c.id === cid) || {}).name || "No client", molecule:r.molecule || r.portfolio, mode:r.mode === "monitor" || !r.mode ? "automatic" : "manual", from:r.from, to:r.to, articles:(r.ids || []).length, status:r.coverage === "running" ? (busy ? "running" : "stopped") : r.status === "Failed" ? "failed" : r.coverage === "partial" ? "partial" : "done", error:String(r.error || "").slice(0, 160) }; });
     const sumOf = k => clients.reduce((n, c) => n + c[k], 0);
-    return json({ at:new Date().toISOString(), scheduler:{ lastBeatAt:h.lastBeatAt || null, lastFinishedAt:h.lastFinishedAt || null, running:schedLive(h) || scheduledBg.running, lastError:h.lastError || "", autoPull:state.settings?.autoPull !== false, lastCheckAt:probeLog.at || null, checkDue:probeLog.due.length, weekMode:weekMode(state), pulls:(h.pulls || []).slice(0, 12) }, through,
+    return json({ at:new Date().toISOString(), continuous:{ on:flagOn(state, "continuous_surveillance"), everyMinutes:15, last:(state.continuousLog || [])[0] || null, due:continuousDue(state).length, addedToday:(state.continuousLog || []).filter(x => String(x.at).slice(0, 10) === day()).reduce((n, x) => n + (x.added || 0), 0) }, scheduler:{ lastBeatAt:h.lastBeatAt || null, lastFinishedAt:h.lastFinishedAt || null, running:schedLive(h) || scheduledBg.running, lastError:h.lastError || "", autoPull:state.settings?.autoPull !== false, lastCheckAt:probeLog.at || null, checkDue:probeLog.due.length, weekMode:weekMode(state), pulls:(h.pulls || []).slice(0, 12) }, through,
       totals:{ clients:clients.length, molecules:sumOf("molecules"), done:sumOf("done"), pending:sumOf("pending"), running:sumOf("running"), failed:sumOf("failed"), off:sumOf("off"), pulled:sumOf("pulled"), added:sumOf("added") }, clients, recent });
   }
   if ((path === "/api/scheduler-status" || path === "/api/missed-retry") && viewer) {
@@ -11049,9 +11134,11 @@ async function apiCore(request, env, path) {
         const slotDay = String(last || "").slice(0, 10), thr = pullThrough(state);
         if (slotDay && state.watches.some(w => w.molecule && w.auto !== false && (w.client || "") === cid && !autoWaiting(state, w) && missedWindows(state, w, thr, fieldFor(state, w)).some(m => m.state === "missing" && m.from < slotDay))) due.push(cid || "none"); }
       const retry = (state.runs || []).some(r => r.windows?.some(w => w.state === "pending" || windowRetryable(w, { ignoreBackoff:false })));
-      Object.assign(probeLog, { at:new Date().toISOString(), due, retry });
-      return json({ due, retry });
+      const continuous = continuousDue(state).length;
+      Object.assign(probeLog, { at:new Date().toISOString(), due, retry, continuous });
+      return json({ due, retry, continuous });
     }
+    if (body.continuous === true && (manager || service)) return json({ results:[], remaining:0, continuous:await continuousPass(env) });
     if (body.background === true && manager) {
       // "Pull now": started here and answered at once; the pull goes on in the background, in batches, until nothing is left. Its progress shows in Pulling now and Background tasks.
       if (scheduledBg.running && Date.now() - scheduledBg.since < 2 * 3600000) return json({ started:false, running:true, note:"A pull is already running. It is shown in Background tasks." });
@@ -13343,7 +13430,7 @@ async function loadReview(){
   const meta=(data.caseMeta||{})[curCase.id]||{};
   h+='<div class="card" style="padding:10px;margin-bottom:10px"><b>Where it is</b> '+stageBadge(caseStage(curCase))+' <span class="sub">'+esc(((data.profiles||[]).find(p=>p.email===curCase.assignee)||{}).name||curCase.assignee||"nobody")+'</span><div style="margin-top:6px">'+(meta.timeline?'<b>'+esc(meta.timeline.category)+'</b><div style="margin-top:4px">'+clockHtml(curCase)+'</div>':"")+'</div><div style="margin-top:8px">'+clinHtml(curCase)+'</div>'+(kbCard?'<div style="margin-top:8px">'+kbCard+'</div>':"")+'</div>';
   h+='<div class="card" style="padding:10px;margin-bottom:10px"><b>Triage, causality, signal context and privacy</b><div style="margin:6px 0">'+triageBadge(curCase)+'</div>'+crossLinks(data.articles[curCase.pmid]||{id:curCase.pmid})+
-    '<div class="sub">Per event: Naranjo and WHO-UMC calculators (nothing changes until you apply a result), and FAERS reporting context from openFDA (a screening aid, not causality).</div>'+d.events.map((e,i)=>'<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:6px"><b>'+esc((e.verbatim&&e.verbatim.value)||"event "+(i+1))+'</b><button type="button" class="btn outline sm" data-p8="cause|'+i+'">Causality…</button><button type="button" class="btn outline sm" data-p8="faers|'+i+'">FAERS context</button>'+((e.causality_suggestions||[]).some(x=>x.state==="machine_suggestion")?badge("machine suggestion on file","amber"):"")+(e.naranjo?badge("Naranjo "+e.naranjo.score+" "+e.naranjo.category,"blue"):"")+'</div>').join("")+'<div id="faersres" style="margin-top:8px"></div><div style="margin-top:10px"><button type="button" class="btn outline sm" data-p8="phi">Scan for patient-identifying data</button></div><div id="phires" style="margin-top:6px"></div></div>';
+    '<div class="sub">Per event: Naranjo and WHO-UMC calculators (nothing changes until you apply a result), FAERS reporting context from openFDA, and the placebo-adjusted frequency from placebo-controlled trials (screening aids, not causality). Interactions are checked against the FDA labels.</div>'+d.events.map((e,i)=>'<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:6px"><b>'+esc((e.verbatim&&e.verbatim.value)||"event "+(i+1))+'</b><button type="button" class="btn outline sm" data-p8="cause|'+i+'">Causality…</button><button type="button" class="btn outline sm" data-p8="faers|'+i+'">FAERS context</button>'+(flagOnC("placebo_context")?'<button type="button" class="btn outline sm" data-p8="placebo|'+i+'">Placebo-adjusted</button>':'')+''+((e.causality_suggestions||[]).some(x=>x.state==="machine_suggestion")?badge("machine suggestion on file","amber"):"")+(e.naranjo?badge("Naranjo "+e.naranjo.score+" "+e.naranjo.category,"blue"):"")+'</div>').join("")+'<div id="faersres" style="margin-top:8px"></div><div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">'+(flagOnC("interaction_check")?'<button type="button" class="btn outline sm" data-p8="ddi">Check drug interactions</button>':'')+'<button type="button" class="btn outline sm" data-p8="phi">Scan for patient-identifying data</button></div><div id="ddires" style="margin-top:8px"></div><div id="phires" style="margin-top:6px"></div></div>';
   h+='<div class="card" style="padding:10px;margin-bottom:10px"><b>Tags</b> <span class="sub">Labels for seriousness criteria and listedness. They also drive the Serious, Non-serious, Listed and Unlisted filters. Each change is recorded with your name.</span><div style="margin:6px 0">'+((curCase.tags||[]).length?curCase.tags.map(t=>'<span class="badge" title="added by '+esc(t.by)+'">'+esc(t.tag)+' <a href="#" data-p5="cuntag|'+esc(t.tag)+'" aria-label="Remove tag" style="text-decoration:none">x</a></span>').join(" "):'<span class="sub">No tags yet.</span>')+'</div><div style="display:flex;gap:6px;flex-wrap:wrap"><select id="ct_tag" aria-label="Tag">'+(data.standardTags||[]).map(t=>'<option>'+esc(t)+'</option>').join("")+'</select><input id="ct_custom" placeholder="or your own tag" style="width:140px"><button type="button" class="btn outline sm" data-p5="ctag">Add tag</button></div></div>';
   if(data.viewer.role==="manager"||(data.memberships||[]).some(m=>m.email===data.viewer.email&&m.role==="medical_reviewer"))h+='<div class="card" style="padding:10px;margin-bottom:10px"><b>Route this case</b><div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px"><button type="button" class="btn outline sm" data-p4="caseroute|draft">Send back to Draft (clears approval)</button><select id="routeto" aria-label="Person">'+(data.profiles||[]).filter(p=>p.active).map(p=>'<option value="'+esc(p.email)+'"'+(p.email===curCase.assignee?" selected":"")+'>'+esc(p.name||p.email)+'</option>').join("")+'</select><button type="button" class="btn outline sm" data-p4="caseroute|person">Reassign case</button><button type="button" class="btn outline sm" data-p4="routecase">Route to a stage or person…</button></div></div>';
   h+='<div class="card" style="padding:10px"><b>Version history</b>'+versions.map(v=>'<div class="sub">v'+v.n+" · "+esc(v.action)+" · "+esc(v.by||"")+" · "+esc(istT(v.at))+(v.note?" · "+esc(v.note):"")+'</div>').join("")+'</div>';
@@ -14532,6 +14619,7 @@ function bgHtml(){const d=bgState.data;if(!d)return '<div class="skel"></div>';i
   const tile=(k,label,n,sub)=>'<div class="bg-tile '+k+'"><span class="sub">'+label+'</span><b>'+nf(n)+'</b>'+(sub?'<span class="sub">'+sub+'</span>':"")+'</div>';
   const tiles='<div class="bg-tiles">'+tile("","Articles pulled",t.pulled,"since each client pull time")+tile("","New in the Library",t.added,"not held before")+tile("","Molecules done",t.done,"of "+nf(t.molecules))+tile(t.pending?"warn":"","Pending",t.pending,"days not pulled yet")+tile(t.running?"run":"","Pulling now",t.running,"")+tile(t.failed?"bad":"","Failed",t.failed,t.failed?"need a retry":"")+'</div>';
   const sch=d.scheduler,schLine='<div class="sub" style="margin:-4px 0 12px">Automatic pull '+(sch.autoPull?"on":"<b>off</b>")+' · scheduler last checked <b>'+esc(when(sch.lastBeatAt))+'</b>'+(sch.running?" · running now":"")+(sch.lastError?' · <span style="color:var(--red)">'+esc(sch.lastError)+'</span>':"")+(sch.lastCheckAt?' · last looked for due pulls <b>'+esc(when(sch.lastCheckAt))+'</b>'+(sch.checkDue?" ("+sch.checkDue+" client"+(sch.checkDue===1?"":"s")+" due)":" (nothing due)"):"")+' · pulls cover days up to <b>'+esc(d.through)+'</b>. Refreshes by itself.'+(sch.weekMode?'<br>Weekly mode: each client is pulled on Monday at its pull time, for the finished Monday to Sunday week only. A week that is already pulled is not pulled again.':"")+'</div>'
+    +(d.continuous&&d.continuous.on?'<div class="sub" style="margin:4px 0">Continuous surveillance on: every molecule is searched every 15 minutes for articles added to PubMed in the last three days. '+(d.continuous.last?'Last pass '+esc(when(d.continuous.last.at))+', '+d.continuous.last.checked+' molecule'+(d.continuous.last.checked===1?"":"s")+' checked, '+d.continuous.last.added+' new'+(d.continuous.last.errors?', '+d.continuous.last.errors+' with errors':'')+'. ':'No pass yet. ')+d.continuous.addedToday+' new today.</div>':'')
     +((sch.pulls||[]).length?'<h3 class="mqh" style="margin:6px 0 2px">Scheduled pull runs</h3><div class="bg-runs">'+sch.pulls.map(p=>'<div class="bg-run"><span>'+esc(when(p.at))+'</span><span class="bg-st '+(p.failed?"failed":p.windows?"done":"off")+'">'+esc(p.kind==="manual"?"Pull now":"Automatic")+'</span><span>'+esc((p.clients||[]).join(", ")||"all clients")+'</span><span><b>'+nf(p.molecules)+'</b> molecule'+(p.molecules===1?"":"s")+' · <b>'+nf(p.articles)+'</b> articles'+(p.failed?' · <span style="color:var(--red)">'+nf(p.failed)+' failed</span>':"")+(p.remaining?" · "+nf(p.remaining)+" still waiting":"")+'</span>'+(p.note?'<span class="sub">'+esc(p.note)+'</span>':"")+'</div>').join("")+'</div>':"");
   const live=wlPullsHtml(wlPulls.data);
   const chip=(k,l,n)=>'<button type="button" class="fchip'+(bgState.f===k?" on":"")+'" data-bgf="'+k+'">'+l+' <b>'+n+'</b></button>';
@@ -14548,7 +14636,31 @@ function bgHtml(){const d=bgState.data;if(!d)return '<div class="skel"></div>';i
       r.lastRunAt?esc(when(r.lastRunAt)):'<span class="sub">never</span>']),"No molecules.");
     return '<section class="bg-c">'+head+tbl+'</section>';}).join("")||'<div class="empty">Nothing '+esc((BG_LABEL[bgState.f]||"").toLowerCase())+' right now.</div>';
   const log=d.recent.length?'<details class="appanel"><summary><b>Pull log</b> <span class="sub">the last '+d.recent.length+' pulls, automatic and manual</span></summary>'+table(["When","Client","Molecule","Kind","Dates","Articles","Result"],d.recent.map(r=>[esc(when(r.time)),esc(r.client),'<b>'+esc(r.molecule)+'</b>',esc(r.kind||r.mode),esc((r.from||"")+(r.to?" to "+r.to:"")),'<span class="bg-n">'+nf(r.articles)+'</span>','<span class="bg-st '+(r.status==="done"?"done":r.status==="running"?"running":r.status==="partial"?"pending":"failed")+'">'+esc(r.status)+'</span>'+(r.error?'<div class="sub" style="color:var(--red)">'+esc(r.error)+'</div>':"")]),"")+'</details>':"";
-  return tiles+schLine+(live?'<h3 class="mqh" style="margin:6px 0">Running now</h3>'+live:"")+'<h3 class="mqh" style="margin:14px 0 4px">Since the watchlist pull time</h3>'+chips+cl+log;}
+  return tiles+schLine+cmpHtml()+(live?'<h3 class="mqh" style="margin:6px 0">Running now</h3>'+live:"")+'<h3 class="mqh" style="margin:14px 0 4px">Since the watchlist pull time</h3>'+chips+cl+log;}
+// Surveillance completeness (enterprise E2): loaded on request, kept in cmpState so the 30-second background refresh repaints it.
+const cmpState={data:null,busy:false,open:false};
+function cmpHtml(){if(!flagOnC("completeness_report")||!data.viewer||(data.viewer.role!=="manager"&&!data.viewer.canManageClients))return "";
+  const d=cmpState.data,nf=v=>v==null?"–":Number(v).toLocaleString("en-IN"),pc=v=>v==null?"–":v+"%";
+  let body='<p class="sub" style="margin:4px 0 8px">Over the last 30 days: how many articles the scheduled pull found, and how many were brought in later by the late-arrival sweep, alert e-mails or continuous surveillance. An article counts as <b>missed</b> only when its PubMed entry date falls in a window the scheduled pull had already searched. Indexing delay is the days from publication to entry in PubMed.</p>'
+    +'<div class="row" style="gap:8px;margin-bottom:8px;justify-content:flex-start"><button type="button" class="btn sm" data-cmp="load">'+(cmpState.busy?"Working…":d?"Refresh":"Build report")+'</button>'+(d&&!d.error?'<button type="button" class="btn sm" data-cmp="csv">Download CSV</button>':"")+'</div>';
+  if(d&&d.error)body+='<div class="sub" style="color:var(--red)">'+esc(d.error)+'</div>';
+  else if(d){const t=d.totals;
+    body+='<div class="bg-tiles"><div class="bg-tile"><span class="sub">Completeness</span><b>'+pc(t.completeness)+'</b><span class="sub">'+nf(t.scheduledFound)+' found on schedule</span></div>'
+      +'<div class="bg-tile'+(t.missedByScheduled?" bad":"")+'"><span class="sub">Missed, recovered later</span><b>'+nf(t.missedByScheduled)+'</b></div>'
+      +'<div class="bg-tile"><span class="sub">Early pick-ups</span><b>'+nf(t.earlyPickUps)+'</b><span class="sub">before their window</span></div>'
+      +'<div class="bg-tile'+(t.outstanding?" warn":"")+'"><span class="sub">Windows awaiting retry</span><b>'+nf(t.outstanding)+'</b></div>'
+      +'<div class="bg-tile"><span class="sub">Indexed &gt;30 days late</span><b>'+nf(t.lateIndexed)+'</b></div></div>'
+      +table(["Client","Molecule","Windows","Awaiting retry","Found on schedule","Missed","Early","Other","Completeness","Median delay","Late indexed"],d.rows.map(r=>[esc(r.client),'<b>'+esc(r.molecule)+'</b>',nf(r.windows),nf(r.outstanding),nf(r.scheduledFound),
+        r.missedByScheduled?'<span style="color:var(--red)">'+nf(r.missedByScheduled)+'</span><div class="sub">'+esc(r.missedPmids.slice(0,5).join(", "))+(r.missedPmids.length>5?"…":"")+'</div>':"0",
+        nf(r.earlyPickUps),nf(r.otherRecovered),pc(r.completeness),r.medianDelayDays==null?"–":nf(r.medianDelayDays)+" d",nf(r.lateIndexed)]),"No molecules.");}
+  return '<details class="appanel" data-cmpbox'+(cmpState.open?" open":"")+'><summary><b>Surveillance completeness</b> <span class="sub">'+(d&&!d.error?esc(d.from)+" to "+esc(d.to):"last 30 days")+'</span></summary>'+body+'</details>';}
+async function cmpLoad(){if(cmpState.busy)return;cmpState.busy=true;cmpState.open=true;bgPaint();
+  try{cmpState.data=await api("surveillance-completeness",{days:30});}catch(e){cmpState.data={error:e.message};}
+  cmpState.busy=false;bgPaint();}
+document.addEventListener("click",e=>{const b=e.target.closest&&e.target.closest("[data-cmp]");if(!b)return;
+  if(b.dataset.cmp==="load")cmpLoad();
+  if(b.dataset.cmp==="csv")downloadPost("/api/surveillance-completeness",{days:30,csv:true},"literasift-completeness.csv").catch(x=>alert(x.message));});
+document.addEventListener("toggle",e=>{if(e.target&&e.target.hasAttribute&&e.target.hasAttribute("data-cmpbox"))cmpState.open=e.target.open;},true);
 function bgPaint(){const b=$("bgbox");if(!b)return;const h=bgHtml();if(b.__last!==h){const y=window.scrollY,open=[...b.querySelectorAll("details")].map(x=>x.open);b.innerHTML=h;b.__last=h;b.querySelectorAll("details").forEach((x,i)=>{if(open[i])x.open=true;});window.scrollTo(0,y);}}
 async function bgLoad(){clearTimeout(bgState.timer);bgState.timer=0;if(!$("bgbox")||bgState.busy)return;bgState.busy=true;
   try{const [d,l]=await Promise.all([api("background-tasks",{}),api("pulls-live",{}).catch(()=>null)]);bgState.data=d;if(l)wlPulls.data=l;}catch(e){if(!bgState.data)bgState.data={error:e.message};}
@@ -14572,6 +14684,11 @@ let wlPulls={data:null,timer:0,busy:false};
 // "Pulling now": every pull that is running (from a page or the automatic schedule), with what each molecule holds so far. Adapted from the Search & Pull progress table.
 function wlPullStage(m){return m.stage==="done"?"Done":m.stage==="stopped"?"Stopped":m.stage==="failed"?"Failed":m.stage==="names"?"Preparing the search…":m.stage==="counting"?"Asking PubMed how many…":m.stage==="checking"?"Comparing every PMID with PubMed…":m.stage==="finishing"?"Storing…":m.stage==="resuming"?"Resuming after a restart…":m.stage==="waiting"?"Waiting…":"Pulling"+(m.windows?" · "+m.windowsDone+" of "+m.windows+" search windows":"");}
 // PubMed's own errors in words: a 5xx or 429 is PubMed being busy or down, not a fault in the search, and the days are tried again.
+const flagOnC=id=>Boolean(data&&data.config&&data.config.flags&&data.config.flags[id]);
+async function loadFlags(){const box=$("flagbox");if(!box)return;
+  try{const r=await api("feature-flags",{});box.innerHTML=r.flags.map(f=>'<div style="display:flex;gap:12px;align-items:flex-start;justify-content:space-between;padding:8px 0;border-top:1px solid var(--line,#e5e5e5)"><div><b>'+esc(f.label)+'</b> <span class="sub">'+esc(f.area)+'</span><div class="sub">'+esc(f.description)+'</div></div><label style="display:flex;gap:6px;align-items:center;white-space:nowrap"><input type="checkbox" data-flag="'+esc(f.id)+'"'+(f.on?" checked":"")+'> '+(f.on?"On":"Off")+'</label></div>').join("");
+    box.querySelectorAll("[data-flag]").forEach(el=>el.onchange=async()=>{try{await api("feature-flags",{id:el.dataset.flag,on:el.checked});message("Saved. The change is in the audit trail.");await refresh();}catch(e){message(e.message,true);el.checked=!el.checked;}});
+  }catch(e){box.innerHTML='<div class="sub">'+esc(e.message)+'</div>';}}
 function pmErr(e){e=String(e||"");const m=/HTTP (429|5\d\d)/.exec(e);return m?"PubMed was unavailable (HTTP "+m[1]+"). These days are tried again by the next automatic pull, or now with Pull now.":e;}
 function wlPullsHtml(d){if(!d||!(d.pulls||[]).length)return "";const num=v=>Number(v||0).toLocaleString("en-IN");
   return d.pulls.map(p=>{const run=p.state==="running",bad=p.state==="failed"||p.molecules.some(m=>m.error),tot=p.molecules.reduce((n,m)=>n+(m.articles||0),0),added=p.molecules.reduce((n,m)=>n+(m.added||0),0),fin=p.molecules.filter(m=>m.stage==="done"||m.stage==="failed").length,pct=p.kind==="auto"?Math.round(100*p.molecules.reduce((n,m)=>n+(m.windows?m.windowsDone/m.windows:0),0)/Math.max(1,p.molecules.length)):Math.round(100*(run?fin:p.total)/Math.max(1,p.total));
@@ -14837,6 +14954,28 @@ async function faersPanel(index){
     const row=r.rows[0];box.innerHTML='<div><b>'+esc(drug)+' and '+esc(row.reaction)+'</b> '+(row.signal?badge("Possible signal","amber"):badge("No signal by the usual rule",""))+'</div><div class="sub">'+row.a+' reports with both, of '+r.reportsDrug+' for the drug and '+(row.a+row.c)+' for the event, among '+r.reportsAll+' ('+esc(r.asOf)+'). PRR '+(row.prr===null?"n/a":row.prr.toFixed(2)+' (95% CI '+row.lcl.toFixed(2)+' to '+row.ucl.toFixed(2)+')')+', chi-square '+(row.chi2===null?"n/a":row.chi2.toFixed(1))+'.</div><div class="sub">'+esc(r.rule)+' '+esc(r.caveat)+'</div>'+(r.cached?'<div class="sub">Cached answer.</div>':"");
   }catch(e){box.innerHTML='<div class="sub">'+esc(e.message)+'</div>';}
 }
+// Placebo-adjusted frequency: how much of this event on the drug is above what placebo arms report, from ClinicalTrials.gov results.
+async function placeboPanel(index){
+  const ev=curCase.data.events[index],prod=(curCase.data.products||[]).find(p=>p.role==="suspect")||(curCase.data.products||[])[0]||{},drug=(prod.name&&prod.name.value)||curCase.molecule||"",evn=(ev.pt&&ev.pt.value)||(ev.verbatim&&ev.verbatim.value)||"";
+  const box=$("faersres");box.innerHTML='<div class="sub">Reading placebo-controlled trials of '+esc(drug)+' on ClinicalTrials.gov for '+esc(evn)+'…</div>';
+  const pct=x=>Math.round(x*100)+"%";
+  try{const r=await api("placebo-adjusted",{drug,event:evn}),e=r.estimate;
+    let head;
+    if(e){const bg=e.af<0.5;head='<div><b>'+esc(drug)+' and '+esc(evn)+'</b> '+(e.af<=0?badge("No excess over placebo",""):bg?badge("Mostly background","blue"):badge("Mostly drug-attributable","amber"))+'</div><div class="sub">'+(e.af<=0?'Reported about as often on placebo (risk ratio '+e.rr.toFixed(2)+', 95% CI '+e.rrLo.toFixed(2)+' to '+e.rrHi.toFixed(2)+').':'About '+pct(e.af)+' of reports of this event on the drug are above placebo (95% CI '+pct(Math.max(-9,e.afLo))+' to '+pct(e.afHi)+'); risk ratio '+e.rr.toFixed(2)+'.')+' From '+r.trials.length+' placebo-controlled trial'+(r.trials.length===1?"":"s")+', '+r.events+' events.</div>';}
+    else head='<div><b>'+esc(drug)+' and '+esc(evn)+'</b> '+badge("No pooled figure","")+'</div><div class="sub">'+esc(r.note)+'</div>';
+    const rows=r.trials.slice(0,12).map(t=>'<tr><td><a href="https://clinicaltrials.gov/study/'+esc(t.nct)+'" target="_blank" rel="noopener">'+esc(t.nct)+'</a></td><td>'+t.a+' / '+t.n1+'</td><td>'+t.c+' / '+t.n0+'</td></tr>').join("");
+    box.innerHTML=head+(rows?'<table class="tbl" style="margin-top:6px"><thead><tr><th>Trial</th><th>Drug arms</th><th>Placebo arms</th></tr></thead><tbody>'+rows+'</tbody></table>':'')+'<div class="sub" style="margin-top:4px">'+esc(r.method)+' Trials searched: '+r.searched+', '+esc(r.asOf)+'. Context for the assessment only; it does not decide causality for this patient.</div>';
+  }catch(e){box.innerHTML='<div class="sub">'+esc(e.message)+'</div>';}
+}
+// Known interactions between the drugs of this case, from the FDA labels.
+async function ddiPanel(){
+  const drugs=[...new Set((curCase.data.products||[]).map(p=>(p.name&&p.name.value)||"").filter(Boolean))],box=$("ddires");
+  if(drugs.length<2){box.innerHTML='<div class="sub">This case has fewer than two drugs, so there is no pair to check.</div>';return;}
+  box.innerHTML='<div class="sub">Reading the FDA labels of '+esc(drugs.join(", "))+'…</div>';
+  try{const r=await api("interaction-check",{drugs});
+    box.innerHTML=r.pairs.map(p=>'<div style="margin:6px 0"><b>'+esc(p.a)+' + '+esc(p.b)+'</b> '+(p.known?badge("Named in a label","amber"):badge("Not named in either label",""))+p.mentions.map(m=>'<div class="sub">'+esc(m.label)+' label, '+esc(m.section)+': '+esc(m.text)+'</div>').join("")+'</div>').join("")+(r.errors.length?'<div class="sub" style="color:var(--red)">'+esc(r.errors.join("; "))+'</div>':'')+'<div class="sub">'+esc(r.note)+'</div>';
+  }catch(e){box.innerHTML='<div class="sub">'+esc(e.message)+'</div>';}
+}
 async function p8action(target){
   const parts=target.dataset.p8.split("|"),act=parts[0],a1=parts.slice(1).join("|");
   try{
@@ -14850,6 +14989,8 @@ async function p8action(target){
     if(act==="similar"){dsc.q=a1;dsc.res=null;tab="Discover";render();await runDiscover();return;}
     if(act==="cause"){await causalityDialog(Number(a1));return;}
     if(act==="faers"){await faersPanel(Number(a1));return;}
+    if(act==="placebo"){await placeboPanel(Number(a1));return;}
+    if(act==="ddi"){await ddiPanel();return;}
     if(act==="phi"){const r=await api("phi-scan",{caseId:curCase.id}),box=$("phires");box.innerHTML=r.clean?badge("No identifying data found","green")+' <span class="sub">'+esc(r.note)+'</span>':badge(r.findings.length+" field"+(r.findings.length===1?"":"s")+" with identifying data","red")+r.findings.map(f=>'<div class="sub"><b>'+esc(f.field)+'</b>: '+Object.entries(f.types).map(e=>esc(e[0])+" ×"+e[1]).join(", ")+'</div>').join("")+'<div class="sub">'+esc(r.note)+'</div>';return;}
   }catch(e){message(e.message,true);}
 }
@@ -15087,7 +15228,7 @@ let toastTimer;
 const message = (value, error=false) => { const t=$("toast"); t.textContent=value; t.className="show"+(error?" err":""); clearTimeout(toastTimer); toastTimer=setTimeout(()=>t.className="",error?6000:2800); };
 // Requests that only read are tried again when the server is briefly unreachable (HTTP 502/503/504 from the proxy, or a dropped connection),
 // so a progress check during a busy moment does not mark a pull that is still running as failed. Requests that change data are never repeated.
-const API_READS=/^(pull-job|pulls-live|background-tasks|scheduler-status|state|run-summary|team-counts|this-week|dashboard|planner|saved-searches|alerts-preview|watch-preview|drug-lookup|search|abstracts|pulled-articles|alert-map|case-versions|drug-week-stats|meddra-search|library-trace)$/;
+const API_READS=/^(pull-job|pulls-live|background-tasks|surveillance-completeness|scheduler-status|state|run-summary|team-counts|this-week|dashboard|planner|saved-searches|alerts-preview|watch-preview|drug-lookup|search|abstracts|pulled-articles|alert-map|case-versions|drug-week-stats|meddra-search|library-trace)$/;
 async function api(route, body) {
   const url=route.startsWith("/")?route:"/api/"+route, opts=body === undefined ? {} : { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body) };
   const tries=API_READS.test(String(route).replace("/api/","").split("?")[0])||(body&&body.action==="list"&&route==="alert-map")?4:1;
@@ -16410,7 +16551,7 @@ function render() {
     panel("Assign by number",watchOptions?'<div class="grid"><label>Molecule<select id="rkwatch">'+watchOptions+'</select></label><label>Order<select id="rkorder"><option value="relevance">Most relevant first</option><option value="newest">Newest first</option><option value="oldest">Oldest first</option></select></label><label>Articles<select id="rkpool"><option value="open">All not yet complete</option><option value="unassigned">Unassigned only</option></select></label></div><div id="rkrows" style="margin-top:12px"></div><div style="display:flex;gap:8px;flex-wrap:wrap;margin:12px 0"><button type="button" class="btn outline" data-rkadd="1">Add range</button><button type="button" class="btn outline" data-rkpreview="1">Preview ranked list</button><button type="button" class="btn" data-rkapply="1">Assign</button></div><div id="rkpreview"></div>':'<div class="empty">Save a watchlist first.</div>',
       "Number the articles in the order you choose (#1 is the top) and give each range to a person, for example 1 to 20 to one person and 21 to 30 to another. Articles outside the ranges stay as they are.")+
     panel("Saved watchlists ("+data.watches.length+")",table(["Client","Molecule","Owner","Query",""],data.watches.map(w=>[esc(w.portfolio),esc(w.molecule||"—"),w.owner?esc((data.profiles.find(p=>p.email===w.owner)||{name:w.owner}).name):'<span class="sub">Auto</span>','<span class="sub">'+esc(w.query)+"</span>",'<button class="btn outline sm" data-delwatch="'+esc(encodeURIComponent(w.portfolio)+"|"+encodeURIComponent(w.molecule||""))+'">Delete</button>']),"Add a molecule or client watchlist to start."),"",true)+'</details>';
-  if(tab==="Settings") html=userPermsHtml()+panel("Unpaywall (open access)",'<form class="grid" data-route="settings"><label class="wide">Contact email for Unpaywall<input type="email" name="unpaywallEmail" value="'+esc(data.config.unpaywallEmail)+'" placeholder="you@example.com"'+(data.config.unpaywallFromEnv?' disabled':'')+'></label><div><button class="btn"'+(data.config.unpaywallFromEnv?' disabled':'')+'>Save</button></div></form>'+
+  if(tab==="Settings") html=userPermsHtml()+(data.viewer&&data.viewer.role==="manager"?panel("Feature flags",'<div class="sub" style="margin-bottom:8px">New capabilities are switched on here one at a time. Every change is recorded in the audit trail.</div><div id="flagbox"><div class="skel"></div></div>'):"")+panel("Unpaywall (open access)",'<form class="grid" data-route="settings"><label class="wide">Contact email for Unpaywall<input type="email" name="unpaywallEmail" value="'+esc(data.config.unpaywallEmail)+'" placeholder="you@example.com"'+(data.config.unpaywallFromEnv?' disabled':'')+'></label><div><button class="btn"'+(data.config.unpaywallFromEnv?' disabled':'')+'>Save</button></div></form>'+
       '<div class="row"><span>Status</span>'+(data.config.unpaywall?badge("Active","green"):badge("Not configured","amber"))+'</div>'+
       '<div id="ftall" class="sub" style="margin-top:10px">Counting full texts…</div><button type="button" class="btn" id="ftallgo" style="margin-top:6px">Fetch full text for all articles now</button><span class="sub"> Tries PubMed Central, Europe PMC, Unpaywall and the other open sources for every article without a stored full text. Closed-access articles stay as they are.</span>','<form data-route="recheck-access" style="margin-top:10px"><button class="btn outline">Re-check open access for all articles</button></form>',
       "Unpaywall requires a contact email on each request; it is sent to Unpaywall only. Every article with a DOI gets an open-access status (gold, hybrid, green, bronze or closed). Permissively licensed PDFs are stored, other open copies are linked. Closed articles are re-checked every 30 days."+(data.config.unpaywallFromEnv?" The email is set by the server environment (UNPAYWALL_EMAIL).":""))+
@@ -16476,6 +16617,7 @@ function render() {
   if(tab==="Settings"&&$("memorybox"))loadMemory();
   if(tab==="Settings"){const qi=$("setq");if(qi)qi.oninput=e=>{setQ=e.target.value;const pos=e.target.selectionStart;render();const n=$("setq");if(n){n.focus();n.setSelectionRange(pos,pos);}};}
   if(tab==="Settings"&&$("glbox"))loadGoLive();
+  if(tab==="Settings"&&$("flagbox"))loadFlags();
   if(tab==="Settings"&&$("bkbox"))loadBackups();
   if($("cpclient"))cpMolsFill();
   if($("molpullform"))$("molpullform").onsubmit=ev=>{ev.preventDefault();runMoleculePull(ev.target);};

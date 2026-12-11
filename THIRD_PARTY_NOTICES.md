@@ -96,3 +96,53 @@ Ideas adopted, not code: the author + Title/Abstract topic query shape (authors 
 ## Not incorporated
 
 https://github.com/Nidhish-Balasubramanya/AI-Powered-Pharmacovigilance-via-Literature-Monitoring is licensed CC BY-NC-ND 4.0 (non-commercial, no derivatives). Its code and text are not used in LiteraSift.
+
+## drug-label-attributable-fractions
+
+The placebo-adjusted frequency ("Placebo-adjusted" in the case workspace, `placeboAdjusted` and `mhRiskRatio` in `worker/index.js`) ports
+the conventional estimator of https://github.com/zxu69461-creator/drug-label-attributable-fractions (`src/oajoint/af_common.py`, `mh_rr` and
+`estimate`: Mantel–Haenszel risk ratio, attributable fraction 1 − 1/RR, at least 2 trials and 20 events) and its arm rules from
+`scripts/34_ctgov_parse.py` (placebo words, double-dummy arms, summary columns). The result is checked to be identical to the Python function.
+
+MIT License. Copyright (c) 2026 Zhida Xu, Junhua Cheng, Xiaping Chen, Jie Luo, Yawei Li, Zilong Qin, Xinhao Deng, Yuanchun Hu, Xingrong Guo
+and Xiaohu Zhu.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and
+to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of
+the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
+THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense,
+
+## pharmaceutical-ai-safety-engine
+
+The drug-interaction check in the case workspace follows the idea of the triage output of
+https://github.com/ilianamexi/pharmaceutical-ai-safety-engine: for a report with several drugs, show each drug pair and whether the interaction
+is already known. No code was copied. The interaction knowledge comes from FDA labels (openFDA), not from the project's DrugBank-derived graph.
+
+MIT License. Copyright (c) 2026 Konstantina Iliana Mexi.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and
+to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of
+the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
+THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense,
