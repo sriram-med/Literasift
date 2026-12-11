@@ -12124,7 +12124,10 @@ html[data-look=new] .wlmain>.tablewrap{max-height:clamp(280px,56vh,720px);overfl
 html[data-look=new] .wltbl th{position:sticky;top:0;z-index:2}
 html[data-look=new] .cw-top,html[data-look=new] .cw-nav{background:var(--surface-raised)}
 html[data-look=new] .cw-tabs{border-color:var(--border)}
-.work-modes{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:0 0 16px}
+.work-modes{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px;margin:0 0 16px}
+.tkpick{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.4fr);gap:10px;align-items:end;margin-bottom:12px}.tkpick .sub{grid-column:1/-1;margin:0}
+.tktool h3{margin:4px 0}.tkfeat{margin:6px 0 10px;font-size:13px}.tkfeat ul{margin:6px 0 0 18px}.tkcheck{display:flex;gap:8px;align-items:center}.tkmulti{border:1px solid var(--border);border-radius:var(--radius);padding:8px 10px;display:flex;flex-wrap:wrap;gap:6px 14px}.tkmulti label{display:flex;gap:6px;align-items:center;font-weight:400}
+.tksum{margin:12px 0 8px}.tkbtns{margin:6px 0 12px}.tktext{white-space:pre-wrap;background:var(--accent);border:1px solid var(--border);border-radius:var(--radius);padding:10px;font-size:13px;max-height:420px;overflow:auto}
 .work-mode{display:grid;grid-template-columns:auto minmax(0,1fr);gap:10px;align-items:start;text-align:left;padding:12px;background:var(--card);border:1px solid var(--border);border-radius:var(--radius);cursor:pointer;color:var(--fg);min-height:60px}
 .work-mode:hover{border-color:var(--ring);background:var(--accent)}
 .work-mode[aria-pressed=true]{background:var(--brand-soft);border-color:var(--brand)}
@@ -12133,7 +12136,8 @@ html[data-look=new] .cw-tabs{border-color:var(--border)}
 .work-mode b{font-size:14px;line-height:1.35;margin-bottom:2px}
 .work-mode .sub{font-size:12px}
 @media(max-width:1200px){html[data-look=new] .hdrclock{display:none}}
-@media(max-width:1040px){.work-modes{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:1320px){.work-modes{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:1040px){.work-modes{grid-template-columns:repeat(2,minmax(0,1fr))}.tkpick{grid-template-columns:1fr}}
 @media(max-width:860px){
   html[data-look=new] .top{padding:10px 14px}
   html[data-look=new] .top .icon-btn,html[data-look=new] #cmdkbtn{min-width:44px;min-height:44px}
@@ -15415,14 +15419,92 @@ function spTabsHtml(mgr){
   const groups=[["saved","Saved searches","One search per molecule, by client",[["client","Saved searches"]]],
     ["oneoff","One-off search","Look something up and pull it",[["molecule","One molecule"],["query","PubMed query"]].concat(mgr?[["pmids","PMID list"]]:[])],
     ["alerts","Alerts and reconciliation","What is new this week"+(missed?" · "+missed+" missed":"")+", and the pulled articles",[["alerts","PubMed alerts"],["pulled","Pulled articles"]]],
-    ["other","Other sources","Europe PMC, OpenAlex, trials, regulators",[["world","Other sources"]].concat(mgr?[["posts","Patient posts"]]:[])]];
+    ["other","Other sources","Europe PMC, OpenAlex, trials, regulators",[["world","Other sources"]].concat(mgr?[["posts","Patient posts"]]:[])],
+    ["tools","Search toolkit","Check, build and plan searches; read what was pulled",[["tools","Toolkit"]]]];
   const cur=groups.find(g=>g[3].some(x=>x[0]===spState.tab))||groups[0];
-  const icons={saved:"Watchlists",oneoff:"Search",alerts:"Batches",other:"Discover"};
+  const icons={saved:"Watchlists",oneoff:"Search",alerts:"Batches",other:"Discover",tools:"Settings"};
   const tiles='<div class="work-modes" role="group" aria-label="Search and pull mode">'+groups.map(g=>
     '<button type="button" class="work-mode" aria-pressed="'+(g===cur)+'" data-sptab="'+g[3][0][0]+'">'+ic(icons[g[0]])+
     '<span><b>'+g[1]+'</b><span class="sub">'+g[2]+'</span></span></button>').join("")+'</div>';
   const sub=cur[3].length>1?'<div class="basisseg" role="radiogroup" aria-label="'+esc(cur[1])+'" style="margin:0 0 12px;width:fit-content">'+cur[3].map(x=>'<label><input type="radio" name="spsub" value="'+x[0]+'"'+(spState.tab===x[0]?" checked":"")+'><span><b>'+x[1]+'</b></span></label>').join("")+'</div>':"";
   return tiles+sub;
+}
+// The search toolkit: 90 features as small tools, each a form that the server runs (POST /api/sp-tool).
+let tkState={tool:"check",find:"",list:null,inputs:{},out:null,busy:false};
+const TK_NL=String.fromCharCode(10);
+function tkField(f,list){
+  const id="tkf-"+f.name,v=(tkState.inputs[tkState.tool]||{})[f.name],val=v===undefined?(f.value===undefined?"":f.value):v;
+  const lab=esc(f.label)+(f.optional?' <span class="sub">(optional)</span>':"");
+  if(f.type==="textarea")return '<label class="wide">'+lab+'<textarea id="'+id+'" data-tkf="'+esc(f.name)+'" rows="4"'+(f.placeholder?' placeholder="'+esc(f.placeholder)+'"':"")+'>'+esc(val)+'</textarea></label>';
+  if(f.type==="check")return '<label class="tkcheck"><input type="checkbox" id="'+id+'" data-tkf="'+esc(f.name)+'"'+(val===true?" checked":"")+'> '+esc(f.label)+'</label>';
+  if(f.type==="multi"){const on=Array.isArray(val)?val:[];return '<fieldset class="wide tkmulti"><legend>'+lab+'</legend>'+Object.entries(f.options||{}).map(([k,t])=>'<label><input type="checkbox" data-tkm="'+esc(f.name)+'" value="'+esc(k)+'"'+(on.includes(k)?" checked":"")+'> '+esc(t)+'</label>').join("")+'</fieldset>';}
+  let opts=null;
+  if(f.type==="select")opts=Object.entries(f.options||{});
+  if(f.type==="watch")opts=(f.optional?[["","Any molecule"]]:[]).concat(list.watches.map(w=>[w.id,w.label]));
+  if(f.type==="client")opts=(f.optional?[["","Any client"]]:[]).concat(list.clients.map(c=>[c.id,c.label]));
+  if(opts){if(!opts.length)return '<label>'+lab+'<select id="'+id+'" disabled><option>Nothing to choose yet</option></select></label>';
+    return '<label>'+lab+'<select id="'+id+'" data-tkf="'+esc(f.name)+'">'+opts.map(([k,t])=>'<option value="'+esc(k)+'"'+(String(val)===String(k)?" selected":"")+'>'+esc(t)+'</option>').join("")+'</select></label>';}
+  const type=f.type==="date"?"date":f.type==="number"?"number":"text";
+  return '<label>'+lab+'<input type="'+type+'" id="'+id+'" data-tkf="'+esc(f.name)+'" value="'+esc(val)+'"'+(f.placeholder?' placeholder="'+esc(f.placeholder)+'"':"")+'></label>';
+}
+function tkMatches(t,q){if(!q)return true;q=q.toLowerCase();return (t.label+" "+t.help+" "+t.features.join(" ")).toLowerCase().includes(q);}
+function tkToolHtml(list){
+  const t=list.tools.find(x=>x.id===tkState.tool)||list.tools[0];if(!t)return "";
+  tkState.tool=t.id;
+  const feats=t.features.length>1?'<details class="tkfeat"><summary>'+t.features.length+' features in this tool</summary><ul>'+t.features.map(x=>'<li>'+esc(x)+'</li>').join("")+'</ul></details>':"";
+  return '<div class="tktool"><h3>'+esc(t.label)+(t.live?' <span class="badge blue">asks PubMed</span>':"")+'</h3><p class="sub">'+esc(t.help)+'</p>'+feats+
+    '<form class="grid" id="tkform" data-own="1">'+t.fields.map(f=>tkField(f,list)).join("")+
+    '<div class="wide"><button class="btn" id="tkrun"'+(tkState.busy?" disabled":"")+'>'+(tkState.busy?"Working…":"Run")+'</button></div></form><div id="tkout">'+tkOutHtml()+'</div></div>';
+}
+function tkOutHtml(){
+  const r=tkState.out;if(!r)return "";
+  if(r.error)return '<div class="empty" role="alert">'+esc(r.error)+'</div>';
+  let h="";
+  if(r.summary)h+='<p class="tksum">'+(r.verdict?badge(r.verdict==="ok"?"OK":r.verdict==="error"?"Errors":"Check",r.verdict==="ok"?"green":r.verdict==="error"?"red":"amber")+" ":"")+esc(r.summary)+'</p>';
+  if(r.count!==undefined&&r.count!==null&&!r.summary)h+='<p class="tksum"><b>'+esc(r.count)+'</b> articles in PubMed.</p>';
+  if(r.query)h+='<label class="wide">Query<textarea id="tkq" rows="4" readonly>'+esc(r.query)+'</textarea></label><div class="tkbtns"><button type="button" class="btn outline sm" data-tkcopy="tkq">Copy</button> <button type="button" class="btn outline sm" data-tkuse="1">Use in a PubMed query pull</button></div>';
+  if(r.text)h+='<pre class="tktext" id="tktext">'+esc(r.text)+'</pre><div class="tkbtns"><button type="button" class="btn outline sm" data-tkcopy="tktext">Copy</button></div>';
+  if(r.table)h+=table(r.table.headers.map(esc),r.table.rows.map(row=>row.map(c=>esc(c))),"Nothing found.")+(r.table.rows.length?'<div class="tkbtns"><button type="button" class="btn outline sm" data-tkcsv="1">Download as CSV</button></div>':"");
+  if(r.link&&/^https:[/][/]pubmed[.]ncbi[.]nlm[.]nih[.]gov[/]/.test(r.link))h+='<p><a href="'+esc(r.link)+'" target="_blank" rel="noopener">Open this search in PubMed</a></p>';
+  if(r.file)h+='<div class="tkbtns"><button type="button" class="btn sm" data-tkfile="1">Download '+esc(r.file.name)+'</button></div>';
+  return h||'<div class="empty">Done. Nothing to show.</div>';
+}
+function tkDownload(name,type,content){const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([content],{type:type+";charset=utf-8"}));a.download=name;document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove();},500);}
+function tkCsv(t){const cell=v=>{const s=String(v==null?"":v),f=/^[=+@-]/.test(s)&&!/^-[0-9.,]+$/.test(s);return /[",;]/.test(s)||s.includes(TK_NL)||s.includes(String.fromCharCode(13))||f?'"'+(f?"'":"")+s.split('"').join('""')+'"':s;};return [t.headers].concat(t.rows).map(r=>r.map(cell).join(",")).join(String.fromCharCode(13,10));}
+function tkPaint(){
+  const box=$("sptkbox"),list=tkState.list;if(!box||!list)return;
+  const groups=Object.entries(list.groups),shown=list.tools.filter(t=>tkMatches(t,tkState.find));
+  const pick='<div class="tkpick"><label>Find a tool<input type="search" id="tkfind" value="'+esc(tkState.find)+'" placeholder="e.g. dates, duplicates, MeSH" autocomplete="off"></label>'+
+    '<label>Tool<select id="tksel">'+groups.map(([g,name])=>{const ts=shown.filter(t=>t.group===g);return ts.length?'<optgroup label="'+esc(name)+'">'+ts.map(t=>'<option value="'+esc(t.id)+'"'+(t.id===tkState.tool?" selected":"")+'>'+esc(t.label)+'</option>').join("")+'</optgroup>':"";}).join("")+'</select></label>'+
+    '<p class="sub">'+list.features+' features in '+list.tools.length+' tools'+(tkState.find?" · "+shown.length+" match":"")+'.</p></div>';
+  if(shown.length&&!shown.some(t=>t.id===tkState.tool))tkState.tool=shown[0].id;
+  box.innerHTML=pick+(shown.length?tkToolHtml(list):'<div class="empty">No tool matches. Try another word.</div>');
+}
+function tkRead(){
+  const t=tkState.list&&tkState.list.tools.find(x=>x.id===tkState.tool);if(!t)return {};
+  const input={};for(const f of t.fields){
+    if(f.type==="multi"){input[f.name]=[...document.querySelectorAll('[data-tkm="'+f.name+'"]:checked')].map(x=>x.value);continue;}
+    const el=document.querySelector('[data-tkf="'+f.name+'"]');if(!el)continue;
+    input[f.name]=f.type==="check"?el.checked:el.value;}
+  tkState.inputs[t.id]=input;return input;
+}
+async function loadToolkit(){
+  const box=$("sptkbox");if(!box)return;
+  if(!tkState.list){try{tkState.list=await api("sp-tools",{});}catch(e){box.innerHTML='<div class="empty">'+esc(e.message)+'</div>';return;}}
+  tkPaint();
+  if(box.dataset.wired)return;box.dataset.wired="1";
+  box.addEventListener("input",ev=>{if(ev.target.id==="tkfind"){tkState.find=ev.target.value;const pos=ev.target.selectionStart;tkPaint();const f=$("tkfind");if(f){f.focus();try{f.setSelectionRange(pos,pos);}catch(e){}}}});
+  box.addEventListener("change",ev=>{if(ev.target.id==="tksel"){tkRead();tkState.tool=ev.target.value;tkState.out=null;tkPaint();}});
+  box.addEventListener("submit",async ev=>{if(ev.target.id!=="tkform")return;ev.preventDefault();if(tkState.busy)return;
+    const input=tkRead();tkState.busy=true;tkState.out=null;tkPaint();
+    try{tkState.out=await api("sp-tool",{tool:tkState.tool,input});}catch(e){tkState.out={error:e.message};}
+    tkState.busy=false;tkPaint();const o=$("tkout");if(o&&o.scrollIntoView)o.scrollIntoView({block:"nearest"});});
+  box.addEventListener("click",async ev=>{const b=ev.target.closest("button");if(!b)return;const r=tkState.out||{};
+    if(b.dataset.tkcopy){const el=$(b.dataset.tkcopy);const txt=el?(el.value!==undefined?el.value:el.textContent):"";try{await navigator.clipboard.writeText(txt);message("Copied.");}catch(e){if(el&&el.select){el.select();document.execCommand("copy");message("Copied.");}}return;}
+    if(b.dataset.tkcsv&&r.table){tkDownload("literasift-"+tkState.tool+"-"+istDay()+".csv","text/csv",tkCsv(r.table));return;}
+    if(b.dataset.tkfile&&r.file){tkDownload(r.file.name,r.file.type||"text/plain",r.file.content);return;}
+    if(b.dataset.tkuse&&r.query){const q=r.query;spState.tab="query";cpState.out="";render();const ta=document.querySelector('#qpullform textarea[name="query"]');if(ta){ta.value=q;ta.focus();}message("The query is in the PubMed query pull. Choose the dates and client, then pull.");return;}
+  });
 }
 function spDateSync(){const h=$("spdatehint"),g=$("spbasisseg"),has=spState.from||spState.to;if(h)h.textContent=spDateHint();if(g)g.classList.toggle("off",!has);}
 // The date basis a client's molecules are always pulled by (the same rule as the server): its own choice, else the standard setting, else like a PubMed saved-search alert.
@@ -16118,6 +16200,7 @@ function render() {
     else if(sp==="pulled")body=panel("Pulled articles",'<div id="pabox"><div class="skel"></div></div>',"Every article pulled that you can see, by IRD. Copy pastes as a table into Excel, Outlook or Word.");
     else if(sp==="pmids"&&manager)body=panel("Batch by PMID list",'<form class="grid" data-route="pmid-batch"><label class="wide">PMIDs (one per line, optionally followed by a name; or comma separated)<textarea name="text" rows="5" required placeholder="123456  Smith_2020&#10;789012  Jones_2021&#10;345678,901234"></textarea></label><label>Client<input name="portfolio" required list="pfopts" placeholder="Choose, or type a new one" autocomplete="off"><datalist id="pfopts">'+[...new Set((data.watches||[]).map(w=>w.portfolio))].map(p=>'<option value="'+esc(p)+'">').join("")+'</datalist></label><label>Molecule (optional)<input name="molecule"></label><div><button class="btn">Add and fetch full texts</button></div></form><div style="margin-top:8px"><button type="button" class="btn outline" data-assignmol="1" title="Files the articles of the client that have no molecule under the molecules they belong to">Sort unsorted articles by molecule</button> <span class="sub">Uses the title, abstract and keywords of each article and the search of each molecule. Pick the client above first.</span></div>',"For lists of articles you already have: each PMID is read from PubMed, enters the screening queue and Synchrony like any other article, and its full text is looked up in every open source. Afterwards, Recent pulls offers a list of the PMIDs that could not be fetched, in the same format, to try again once you have the files.");
     else if(sp==="posts"&&manager)body=panel("Patient-reported posts",'<form class="grid" data-route="social-add"><label class="wide">Post text (several posts: separate with a line of three dashes)<textarea name="text" rows="5" required placeholder="Paste a patient or forum post that mentions a medicine and a problem"></textarea></label><label>Platform<select name="platform"><option>Reddit</option><option>X (Twitter)</option><option>Facebook</option><option>Patient forum</option><option>Other</option></select></label><label>Link to the post (optional)<input name="url" placeholder="https://"></label><label>Posted on (optional)<input name="postedAt" type="date"></label><label>Client<input name="portfolio" required list="pfopts" placeholder="Choose, or type a new one" autocomplete="off"></label><label>Molecule (optional)<input name="molecule"></label><div><button class="btn">Add posts</button></div></form>',"Names, e-mail addresses, phone numbers, handles, links and ID numbers are masked before anything is stored. Posts are added by hand, never collected automatically: platform terms and privacy law restrict that. Each post is screened for events like an article, with a confidence and the reasons for it, and can become a Synchrony case marked as a patient report. Social reports are unverified and the reporter cannot be contacted.");
+    else if(sp==="tools")body=panel("Search toolkit",'<div id="sptkbox"><div class="skel"></div></div>',"Check and build PubMed queries, plan and audit pulls, and read what was pulled. Nothing here pulls or changes articles.");
     else body=worldPanelHtml();
     html=spTabsHtml(manager)+body+(manager&&(sp==="client"||sp==="molecule")?panel("Recent pulls",table(["Watchlist","Date range","Citations","Status",""],data.runs.slice(0,8).map(r=>[esc(r.portfolio+(r.molecule?" · "+r.molecule:"")),esc(r.from)+" → "+esc(r.to),r.count,badge(r.error||r.status,r.status==="Imported"?"green":"red"),r.status==="Imported"?'<button class="btn outline sm" data-pdfrun="'+esc(r.id)+'">PDF with screenshots</button>'+(String(r.query||"").startsWith("PMID list")?' <button class="btn outline sm" data-unfetched="'+esc(r.id)+'">Unfetched list (TSV)</button>':"")+(data.config.accounts?' <a class="btn outline sm" href="/host/run-tiles?run='+encodeURIComponent(r.id)+'" target="_blank" rel="noopener">Tile screenshot</a>':""):""]),"No pulls yet."),"",true):"");
   }
@@ -16291,6 +16374,7 @@ function render() {
   if(tab==="Allocation"&&$("alcbox"))loadAllocation();
   if(tab==="This Week"&&$("twbox"))loadThisWeek();
   if(tab==="Search & Pull"&&$("pabox"))loadPulled();
+  if(tab==="Search & Pull"&&$("sptkbox"))loadToolkit();
   if(tab==="Line Listing"&&$("llbox"))loadLineListing();
   if(tab==="Line Listing"&&$("paderbox"))loadPader();
   if(tab==="Planner"&&$("plbox"))loadPlanner();
