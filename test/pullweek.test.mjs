@@ -11,7 +11,7 @@ const wd = d => ((new Date(d + "T00:00:00Z").getUTCDay() + 6) % 7) + 1;
 test("the scheduler pulls complete Monday-to-Sunday weeks only, one window per week, and every client is pulled on Monday", async () => {
   const yesterday = add(ist(), -1), through = add(yesterday, -(wd(yesterday) % 7)), start = add(through, -20);   // three weeks back, Monday
   assert.equal(wd(start), 1); assert.equal(wd(through), 7);
-  const t = await makeEnv({ clients: [{ id: "c", name: "Acme", startFrom: start, schedule: { every: "daily", time: "00:00" } }], watches: [{ portfolio: "Acme", molecule: "metformin", query: "((metformin))", names: [], client: "c" }] });
+  const t = await makeEnv({ settings: { qcPotentialIcsr: true, countDefault: "publication" }, clients: [{ id: "c", name: "Acme", startFrom: start, schedule: { every: "daily", time: "00:00" } }], watches: [{ portfolio: "Acme", molecule: "metformin", query: "((metformin))", names: [], client: "c" }] });
   const ncbi = fakeNcbi([{ pmid: "71", date: add(start, 2) }, { pmid: "72", date: through }, { pmid: "73", date: add(through, 1) }]);
   await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/scheduled", { force: true }));
   const st = await t.state(), runs = st.runs.filter(r => r.mode === "monitor" || !r.mode);
@@ -27,7 +27,7 @@ test("the scheduler pulls complete Monday-to-Sunday weeks only, one window per w
 test("an uploaded alert e-mail's search is remembered and counts from the first day the e-mail covers", async () => {
   const sent = ist(), search = '"Calcium hydroxide*" OR "TRIPLE A CAL"';
   const parsed = { search, name: "Weekly-Calcium", subject: "What's new for '" + search + "' in PubMed", sent, pmids: ["43100001"], total: 1, listed: 1, window: null };
-  const t = await makeEnv({ clients: [{ id: "c", name: "Acme" }], watches: [{ portfolio: "Acme", molecule: "Calcium", query: "calcium", names: [], client: "c", versions: [{ version: 1, query: "calcium", effectiveFrom: "0000-00-00" }, { version: 2, query: "calcium x", effectiveFrom: sent }] }] });
+  const t = await makeEnv({ settings: { qcPotentialIcsr: true, countDefault: "publication" }, clients: [{ id: "c", name: "Acme" }], watches: [{ portfolio: "Acme", molecule: "Calcium", query: "calcium", names: [], client: "c", versions: [{ version: 1, query: "calcium", effectiveFrom: "0000-00-00" }, { version: 2, query: "calcium x", effectiveFrom: sent }] }] });
   const r = (await t.call(MANAGER, "/api/alert-emails", { client: "c", files: [{ name: "c.eml", parsed }] })).body.results[0];
   assert.equal(r.adopted, true, JSON.stringify(r));
   const w = (await t.state()).watches[0], last = w.versions[w.versions.length - 1];
