@@ -186,6 +186,21 @@ function workItems(state, viewer) {
   }
   return out.sort((a, b) => b.priority.score - a.priority.score || String(a.due).localeCompare(String(b.due)));
 }
+// The items behind a number on a workflow dashboard: the same open work the dashboard counts, narrowed by what was clicked
+// (a number, a client, a molecule, a person or a day). Read-only; at most 300 items, most urgent first.
+const DB_METRICS = { open:"Open", overdue:"Overdue", dueToday:"Due today", thisWeek:"Next 5 days", high:"High priority", unassigned:"Unassigned", serious:"Serious", icsr:"Likely case reports", returned:"Sent back by QC" };
+function dashboardItems(state, viewer, opts = {}) {
+  const wf = ["screening", "qc", "medical"].includes(opts.workflow) ? opts.workflow : "screening", metric = opts.metric in DB_METRICS ? opts.metric : "open";
+  const person = String(opts.person || ""), client = String(opts.client || ""), molecule = String(opts.molecule || ""), owner = opts.owner === undefined || opts.owner === null ? null : String(opts.owner), due = /^\d{4}-\d{2}-\d{2}$/.test(String(opts.due || "")) ? String(opts.due) : "";
+  const text = String(opts.text || "").trim().toLowerCase().slice(0, 100);
+  const keep = i => i.workflow === wf && (!person || i.owner === person) && (!client || (client === "none" ? !i.client : i.client === client)) && (!molecule || (i.molecule || i.portfolio) === molecule)
+    && (owner === null || i.owner === owner) && (!due || (due === day() ? i.due <= due : i.due === due))
+    && (metric === "open" || metric === "overdue" && i.overdue || metric === "dueToday" && !i.overdue && i.daysLeft <= 0 || metric === "thisWeek" && !i.overdue && i.daysLeft > 0 && i.daysLeft <= 5
+      || metric === "high" && i.priority.level === "high" || metric === "unassigned" && !i.owner || ["serious", "icsr", "returned"].includes(metric) && (i.flags || []).includes(metric))
+    && (!text || [i.ref, i.title, i.molecule, i.clientName, i.pmid].some(v => String(v || "").toLowerCase().includes(text)));
+  const items = workItems(state, viewer).filter(keep);
+  return { workflow:wf, metric, metricLabel:DB_METRICS[metric], total:items.length, items:items.slice(0, 300) };
+}
 // What the numbers on a dashboard mean: open work, what is due when, who holds it, and what was finished lately, for one workflow and optionally one person.
 // ---- Requests for a full text or a translation, raised from any of the three workflows (screening, QC, medical review) and counted on each dashboard. ----
 const DOC_KIND = { fulltext:"Full text", translation:"Translation" };
@@ -8870,6 +8885,10 @@ async function apiCore(request, env, path) {
     await audit(env, { by:email, action:"work.reassigned", target:todo.length + " item" + (todo.length === 1 ? "" : "s"), detail:{ from:from || "", to, role:role || "all", client:onlyClient || "all", reason:reason.slice(0, 300), skipped:skipped.length } });
     return json({ ok:true, moved:todo.length, skipped:skipped.slice(0, 50) });
   }
+  if (path === "/api/dashboard-items" && viewer) {
+    const mgr = viewer.role === "manager";
+    return json(dashboardItems(state, viewer, { ...body, person:mgr ? String(body.person || "") : email }));
+  }
   if (path === "/api/dashboard" && viewer) {
     const wf = ["screening", "qc", "medical"].includes(body.workflow) ? body.workflow : "screening", mgr = viewer.role === "manager";
     const docRows = docRequestRows(state, viewer, { workflow:wf });
@@ -12147,6 +12166,7 @@ html[data-look=new] .cw-tabs{border-color:var(--border)}
 .work-modes{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px;margin:0 0 16px}
 .tkpick{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.4fr);gap:10px;align-items:end;margin-bottom:12px}.tkpick .sub{grid-column:1/-1;margin:0}
 .tktool h3{margin:4px 0}.tkfeat{margin:6px 0 10px;font-size:13px}.tkfeat ul{margin:6px 0 0 18px}.tkcheck{display:flex;gap:8px;align-items:center}.tkmulti{border:1px solid var(--border);border-radius:var(--radius);padding:8px 10px;display:flex;flex-wrap:wrap;gap:6px 14px}.tkmulti label{display:flex;gap:6px;align-items:center;font-weight:400}
+.cc-row.click{cursor:pointer;border-radius:6px}.cc-row.click:hover,.cc-row.click:focus-visible{background:var(--accent)}.dbdrill{border-color:var(--brand)}
 .tksum{margin:12px 0 8px}.tkbtns{margin:6px 0 12px}.tktext{white-space:pre-wrap;background:var(--accent);border:1px solid var(--border);border-radius:var(--radius);padding:10px;font-size:13px;max-height:420px;overflow:auto}
 .work-mode{display:grid;grid-template-columns:auto minmax(0,1fr);gap:10px;align-items:start;text-align:left;padding:12px;background:var(--card);border:1px solid var(--border);border-radius:var(--radius);cursor:pointer;color:var(--fg);min-height:60px}
 .work-mode:hover{border-color:var(--ring);background:var(--accent)}
@@ -13804,22 +13824,68 @@ function dbCountsWire(){const f=$("dbcfrom"),t=$("dbcto");if(!f)return;const cs=
   const tb=$("dbcteam");if(tb)tb.onclick=async e=>{const b=e.currentTarget;b.disabled=true;try{const r=await api("team-counts",{from:dbcState.from,to:dbcState.to});if(!(r.teams||[]).length)message("No teams yet: a manager adds them on the Allocation tab. The image lists everyone under Not in a team.");alcTeamImage(r,{from:dbcState.from,to:dbcState.to});}catch(err){message(err.message,true);}b.disabled=false;};
   if(dbcState.open)dbCountsShow();}
 async function dbCountsShow(){const o=$("dbcout");if(!o)return;o.innerHTML='<div class="sub">Counting…</div>';try{const r=await api("pulled-articles",{from:dbcState.from,to:dbcState.to,client:dbcState.client});o.innerHTML=paCountsTable(r)||'<div class="sub">No articles in these dates.</div>';}catch(e){o.innerHTML='<div class="sub">'+esc(e.message)+'</div>';}}
+// Interactive dashboards: every number, client, molecule, person and day on a workflow dashboard opens the items behind it, right on the dashboard.
+const DBM_CHIPS=[["open","All open"],["overdue","Overdue"],["dueToday","Due today"],["thisWeek","Next 5 days"],["high","High priority"],["serious","Serious"],["icsr","Likely case reports"],["returned","Sent back by QC"],["unassigned","Unassigned"]];
+let dbDrillState=null;
+function dbDrillFacets(d){const out=[];if(d.clientName)out.push(d.clientName);if(d.molecule)out.push(d.molecule);if(d.ownerName)out.push(d.ownerName);if(d.due)out.push("due "+d.due);return out;}
+function dbDrill(opts){dbDrillState={metric:"open",text:"",shown:50,sort:"priority",...(dbDrillState&&opts.keep?dbDrillState:{}),...opts};delete dbDrillState.keep;dbDrillLoad(true);}
+async function dbDrillLoad(scroll){
+  const box=$("dbdrill");if(!box||!dbDrillState)return;const d=dbDrillState;
+  box.innerHTML='<section><div class="body"><div class="sub">Loading…</div></div></section>';
+  try{
+    const r=await api("dashboard-items",{workflow:dbState.wf,person:dbState.person||undefined,client:d.client!==undefined?d.client:dbState.client,molecule:d.molecule||undefined,owner:d.owner,due:d.due||undefined,metric:d.metric,text:d.text||undefined});
+    if(!$("dbdrill")||dbDrillState!==d)return;d.last=r;dbDrillPaint();
+    if(scroll){const s=$("dbdrill");if(s&&s.scrollIntoView)s.scrollIntoView({block:"start",behavior:"smooth"});}
+  }catch(e){box.innerHTML='<section><div class="body"><div class="sub">'+esc(e.message)+'</div></div></section>';}
+}
+function dbDrillSorted(items){const d=dbDrillState,l=items.slice();if(d.sort==="due")l.sort((a,b)=>String(a.due||"9").localeCompare(String(b.due||"9")));else if(d.sort==="ird")l.sort((a,b)=>String(a.ird||"").localeCompare(String(b.ird||"")));return l;}
+function dbDrillPaint(){
+  const box=$("dbdrill"),d=dbDrillState;if(!box||!d||!d.last)return;const r=d.last,mgr=data.viewer.role==="manager",facets=dbDrillFacets(d);
+  const chips='<div class="fbar">'+DBM_CHIPS.map(c=>'<button type="button" class="fchip'+(d.metric===c[0]?" on":"")+'" data-dbdm="'+c[0]+'">'+c[1]+'</button>').join("")+'</div>';
+  const tools='<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:end;margin:8px 0"><label class="fl"><span class="sub">Find</span><input type="search" id="dbdtext" value="'+esc(d.text)+'" placeholder="PMID, title, molecule" autocomplete="off"></label><label class="fl"><span class="sub">Order</span><select id="dbdsort"><option value="priority"'+(d.sort==="priority"?" selected":"")+'>Most urgent first</option><option value="due"'+(d.sort==="due"?" selected":"")+'>Due date</option><option value="ird"'+(d.sort==="ird"?" selected":"")+'>Oldest IRD</option></select></label><button type="button" class="btn outline sm" data-dbdcsv="1"'+(r.items.length?"":" disabled")+'>Download CSV</button><button type="button" class="btn outline sm" data-dbdplan="1">Open in Planner</button><button type="button" class="btn outline sm" data-dbdclose="1" style="margin-left:auto">Close</button></div>';
+  const list=dbDrillSorted(r.items),shown=list.slice(0,d.shown);
+  const head='<div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap"><h3 style="margin:0">'+esc(r.metricLabel)+(facets.length?' · '+facets.map(esc).join(" · "):"")+'</h3><span class="sub">'+r.total+' item'+(r.total===1?"":"s")+(r.total>r.items.length?", first "+r.items.length+" listed":"")+'</span>'+(facets.length?'<button type="button" class="linkbtn" data-dbdall="1">Show all of '+esc(WF_NAME[dbState.wf]||"this workflow")+'</button>':"")+'</div>';
+  box.innerHTML='<section class="dbdrill"><div class="body">'+head+chips+tools+(shown.length?'<div class="plist">'+shown.map(i=>planItem(i,mgr,(d.people||[]))).join("")+'</div>':'<div class="empty">Nothing here.</div>')+(list.length>shown.length?'<div style="margin-top:8px"><button type="button" class="btn outline sm" data-dbdmore="1">Show '+Math.min(50,list.length-shown.length)+' more</button></div>':"")+'</div></section>';
+}
+function dbDrillCsv(){const d=dbDrillState;if(!d||!d.last)return;const nl=String.fromCharCode(13,10),q=v=>{const s=String(v==null?"":v);return /[",;]/.test(s)||s.includes(String.fromCharCode(10))||/^[=+@]/.test(s)?'"'+(/^[=+@]/.test(s)?"'":"")+s.split('"').join('""')+'"':s;};
+  const rows=[["Reference","Title","Client","Molecule","Workflow","Owner","IRD","Due","Working days left","Overdue","Priority"]].concat(dbDrillSorted(d.last.items).map(i=>[i.ref,i.title,i.clientName||"",i.molecule||"",WF_NAME[i.workflow]||i.workflow,i.owner||"",i.ird||"",i.due||"",i.daysLeft==null?"":i.daysLeft,i.overdue?"yes":"",(i.priority&&i.priority.level)||""]));
+  const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([rows.map(r=>r.map(q).join(",")).join(nl)],{type:"text/csv;charset=utf-8"}));a.download="literasift-"+dbState.wf+"-"+d.metric+"-"+istDay()+".csv";document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove();},500);}
+function dbDrillWire(people){
+  const box=$("dbbox");if(!box)return;if(dbDrillState){dbDrillState.people=people;dbDrillLoad(false);}
+  if(box.dataset.drillWired)return;box.dataset.drillWired="1";
+  box.addEventListener("click",ev=>{const t=ev.target.closest("[data-dbm],[data-dbcl],[data-dbmol],[data-dbowner],[data-dbdm],[data-dbdmore],[data-dbdclose],[data-dbdall],[data-dbdcsv],[data-dbdplan]");if(!t||t.closest(".plitem"))return;
+    if(t.dataset.dbm){dbDrill({metric:t.dataset.dbm,people});return;}
+    if(t.dataset.dbcl!==undefined){dbDrill({client:t.dataset.dbcl,clientName:t.dataset.dbname||"",molecule:"",people});return;}
+    if(t.dataset.dbmol!==undefined){dbDrill({client:t.dataset.dbmolcl||"",clientName:t.dataset.dbname||"",molecule:t.dataset.dbmol,people});return;}
+    if(t.dataset.dbowner!==undefined){dbDrill({owner:t.dataset.dbowner,ownerName:t.dataset.dbname||"Unassigned",people});return;}
+    const d=dbDrillState;if(!d)return;
+    if(t.dataset.dbdm){d.metric=t.dataset.dbdm;d.shown=50;dbDrillLoad(false);return;}
+    if(t.dataset.dbdmore){d.shown+=50;dbDrillPaint();return;}
+    if(t.dataset.dbdall){dbDrill({metric:d.metric,people});return;}
+    if(t.dataset.dbdcsv){dbDrillCsv();return;}
+    if(t.dataset.dbdplan){plState.wf=dbState.wf;plState.sel=d.metric==="overdue"?"overdue":(d.due||"");tab="Planner";render();return;}
+    if(t.dataset.dbdclose){dbDrillState=null;$("dbdrill").innerHTML="";return;}
+  });
+  let tm=null;box.addEventListener("input",ev=>{if(ev.target.id!=="dbdtext"||!dbDrillState)return;clearTimeout(tm);const v=ev.target.value;tm=setTimeout(()=>{dbDrillState.text=v;dbDrillLoad(false).then(()=>{const f=$("dbdtext");if(f){f.focus();try{f.setSelectionRange(v.length,v.length);}catch(e){}}});},300);});
+  box.addEventListener("keydown",ev=>{const t=ev.target;if((ev.key==="Enter"||ev.key===" ")&&t&&t.dataset&&t.dataset.dbmol!==undefined){ev.preventDefault();t.click();}});
+  box.addEventListener("change",ev=>{if(ev.target.id==="dbdsort"&&dbDrillState){dbDrillState.sort=ev.target.value;dbDrillPaint();}});
+}
 async function loadDashboard(){
   const box=$("dbbox");if(!box)return;const mgr=data.viewer.role==="manager",allowed=wfAllowed();if(!allowed.includes(dbState.wf))dbState.wf=allowed[0];
   try{
     const r=await api("dashboard",{workflow:dbState.wf,person:mgr?dbState.person:undefined,client:dbState.client});if(!$("dbbox"))return;
-    const k=r.kpi,tile=(l,n,t,go)=>'<div class="qstat'+(go?" click":"")+'"'+(go?' data-plgo="'+go+'"':"")+'><span class="sub">'+l+'</span><b'+(t&&n?' style="color:var(--'+t+')"':"")+'>'+n+'</b></div>';
+    const k=r.kpi,tile=(l,n,t,m)=>(m?'<button type="button" class="qstat click" data-dbm="'+m+'" title="Show these items">':'<div class="qstat">')+'<span class="sub">'+l+'</span><b'+(t&&n?' style="color:var(--'+t+')"':"")+'>'+n+'</b>'+(m?'</button>':'</div>');
     const tabs='<div class="steptiles">'+allowed.map(w=>'<button type="button" class="steptile'+(w===dbState.wf?" on":"")+'" data-dbwf="'+w+'"><span class="st-n">'+({screening:"1",qc:"2",medical:"3"})[w]+'</span><span class="st-t"><b>'+WF_NAME[w]+'</b><span class="sub">'+({screening:"Screen and route to QC",qc:"Check and route on",medical:"Review, sign, release"})[w]+'</span></span></button>').join("")+'</div>';
     const who=mgr?'<label class="fl" style="max-width:260px;margin:6px 0 12px"><span class="sub">Show</span><select id="dbperson"><option value="">Everyone</option>'+r.people.filter(p=>p.email).map(p=>'<option value="'+esc(p.email)+'"'+(dbState.person===p.email?" selected":"")+'>'+esc(p.name)+'</option>').join("")+'</select></label>':"";
     const dtile=(l,n,kind)=>'<button type="button" class="qstat click" data-docreq="'+kind+'" title="Show who asked, the IRD and why"><span class="sub">'+l+'</span><b'+(n?' style="color:var(--amber)"':'')+'>'+n+'</b></button>';
-    const strip='<div class="qstrip">'+tile("Open",k.open,"")+tile("Overdue",k.overdue,"red","overdue")+tile("Due today",k.dueToday,"amber")+tile("Next 5 days",k.thisWeek,"")+tile("High priority",k.high,"red")+tile("Done in 7 days",r.completed7d,"green")+(r.onTimeRate!==null?tile("On time",r.onTimeRate+"%",r.onTimeRate>=90?"green":"amber"):"")+'</div>';
+    const strip='<div class="qstrip">'+tile("Open",k.open,"","open")+tile("Overdue",k.overdue,"red","overdue")+tile("Due today",k.dueToday,"amber","dueToday")+tile("Next 5 days",k.thisWeek,"","thisWeek")+tile("High priority",k.high,"red","high")+tile("Done in 7 days",r.completed7d,"green")+(r.onTimeRate!==null?tile("On time",r.onTimeRate+"%",r.onTimeRate>=90?"green":"amber"):"")+'</div>';
     const bars=workloadInfographic(r.days);
     const cl=Object.entries(r.byClient).map(([c,ms])=>{const tot=Object.values(ms).reduce((n,m)=>n+m.open,0);return '<div class="row" style="align-items:flex-start"><span><b>'+esc(c)+'</b><div class="sub">'+Object.entries(ms).map(([m,v])=>esc(m)+' '+v.open+(v.overdue?' <span style="color:var(--red)">('+v.overdue+' late)</span>':"")).join(" · ")+'</span></span><b style="margin-left:auto;padding-left:14px">'+tot+'</b></div>';}).join("");
-    const maxOpen=Math.max(1,...(r.clientCards||[]).map(c=>c.open)),card=c=>'<div class="ccard'+(c.overdue?" late":"")+'"><div class="cc-top"><b>'+esc(c.client)+'</b><span class="sub">'+(c.nextDue?"next due "+esc(c.nextDue):"")+'</span></div><div class="cc-bar"><i style="width:'+Math.round(c.open/maxOpen*100)+'%"></i></div><div class="cc-nums"><span><b>'+c.open+'</b> open</span><span'+(c.overdue?' style="color:var(--red)"':"")+'><b>'+c.overdue+'</b> overdue</span><span><b>'+c.high+'</b> high</span><span><b>'+c.serious+'</b> serious</span></div><div class="cc-nums"><span><b>'+(c.articles||0)+'</b> articles pulled</span><span><b>'+(c.pulledWeek||0)+'</b> in the last 7 days</span></div>'+c.molecules.map(m=>'<div class="cc-row"><span>'+esc(m.molecule)+'</span><span class="sub">'+m.open+(m.overdue?' · <b style="color:var(--red)">'+m.overdue+' late</b>':"")+(m.serious?' · '+m.serious+' serious':"")+(m.nextDue?' · due '+esc(m.nextDue):"")+'</span></div>').join("")+'</div>';
+    const maxOpen=Math.max(1,...(r.clientCards||[]).map(c=>c.open)),card=c=>'<div class="ccard'+(c.overdue?" late":"")+'"><div class="cc-top"><button type="button" class="linkbtn" data-dbcl="'+esc(c.id||"none")+'" data-dbname="'+esc(c.client)+'" title="Show the open items for this client"><b>'+esc(c.client)+'</b></button><span class="sub">'+(c.nextDue?"next due "+esc(c.nextDue):"")+'</span></div><div class="cc-bar"><i style="width:'+Math.round(c.open/maxOpen*100)+'%"></i></div><div class="cc-nums"><span><b>'+c.open+'</b> open</span><span'+(c.overdue?' style="color:var(--red)"':"")+'><b>'+c.overdue+'</b> overdue</span><span><b>'+c.high+'</b> high</span><span><b>'+c.serious+'</b> serious</span></div><div class="cc-nums"><span><b>'+(c.articles||0)+'</b> articles pulled</span><span><b>'+(c.pulledWeek||0)+'</b> in the last 7 days</span></div>'+c.molecules.map(m=>'<div class="cc-row click" role="button" tabindex="0" data-dbmol="'+esc(m.molecule)+'" data-dbmolcl="'+esc(c.id||"none")+'" data-dbname="'+esc(c.client)+'" title="Show the open items for this molecule"><span>'+esc(m.molecule)+'</span><span class="sub">'+m.open+(m.overdue?' · <b style="color:var(--red)">'+m.overdue+' late</b>':"")+(m.serious?' · '+m.serious+' serious':"")+(m.nextDue?' · due '+esc(m.nextDue):"")+'</span></div>').join("")+'</div>';
     const clSec='<section style="grid-column:1/-1"><div class="body"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 10px"><h3 style="margin:0">Clients and molecules</h3>'+((r.clients||[]).length?'<select id="dbclient" aria-label="Client"><option value="">All clients</option>'+r.clients.map(c=>'<option value="'+esc(c.id)+'"'+(dbState.client===c.id?" selected":"")+'>'+esc(c.name)+'</option>').join("")+'</select>':"")+(data.clientAdmin?'<button type="button" class="btn outline sm" data-go-clients="1" style="margin-left:auto">Manage in Clients</button>':"")+'</div>'+((r.clientCards||[]).length?'<div class="ccgrid">'+r.clientCards.map(card).join("")+'</div>':'<div class="empty">Nothing open.</div>')+'</div></section>';
-    const ppl=mgr?'<section><div class="body"><h3 style="margin:0 0 6px">People</h3>'+table(["Person","Open","Overdue","High","Done 7d","Capacity"],r.people.map(p=>['<b>'+esc(p.name)+'</b>',String(p.open),p.overdue?'<b style="color:var(--red)">'+p.overdue+'</b>':"0",String(p.high),String(p.completed7d),p.capacity?String(p.capacity):"-"]),"No one has work here.")+'</div></section>':"";
+    const ppl=mgr?'<section><div class="body"><h3 style="margin:0 0 6px">People</h3>'+table(["Person","Open","Overdue","High","Done 7d","Capacity"],r.people.map(p=>['<button type="button" class="linkbtn" data-dbowner="'+esc(p.email)+'" data-dbname="'+esc(p.name)+'"><b>'+esc(p.name)+'</b></button>',String(p.open),p.overdue?'<b style="color:var(--red)">'+p.overdue+'</b>':"0",String(p.high),String(p.completed7d),p.capacity?String(p.capacity):"-"]),"No one has work here.")+'</div></section>':"";
     const nx='<h3 class="cg-title">Next up</h3>'+(r.next.length?'<div class="plist">'+r.next.map(i=>planItem(i,mgr,[])).join("")+'</div>':'<div class="empty">Nothing waiting.</div>');
-    box.innerHTML=dbCountsHtml()+tabs+who+strip+'<div class="qstrip" style="margin-top:8px">'+dtile("Full texts required",(r.docReq||{}).fulltext||0,"fulltext")+dtile("Translations required",(r.docReq||{}).translation||0,"translation")+'</div>'+'<p class="sub" style="margin:0 0 12px">'+esc(r.label)+': '+r.timeline.days+' working days from the IRD'+(r.workflow==="screening"?" to screen and route to QC":"")+'. Managers can change the days per molecule on the Clients page.</p>'+'<div id="dbcaseactivity"></div>'+casesMixHtml(r)+'<div class="dgrid">'+bars+clSec+'</div>'+ppl+nx;dbCountsWire();dashboardCaseActivityWire(r.caseActivity||[]);
+    box.innerHTML=dbCountsHtml()+tabs+who+strip+'<div class="qstrip" style="margin-top:8px">'+dtile("Full texts required",(r.docReq||{}).fulltext||0,"fulltext")+dtile("Translations required",(r.docReq||{}).translation||0,"translation")+'</div>'+'<div id="dbdrill"></div>'+'<p class="sub" style="margin:0 0 12px">'+esc(r.label)+': '+r.timeline.days+' working days from the IRD'+(r.workflow==="screening"?" to screen and route to QC":"")+'. Managers can change the days per molecule on the Clients page.</p>'+'<div id="dbcaseactivity"></div>'+casesMixHtml(r)+'<div class="dgrid">'+bars+clSec+'</div>'+ppl+nx;dbCountsWire();dbDrillWire(r.people||[]);dashboardCaseActivityWire(r.caseActivity||[]);
   }catch(e){box.innerHTML='<div class="sub">'+esc(e.message)+'</div>';}
 }
 // Screened: Rejected and Safety present articles by client, with the DE comment highlighted, and a minimal QC re-check (Agree / Send back with a comment).
@@ -16805,6 +16871,7 @@ document.addEventListener("click",event=>{
   if(target.dataset.showkey){const f=$("aikeyfield");if(f){f.type=f.type==="password"?"text":"password";target.textContent=f.type==="password"?"Show":"Hide";}return;}
   if(target.dataset.plwf!==undefined){plState.wf=target.dataset.plwf;loadPlanner();return;}
   if(target.dataset.plview){plState.view=target.dataset.plview;loadPlanner();return;}
+  if(target.dataset.plday&&tab==="Dashboard"&&$("dbdrill")&&target.closest("#dbbox")){dbDrill({due:target.dataset.plday,metric:"open",people:(dbDrillState&&dbDrillState.people)||[]});return;}
   if(target.dataset.plday){plState.sel=plState.sel===target.dataset.plday?"":target.dataset.plday;if(tab!=="Planner"){tab="Planner";render();return;}loadPlanner();return;}
   if(target.dataset.planchor!==undefined){const n=Number(target.dataset.planchor);plState.anchor=n===0?todayStr():addIso(plState.anchor||todayStr(),n*(plState.view==="week"?7:30));loadPlanner();return;}
   if(target.dataset.plgo){plState.sel=target.dataset.plgo==="planner"?"":"overdue";tab="Planner";render();return;}
