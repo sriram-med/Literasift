@@ -1,3 +1,5 @@
+import { placeboAdjusted, fetchInteractionText, interactionMentions } from "./modules/medical-context.js";
+import { FLAGS, flagOn, flagList } from "./modules/flags.js";
 const KEY = "bench.json";
 const blank = () => ({ profiles: [], watches: [], articles: {}, assignments: [], runs: [], cases: [] });
 const day = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
@@ -441,7 +443,7 @@ async function importPmidList(env, list, portfolio, molecule, windowTo = "", cli
       state.assignments.push(item); placedIds.push(id);
     }
     // The batch lists only what is new to this client: an article it already held keeps its place in its folder instead of appearing again under today's range.
-    const made = { id:crypto.randomUUID(), source:"PubMed", portfolio, molecule, from:today, to:today, count:placedIds.length, ids:placedIds, requested:list.length, newCount:newIds.length, heldCount:heldIds.length, time:new Date().toISOString(), query:"PMID list (" + list.length + " requested)", status:"Imported" };
+    const made = { id:crypto.randomUUID(), source:"PubMed", portfolio, molecule, from:today, to:today, count:placedIds.length, ids:placedIds, requested:list.length, newCount:newIds.length, heldCount:heldIds.length, time:new Date().toISOString(), mode:"pmids", query:"PMID list (" + list.length + " requested)", status:"Imported" };
     for (const id of newIds) if (state.articles[id] && !state.articles[id].firstRunId) { state.articles[id].firstRunId = made.id; state.articles[id].firstSeenAt = made.time; }
     state.runs.unshift(made);
     return made;
@@ -760,6 +762,39 @@ async function completeRun(env, runId, { total = null, rounds = 6 } = {}) {
   }
   return run;
 }
+// Continuous surveillance (feature flag "continuous_surveillance", enterprise release E1). Every 15 minutes each molecule's saved search is run for the
+// last three days of articles added to PubMed, and articles not held yet are imported at once. Nothing is recorded as a pull run, so discovery never
+// counts as coverage: the scheduled pull still searches its whole window and reconciles it independently (articles already held are not duplicated).
+const CONTINUOUS_EVERY_MS = 15 * 60000;
+function continuousDue(state, now = Date.now()) {
+  if (!flagOn(state, "continuous_surveillance") || state.settings?.autoPull === false) return [];
+  const last = state.continuous || {}, paused = w => (state.clients || []).find(c => c.id === w.client)?.autoPull === false;
+  return state.watches.filter(w => w.molecule && w.auto !== false && !paused(w) && now - Date.parse(last[watchKey(w)]?.at || 0) >= CONTINUOUS_EVERY_MS)
+    .sort((a, b) => String(last[watchKey(a)]?.at || "").localeCompare(String(last[watchKey(b)]?.at || "")));
+}
+async function continuousPass(env, { limit = 10 } = {}) {
+  const { state } = await load(env), due = continuousDue(state).slice(0, limit), cfg = withSettings(env, state), today = day(), out = [];
+  for (const w of due) {
+    const k = watchKey(w), at = new Date().toISOString();
+    try {
+      const rng = pullRange(state, w), from = [addDays(today, -2), rng.from].filter(isDate).sort().pop(), to = rng.until && rng.until < today ? rng.until : today;
+      if (from > to) { out.push({ k, w, at, found:0, added:0, skipped:true }); continue; }
+      const spec = searchSpec(state, w, {}), term = searchTerm(spec.query, from, to, queryFieldFor(state, w));
+      const { esearchresult: r } = await withRetry(cfg, () => pubmed(cfg, "esearch", { term, retmode:"json", retmax:"10000" }));
+      if (spec.mode === "pubmed" && looseNames(spec, warnList(r)).length) { out.push({ k, w, at, found:0, added:0, error:looseError(looseNames(spec, warnList(r))).slice(0, 200) }); continue; }
+      const cur = (await load(env)).state, held = new Set(cur.assignments.filter(a => samePf(w, a.portfolio) && (a.molecules || []).includes(w.molecule) && cur.articles[a.pmid]).map(a => a.pmid));
+      const fresh = uniq((r?.idlist || []).map(String)).filter(id => /^\d+$/.test(id) && !held.has(id)).slice(0, 500);
+      let added = 0; if (fresh.length) { const got = await importPmidList(env, fresh.map(pmid => ({ pmid })), w.portfolio, w.molecule, "", w.client || ""); added = got.added.length; }
+      out.push({ k, w, at, found:fresh.length, added, from, to });
+    } catch (error) { out.push({ k, w, at, found:0, added:0, error:String(error.message || error).slice(0, 200) }); }
+  }
+  if (out.length) await write(env, data => {
+    data.continuous ||= {}; for (const x of out) data.continuous[x.k] = { at:x.at, found:x.found, added:x.added, ...(x.error ? { error:x.error } : {}) };
+    const keep = new Set(data.watches.map(watchKey)); for (const k of Object.keys(data.continuous)) if (!keep.has(k)) delete data.continuous[k];
+    data.continuousLog = [{ at:new Date().toISOString(), checked:out.length, added:out.reduce((n, x) => n + x.added, 0), errors:out.filter(x => x.error).length, molecules:out.filter(x => x.added).map(x => ({ client:x.w.portfolio, molecule:x.w.molecule, added:x.added })).slice(0, 20) }, ...(data.continuousLog || [])].slice(0, 50);
+  });
+  return { checked:out.length, added:out.reduce((n, x) => n + x.added, 0), errors:out.filter(x => x.error).map(x => ({ portfolio:x.w.portfolio, molecule:x.w.molecule, error:x.error })), remaining:Math.max(0, continuousDue((await load(env)).state).length) };
+}
 async function runImport(env, runId, budget = 12, { respectBackoff = false } = {}) {
   env = withSettings(env, (await load(env)).state);
   const tried = new Map(), lanes = Math.max(1, Math.min(6, Number(env.IMPORT_LANES ?? 1)));
@@ -837,6 +872,9 @@ function ledgerFor(state, watch, field = AUTO_FIELD) {
     // by the same date basis (or "any date", which covers both), with exactly the molecule's own search for that day, and only where it found everything.
     // It fills days no automatic pull has tried; a day an automatic pull failed on stays visible until it is retried.
     if (r.portfolio !== watch.portfolio || (r.molecule || "") !== (watch.molecule || "")) continue;
+    // A PMID-list import (late-arrival sweep, alert e-mail, continuous discovery) fetched named articles, not a searched date range: it never counts as coverage.
+    // Older records have no mode, so they are recognised by their query text.
+    if (r.mode === "pmids" || /^PMID list \(/.test(r.query || "")) continue;
     if (r.mode && r.mode !== "monitor") { if ((r.dateField || "crdt") === field || r.dateField === "any") manual.push(r); continue; }
     if ((r.dateField || "crdt") !== field) continue;
     const wins = r.windows?.length ? r.windows : [{ from:r.from, to:r.to, state:r.status === "Imported" ? "reconciled" : "failed", attempts:0, error:r.error || "" }];
@@ -1355,103 +1393,6 @@ async function fetchLabel(env, name, opts = {}) {
   } catch (e) { error = "The label service could not be reached: " + String(e.message).slice(0, 100); }
   const out = { name, fetchedAt:new Date().toISOString(), label, error };
   if (!error) { try { await env.BUCKET.put(key, JSON.stringify(out), { httpMetadata:{ contentType:"application/json" } }); } catch { /* cache only */ } }
-  return out;
-}
-// ---- Placebo-adjusted frequency of a drug–event pair (attributable fraction) -------------------------------------------------
-// Method from drug-label-attributable-fractions (MIT, Zhida Xu et al.; see THIRD_PARTY_NOTICES.md): the conventional estimator ("AF 1.0")
-// of that work — Mantel–Haenszel risk ratio over placebo-controlled trials on ClinicalTrials.gov, attributable fraction = 1 − 1/RR — and its
-// arm rules (placebo words, a double-dummy arm that names the drug is not placebo, a "Total" column is not an arm). The hierarchical
-// estimator of the paper (AF 3.x) is not ported; this is the plain pooled estimate, with the same evidence threshold before it is called.
-const PLACEBO_RX = /\b(placebos?|sham|vehicle|dummy|saline|sugar pill|matching tablet|matched tablet)\b/i;
-const TOTAL_ARM_RX = /^(total|all participants|all subjects|all patients|overall|all randomi[sz]ed)\b/i;
-const aeNorm = t => String(t || "").toLowerCase().replace(/\s+/g, " ").trim();
-function mhRiskRatio(rows) {
-  let R = 0, S = 0, V = 0;
-  for (const { a, c, n1, n0 } of rows) { const T = n1 + n0; if (!T) continue; R += a * n0 / T; S += c * n1 / T; V += (n1 * n0 * (a + c) - a * c * T) / (T * T); }
-  if (R <= 0 || S <= 0) return null;
-  const lr = Math.log(R / S), v = V / (R * S), se = v > 0 ? Math.sqrt(v) : NaN;
-  if (!Number.isFinite(se)) return null;
-  const lo = Math.exp(lr - 1.96 * se), hi = Math.exp(lr + 1.96 * se);
-  return { rr:Math.exp(lr), rrLo:lo, rrHi:hi, af:1 - Math.exp(-lr), afLo:1 - 1 / lo, afHi:1 - 1 / hi, logRr:lr, se };
-}
-// One trial's contrast for the event: pooled drug arms against pooled placebo arms. A trial counts only if it lists the event at all (registry convention).
-function trialContrast(study, drugNames, event) {
-  const ps = study.protocolSection || {}, ae = study.resultsSection?.adverseEventsModule, nct = ps.identificationModule?.nctId || "";
-  if (!ae || !nct) return null;
-  const names = drugNames.map(aeNorm).filter(n => n.length >= 3), hasDrug = t => names.some(n => new RegExp("\\b" + n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\b", "i").test(t));
-  const arms = (ps.armsInterventionsModule?.armGroups || []).map(a => ({ label:aeNorm(a.label), type:a.type || "", text:aeNorm((a.label || "") + " " + (a.description || "") + " " + (a.interventionNames || []).join(" ")) }));
-  const role = g => { const title = String(g.title || "").trim(), text = aeNorm(title + " " + (g.description || ""));
-    if (TOTAL_ARM_RX.test(title)) return "";
-    const arm = arms.find(a => a.label && (aeNorm(title) === a.label || text.includes(a.label)));
-    if (arm && /PLACEBO_COMPARATOR|SHAM_COMPARATOR/.test(arm.type)) return "placebo";
-    if (PLACEBO_RX.test(text) && !hasDrug(text)) return "placebo";
-    if (hasDrug(text) || (arm && hasDrug(arm.text))) return "drug";
-    return ""; };
-  const groups = (ae.eventGroups || []).map(g => ({ id:g.id, role:role(g), title:g.title || "" }));
-  const pl = groups.filter(g => g.role === "placebo"), dr = groups.filter(g => g.role === "drug");
-  if (!pl.length || !dr.length) return null;
-  const want = aeNorm(event), hit = { }, atRisk = {};
-  let listed = false;
-  for (const kind of ["seriousEvents", "otherEvents"]) for (const ev of ae[kind] || []) {
-    const match = aeNorm(ev.term) === want; if (match) listed = true;
-    for (const st of ev.stats || []) { if (st.numAtRisk != null) atRisk[st.groupId] = Math.max(atRisk[st.groupId] || 0, Number(st.numAtRisk) || 0);
-      if (match && st.numAffected != null) hit[st.groupId] = Math.max(hit[st.groupId] || 0, Number(st.numAffected) || 0); }
-  }
-  for (const g of groups) if (atRisk[g.id] == null) { const ga = (ae.eventGroups || []).find(x => x.id === g.id); const n = Number(ga?.otherNumAtRisk ?? ga?.seriousNumAtRisk); if (Number.isFinite(n)) atRisk[g.id] = n; }
-  if (!listed) return null;
-  const sum = (gs, m) => gs.reduce((n, g) => n + (m[g.id] || 0), 0);
-  const out = { nct, title:String(ps.identificationModule?.briefTitle || "").slice(0, 200), a:sum(dr, hit), n1:sum(dr, atRisk), c:sum(pl, hit), n0:sum(pl, atRisk), drugArms:dr.map(g => g.title).slice(0, 4), placeboArms:pl.map(g => g.title).slice(0, 4) };
-  return out.n1 > 0 && out.n0 > 0 ? out : null;
-}
-const placeboCache = new Map();
-async function placeboAdjusted(env, drugNames, event, { pages = 4 } = {}) {
-  const key = drugNames.map(aeNorm).join("|") + "#" + aeNorm(event), hit = placeboCache.get(key);
-  if (hit && Date.now() - hit.at < 24 * 3600000) return hit.value;
-  const trials = [], seen = new Set(); let token = "", searched = 0;
-  for (let p = 0; p < pages; p++) {
-    const u = new URL("https://clinicaltrials.gov/api/v2/studies");
-    u.searchParams.set("query.intr", drugNames[0]); u.searchParams.set("query.term", "placebo"); u.searchParams.set("aggFilters", "results:with");
-    u.searchParams.set("fields", "protocolSection.identificationModule,protocolSection.armsInterventionsModule,resultsSection.adverseEventsModule"); u.searchParams.set("pageSize", "50");
-    if (token) u.searchParams.set("pageToken", token);
-    const res = await fetch(u, { signal:AbortSignal.timeout(25000), headers:{ Accept:"application/json" } });
-    if (!res.ok) throw new Error("ClinicalTrials.gov answered HTTP " + res.status + ".");
-    const d = await res.json(); searched += (d.studies || []).length;
-    for (const st of d.studies || []) { const t = trialContrast(st, drugNames, event); if (t && !seen.has(t.nct)) { seen.add(t.nct); trials.push(t); } }
-    token = d.nextPageToken || ""; if (!token) break;
-  }
-  const est = mhRiskRatio(trials), events = trials.reduce((n, t) => n + t.a + t.c, 0);
-  // The same evidence threshold as the source analysis: at least two trials and twenty events before a pooled figure is given.
-  const enough = trials.length >= 2 && events >= 20;
-  const value = { drug:drugNames[0], event, searched, trials, events, estimate:enough ? est : null, enough, asOf:day(),
-    method:"Mantel–Haenszel risk ratio over placebo-controlled trials with results on ClinicalTrials.gov; attributable fraction = 1 − 1/RR (method of drug-label-attributable-fractions, MIT).",
-    note:!trials.length ? "No placebo-controlled trial with results lists this event for this drug." : !enough ? "Too little evidence for a pooled figure (needs at least 2 trials and 20 events); the trials found are listed." : "" };
-  placeboCache.set(key, { at:Date.now(), value }); if (placeboCache.size > 300) placeboCache.delete(placeboCache.keys().next().value);
-  return value;
-}
-// ---- Known drug–drug interactions from the labels ----------------------------------------------------------------------------
-// Idea from pharmaceutical-ai-safety-engine (MIT, K. I. Mexi): its triage shows, for a report with several drugs, the pair most likely to
-// interact and whether that interaction is already known. Its graph model is trained on a DrugBank-derived network that may not be used
-// commercially, so only the "is it known?" half is done here, from the FDA labels (openFDA, CC0): the drug-interaction, contraindication and
-// warning sections of each drug's label are searched for the other drug's names.
-async function fetchInteractionText(env, name) {
-  const key = "ddilabel/" + slugOf(name) + ".json";
-  try { const c = await env.BUCKET.get(key); if (c) { const x = JSON.parse(await c.text()); if (Date.now() - Date.parse(x.fetchedAt) < 30 * 86400000) return x; } } catch { /* refetch */ }
-  const q = encodeURIComponent('openfda.generic_name:"' + name + '"') + "+" + encodeURIComponent('openfda.brand_name:"' + name + '"') + "+" + encodeURIComponent('openfda.substance_name:"' + name + '"');
-  const res = await fetch("https://api.fda.gov/drug/label.json?search=" + q + "&limit=5" + (env.OPENFDA_API_KEY ? "&api_key=" + encodeURIComponent(env.OPENFDA_API_KEY) : ""), { signal:AbortSignal.timeout(15000) });
-  if (!res.ok && res.status !== 404) throw new Error("openFDA answered HTTP " + res.status + ".");
-  const results = res.ok ? (await res.json()).results || [] : [], keys = ["drug_interactions", "contraindications", "warnings_and_cautions", "boxed_warning", "warnings"];
-  const best = results.slice().sort((a, b) => String(b.drug_interactions || "").length - String(a.drug_interactions || "").length)[0];
-  const out = { name, fetchedAt:new Date().toISOString(), found:Boolean(best), setId:best?.set_id || "", effective:best?.effective_time || "", sections:Object.fromEntries(keys.map(k => [k, String((best?.[k] || []).join(" ")).slice(0, 60000)]).filter(([, v]) => v)) };
-  try { await env.BUCKET.put(key, JSON.stringify(out), { httpMetadata:{ contentType:"application/json" } }); } catch { /* cache only */ }
-  return out;
-}
-function interactionMentions(label, otherNames) {
-  const names = [...new Set(otherNames.map(n => String(n || "").trim()).filter(n => n.length >= 4))], out = [];
-  const titles = { drug_interactions:"Drug interactions", contraindications:"Contraindications", warnings_and_cautions:"Warnings and precautions", boxed_warning:"Boxed warning", warnings:"Warnings" };
-  for (const [k, text] of Object.entries(label.sections || {})) for (const sentence of text.split(/(?<=[.;])\s+/)) {
-    const hit = names.find(n => new RegExp("\\b" + n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\b", "i").test(sentence));
-    if (hit && out.length < 6) out.push({ section:titles[k] || k, name:hit, text:sentence.trim().slice(0, 400) });
-  }
   return out;
 }
 function matchEventInLabel(sections, terms) {
@@ -7454,7 +7395,7 @@ async function apiCore(request, env, path) {
       cases:await Promise.all(visibleCases.map(async c => { const a = localAssessment(c.data); return { ...c, evidenceReviewPending:caseEvidenceDelta(state, c).changes.length>0, canEdit:canEditCase(state, viewer, c), signature_intact:await signatureIntact("case", c, state.articles[c.pmid]), assessment:{ valid:a.validity.valid_icsr, missing:a.validity.missing, score:a.qc.score, ready:a.qc.ready_for_medical_review } }; })),
       routing, archivedArticles, missedAlerts, missedCheck:state.missedCheck || null, dictionaries:manager ? (state.dictionaries || {}) : {}, memberships:manager ? (state.memberships || []) : [], meddraInfo:state.meddra || null, stages:STAGE_LABEL, caseMeta:Object.fromEntries(visibleCases.map(c => [c.id, { timeline:caseTimeline(state, c), clinical:clinicalSummary(c), triage:triageFor(state, c), ird:caseIrd(state, c), stageDue:caseStageDue(state, c), wdLeft:(() => { const d = caseStageDue(state, c); return d ? workingDaysBetween(day(), d, timelines(state)) : null; })(), client:watchFor(state, c.portfolio, c.molecule || "")?.client || "" }])), assignmentStages:Object.fromEntries(state.assignments.filter(a => mayAccess(state, viewer, a)).map(a => [a.id, stageOf(a)])), caseFolders:state.caseFolders || [], standardTags:STANDARD_TAGS, archiveReasons:ARCHIVE_REASONS, deletedCases:manager ? (state.deletedCases || []).slice(-200) : [], viewerRoles:[...new Set([...(state.memberships || []).filter(m => m.email === viewer?.email).map(m => m.role), ...(state.profiles.find(p => p.email === viewer?.email && p.role === "reviewer" && !p.roles && legacyScreens(state, p)) ? ["screener"] : [])])],
       notify:(() => { const mine = (state.notifications || []).filter(n => n.to === email); return { unread:mine.filter(n => !n.read).length, items:mine.slice(-20).reverse() }; })(), monitoring:monitoringCounts(state, viewer), caseQc:{ codes:CASE_QC_CODES, checklist:DEFAULT_QC_CHECKLIST, mrChecklist:DEFAULT_MR_CHECKLIST },
-      series:seriesSummary(visibleCases.filter(c => !c.archived)), config:{ pullWeek:weekMode(state), defaultSchedule:scheduleOf(state.settings?.defaultSchedule), syncAiAuthorizedText:manager && state.settings?.syncAiAuthorizedText === true, timelines:timelines(state), myPortfolios:myPf, syncAutoScreen:state.settings?.syncAutoScreen !== false, syncActivePortfolios:state.settings?.syncActivePortfolios || [], syncMode:syncMode(state), syncAiPortfolios:manager ? (state.settings?.syncAiPortfolios || []) : [], automation:{ submit:state.settings?.automation?.submit !== false, auto:state.settings?.automation?.auto !== false, smpc:state.settings?.automation?.smpc !== false, ai:state.settings?.automation?.ai === true }, ai:(() => { const c = aiConfig(env, state); return { available:c.enabled && c.hasKey && c.monthlyTokens > 0, paused:c.paused, ...(manager ? { enabled:state.settings?.ai?.enabled === true, model:c.model, monthlyTokens:c.monthlyTokens, perCaseTokens:c.perCaseTokens, hasKey:c.hasKey, keySource:c.keySource, used:aiUsed(state), month:aiMonth() } : {}) }; })(), retrievalKeys:{ core:Boolean(env.CORE_API_KEY || state.settings?.coreApiKey), springer:Boolean(env.SPRINGER_API_KEY || state.settings?.springerApiKey), wiley:Boolean(env.WILEY_TDM_TOKEN || state.settings?.wileyTdmToken), elsevier:Boolean(env.ELSEVIER_API_KEY || state.settings?.elsevierApiKey), elsevierInst:Boolean(env.ELSEVIER_INSTTOKEN || state.settings?.elsevierInsttoken) }, sender:{ org:state.settings?.senderOrg || "", name:state.settings?.senderName || "", email:state.settings?.senderEmail || "", phone:state.settings?.senderPhone || "", country:state.settings?.senderCountry || "", type:state.settings?.senderType || "" }, whoUmc:WHO_UMC, ageGroups:AGE_GROUPS, proxyPrefix:state.settings?.proxyPrefix || "", autoIcsr:state.settings?.autoIcsr !== false, qcAllExcluded:state.settings?.qcAllExcluded !== false, irdWeekday:irdWeekday(state), countDefault:["publication", "any"].includes(state.settings?.countDefault) ? state.settings.countDefault : "alerts", qcCodes:QC_CODES, overlapDefault:state.settings?.overlapDefault === "once" ? "once" : "each", autoArchiveRejected:state.settings?.autoArchiveRejected !== false, autoAssignCases:state.settings?.autoAssignCases !== false, e2b:{ sender:state.settings?.senderId || "", receiver:state.settings?.receiverId || "" }, esign:{ approvers:state.settings?.esignApprovers || "manager", fourEyes:state.settings?.esignFourEyes === true, reauth:Boolean(env.HOST_ACCOUNTS) }, ime:await loadIme(env).then(v => v?.info?.count ? { loaded:true, ...v.info } : { loaded:false }), imePromotions:manager ? state.settings?.imePromotions || [] : [], ma:state.settings?.marketAuth || [], countries:COUNTRIES.map(c => c[0]), caseStatuses, pvNexus:{ url:manager ? state.settings?.pvNexusUrl || "" : "", urlFromEnv:Boolean(env.PV_NEXUS_URL), tokenSet:Boolean(env.PV_NEXUS_TOKEN || state.settings?.pvNexusToken), configured:Boolean(env.PV_NEXUS_URL || state.settings?.pvNexusUrl) }, ncbi:{ email:state.settings?.ncbiEmail || "", emailFromEnv:Boolean(env.NCBI_EMAIL), keySet:Boolean(env.NCBI_API_KEY || state.settings?.ncbiApiKey), keyFromEnv:Boolean(env.NCBI_API_KEY) }, sources:sourceRegistry, libraryPath:env.LIBRARY_PATH || "", storeRestricted:state.settings?.storeRestricted !== false, grobid:Boolean(env.GROBID_URL), docxIntake:Boolean(env.DOCX_TEXT_FN), terms:safetyTerms, accounts:Boolean(env.HOST_ACCOUNTS), screenshots:Boolean(env.SCREENSHOT_FN || (env.SCREENSHOT_ENDPOINT && env.SCREENSHOT_TOKEN)), unpaywall:Boolean(env.UNPAYWALL_EMAIL || state.settings?.unpaywallEmail), unpaywallFromEnv:Boolean(env.UNPAYWALL_EMAIL),
+      series:seriesSummary(visibleCases.filter(c => !c.archived)), config:{ flags:Object.fromEntries(flagList(state).map(f => [f.id, f.on])), pullWeek:weekMode(state), defaultSchedule:scheduleOf(state.settings?.defaultSchedule), syncAiAuthorizedText:manager && state.settings?.syncAiAuthorizedText === true, timelines:timelines(state), myPortfolios:myPf, syncAutoScreen:state.settings?.syncAutoScreen !== false, syncActivePortfolios:state.settings?.syncActivePortfolios || [], syncMode:syncMode(state), syncAiPortfolios:manager ? (state.settings?.syncAiPortfolios || []) : [], automation:{ submit:state.settings?.automation?.submit !== false, auto:state.settings?.automation?.auto !== false, smpc:state.settings?.automation?.smpc !== false, ai:state.settings?.automation?.ai === true }, ai:(() => { const c = aiConfig(env, state); return { available:c.enabled && c.hasKey && c.monthlyTokens > 0, paused:c.paused, ...(manager ? { enabled:state.settings?.ai?.enabled === true, model:c.model, monthlyTokens:c.monthlyTokens, perCaseTokens:c.perCaseTokens, hasKey:c.hasKey, keySource:c.keySource, used:aiUsed(state), month:aiMonth() } : {}) }; })(), retrievalKeys:{ core:Boolean(env.CORE_API_KEY || state.settings?.coreApiKey), springer:Boolean(env.SPRINGER_API_KEY || state.settings?.springerApiKey), wiley:Boolean(env.WILEY_TDM_TOKEN || state.settings?.wileyTdmToken), elsevier:Boolean(env.ELSEVIER_API_KEY || state.settings?.elsevierApiKey), elsevierInst:Boolean(env.ELSEVIER_INSTTOKEN || state.settings?.elsevierInsttoken) }, sender:{ org:state.settings?.senderOrg || "", name:state.settings?.senderName || "", email:state.settings?.senderEmail || "", phone:state.settings?.senderPhone || "", country:state.settings?.senderCountry || "", type:state.settings?.senderType || "" }, whoUmc:WHO_UMC, ageGroups:AGE_GROUPS, proxyPrefix:state.settings?.proxyPrefix || "", autoIcsr:state.settings?.autoIcsr !== false, qcAllExcluded:state.settings?.qcAllExcluded !== false, irdWeekday:irdWeekday(state), countDefault:["publication", "any"].includes(state.settings?.countDefault) ? state.settings.countDefault : "alerts", qcCodes:QC_CODES, overlapDefault:state.settings?.overlapDefault === "once" ? "once" : "each", autoArchiveRejected:state.settings?.autoArchiveRejected !== false, autoAssignCases:state.settings?.autoAssignCases !== false, e2b:{ sender:state.settings?.senderId || "", receiver:state.settings?.receiverId || "" }, esign:{ approvers:state.settings?.esignApprovers || "manager", fourEyes:state.settings?.esignFourEyes === true, reauth:Boolean(env.HOST_ACCOUNTS) }, ime:await loadIme(env).then(v => v?.info?.count ? { loaded:true, ...v.info } : { loaded:false }), imePromotions:manager ? state.settings?.imePromotions || [] : [], ma:state.settings?.marketAuth || [], countries:COUNTRIES.map(c => c[0]), caseStatuses, pvNexus:{ url:manager ? state.settings?.pvNexusUrl || "" : "", urlFromEnv:Boolean(env.PV_NEXUS_URL), tokenSet:Boolean(env.PV_NEXUS_TOKEN || state.settings?.pvNexusToken), configured:Boolean(env.PV_NEXUS_URL || state.settings?.pvNexusUrl) }, ncbi:{ email:state.settings?.ncbiEmail || "", emailFromEnv:Boolean(env.NCBI_EMAIL), keySet:Boolean(env.NCBI_API_KEY || state.settings?.ncbiApiKey), keyFromEnv:Boolean(env.NCBI_API_KEY) }, sources:sourceRegistry, libraryPath:env.LIBRARY_PATH || "", storeRestricted:state.settings?.storeRestricted !== false, grobid:Boolean(env.GROBID_URL), docxIntake:Boolean(env.DOCX_TEXT_FN), terms:safetyTerms, accounts:Boolean(env.HOST_ACCOUNTS), screenshots:Boolean(env.SCREENSHOT_FN || (env.SCREENSHOT_ENDPOINT && env.SCREENSHOT_TOKEN)), unpaywall:Boolean(env.UNPAYWALL_EMAIL || state.settings?.unpaywallEmail), unpaywallFromEnv:Boolean(env.UNPAYWALL_EMAIL),
       unpaywallEmail:manager ? state.settings?.unpaywallEmail || "" : "" },
       profiles:manager ? state.profiles : [viewer], people:state.profiles.filter(p => p.active).map(p => ({ email:p.email, name:p.name, role:p.role, active:true })), clientAdmin:manager || viewer.canManageClients === true, watches:manager ? state.watches : (viewer.canManageClients === true ? state.watches : state.watches.filter(w => myPf.includes(w.portfolio))).map(w => ({ portfolio:w.portfolio, molecule:w.molecule || "", client:w.client || "" })),
       runs:manager ? state.runs : [], assignments,
@@ -9381,6 +9322,38 @@ async function apiCore(request, env, path) {
     await audit(env, { by:email, action:"drugkb.sync", target:mode, detail:{ pulled:done.length, remaining:Math.max(0, todo.length - done.length), failed:failed.slice(0, 5).join("; ") } });
     return json({ ok:true, mode, pulled:done.length, remaining:Math.max(0, todo.length - done.length), failed });
   }
+  if ((path === "/api/placebo-adjusted" && !flagOn(state, "placebo_context")) || (path === "/api/interaction-check" && !flagOn(state, "interaction_check"))) return json({ error:"This feature is switched off in Settings (feature flags)." }, 403);
+  if (path === "/api/feature-flags" && viewer) {
+    if (body.id !== undefined) {
+      if (viewer.role !== "manager") return json({ error:"Only a manager can change feature flags." }, 403);
+      const id = String(body.id), on = body.on === true; if (!FLAGS.some(f => f.id === id)) return json({ error:"Unknown feature flag." }, 400);
+      await write(env, data => { data.settings ||= {}; data.settings.flags ||= {}; data.settings.flags[id] = on; });
+      await audit(env, { by:email, action:"flag.set", target:id, detail:{ on } });
+      return json({ flags:flagList((await load(env)).state) });
+    }
+    return json({ flags:flagList(state) });
+  }
+  if (path === "/api/placebo-adjusted" && viewer) {
+    const drug = String(body.drug || "").trim().slice(0, 100), event = String(body.event || "").trim().slice(0, 120);
+    if (drug.length < 2 || event.length < 2) return json({ error:"Enter a drug and an event." }, 400);
+    const kb = await loadKb(env).catch(() => null), hit = kb ? kbLookup(kb, drug) : null;
+    const names = [...new Set([hit?.name || drug, drug, ...((hit && hit.brands) || [])].map(String))].slice(0, 12);
+    try { return json(await placeboAdjusted(env, names, event)); } catch (error) { return json({ error:"ClinicalTrials.gov could not be reached: " + String(error.message || error).slice(0, 160) }, 502); }
+  }
+  if (path === "/api/interaction-check" && viewer) {
+    const drugs = [...new Set((Array.isArray(body.drugs) ? body.drugs : []).map(x => String(x || "").trim().slice(0, 100)).filter(x => x.length >= 3))].slice(0, 8);
+    if (drugs.length < 2) return json({ error:"A case needs at least two drugs to check interactions." }, 400);
+    const labels = {}; const errors = [];
+    await Promise.all(drugs.map(async d => { try { labels[d] = await fetchInteractionText(env, d); } catch (e) { errors.push(d + ": " + String(e.message || e).slice(0, 120)); } }));
+    const pairs = [];
+    for (let i = 0; i < drugs.length; i++) for (let j = i + 1; j < drugs.length; j++) {
+      const a = drugs[i], b = drugs[j], ab = labels[a] ? interactionMentions(labels[a], [b]) : [], ba = labels[b] ? interactionMentions(labels[b], [a]) : [];
+      pairs.push({ a, b, known:ab.length + ba.length > 0, mentions:[...ab.map(m => ({ ...m, label:a })), ...ba.map(m => ({ ...m, label:b }))].slice(0, 6) });
+    }
+    pairs.sort((x, y) => Number(y.known) - Number(x.known));
+    return json({ drugs, pairs, labels:Object.fromEntries(Object.entries(labels).map(([k, v]) => [k, { found:v.found, setId:v.setId, effective:v.effective }])), errors, asOf:day(),
+      note:"From the FDA labels (openFDA): a pair is shown as known when one drug's interaction, contraindication or warning section names the other. Not finding it does not mean the drugs do not interact." });
+  }
   if (["/api/discover", "/api/discover-export", "/api/faers-context"].includes(path) && viewer) {
     const cfg = withSettings(env, state);
     if (path === "/api/discover-export") {
@@ -10315,7 +10288,7 @@ async function apiCore(request, env, path) {
     const recent = (state.runs || []).filter(r => !mine || mine.has(r.portfolio)).slice(0, 400).sort((a, b) => String(b.time).localeCompare(String(a.time))).slice(0, 60).map(r => { const cid = watchClient.get(r.portfolio + "|" + (r.molecule || "")) || "";
       return { id:r.id, time:r.time || "", client:((state.clients || []).find(c => c.id === cid) || {}).name || "No client", molecule:r.molecule || r.portfolio, mode:r.mode === "monitor" || !r.mode ? "automatic" : "manual", from:r.from, to:r.to, articles:(r.ids || []).length, status:r.coverage === "running" ? (busy ? "running" : "stopped") : r.status === "Failed" ? "failed" : r.coverage === "partial" ? "partial" : "done", error:String(r.error || "").slice(0, 160) }; });
     const sumOf = k => clients.reduce((n, c) => n + c[k], 0);
-    return json({ at:new Date().toISOString(), scheduler:{ lastBeatAt:h.lastBeatAt || null, lastFinishedAt:h.lastFinishedAt || null, running:schedLive(h) || scheduledBg.running, lastError:h.lastError || "", autoPull:state.settings?.autoPull !== false, lastCheckAt:probeLog.at || null, checkDue:probeLog.due.length, weekMode:weekMode(state), pulls:(h.pulls || []).slice(0, 12) }, through,
+    return json({ at:new Date().toISOString(), continuous:{ on:flagOn(state, "continuous_surveillance"), everyMinutes:15, last:(state.continuousLog || [])[0] || null, due:continuousDue(state).length, addedToday:(state.continuousLog || []).filter(x => String(x.at).slice(0, 10) === day()).reduce((n, x) => n + (x.added || 0), 0) }, scheduler:{ lastBeatAt:h.lastBeatAt || null, lastFinishedAt:h.lastFinishedAt || null, running:schedLive(h) || scheduledBg.running, lastError:h.lastError || "", autoPull:state.settings?.autoPull !== false, lastCheckAt:probeLog.at || null, checkDue:probeLog.due.length, weekMode:weekMode(state), pulls:(h.pulls || []).slice(0, 12) }, through,
       totals:{ clients:clients.length, molecules:sumOf("molecules"), done:sumOf("done"), pending:sumOf("pending"), running:sumOf("running"), failed:sumOf("failed"), off:sumOf("off"), pulled:sumOf("pulled"), added:sumOf("added") }, clients, recent });
   }
   if ((path === "/api/scheduler-status" || path === "/api/missed-retry") && viewer) {
@@ -10593,9 +10566,11 @@ async function apiCore(request, env, path) {
         const slotDay = String(last || "").slice(0, 10), thr = pullThrough(state);
         if (slotDay && state.watches.some(w => w.molecule && w.auto !== false && (w.client || "") === cid && !autoWaiting(state, w) && missedWindows(state, w, thr, fieldFor(state, w)).some(m => m.state === "missing" && m.from < slotDay))) due.push(cid || "none"); }
       const retry = (state.runs || []).some(r => r.windows?.some(w => w.state === "pending" || windowRetryable(w, { ignoreBackoff:false })));
-      Object.assign(probeLog, { at:new Date().toISOString(), due, retry });
-      return json({ due, retry });
+      const continuous = continuousDue(state).length;
+      Object.assign(probeLog, { at:new Date().toISOString(), due, retry, continuous });
+      return json({ due, retry, continuous });
     }
+    if (body.continuous === true && (manager || service)) return json({ results:[], remaining:0, continuous:await continuousPass(env) });
     if (body.background === true && manager) {
       // "Pull now": started here and answered at once; the pull goes on in the background, in batches, until nothing is left. Its progress shows in Pulling now and Background tasks.
       if (scheduledBg.running && Date.now() - scheduledBg.since < 2 * 3600000) return json({ started:false, running:true, note:"A pull is already running. It is shown in Background tasks." });
@@ -11174,27 +11149,6 @@ async function apiCore(request, env, path) {
     return json({ ok:true });
   }
   if (path === "/api/suggest-synonyms") return json(await suggestSynonyms(body.name));
-  if (path === "/api/placebo-adjusted" && viewer) {
-    const drug = String(body.drug || "").trim().slice(0, 100), event = String(body.event || "").trim().slice(0, 120);
-    if (drug.length < 2 || event.length < 2) return json({ error:"Enter a drug and an event." }, 400);
-    const kb = await loadKb(env).catch(() => null), hit = kb ? kbLookup(kb, drug) : null;
-    const names = [...new Set([hit?.name || drug, drug, ...((hit && hit.brands) || [])].map(String))].slice(0, 12);
-    try { return json(await placeboAdjusted(env, names, event)); } catch (error) { return json({ error:"ClinicalTrials.gov could not be reached: " + String(error.message || error).slice(0, 160) }, 502); }
-  }
-  if (path === "/api/interaction-check" && viewer) {
-    const drugs = [...new Set((Array.isArray(body.drugs) ? body.drugs : []).map(x => String(x || "").trim().slice(0, 100)).filter(x => x.length >= 3))].slice(0, 8);
-    if (drugs.length < 2) return json({ error:"A case needs at least two drugs to check interactions." }, 400);
-    const labels = {}; const errors = [];
-    await Promise.all(drugs.map(async d => { try { labels[d] = await fetchInteractionText(env, d); } catch (e) { errors.push(d + ": " + String(e.message || e).slice(0, 120)); } }));
-    const pairs = [];
-    for (let i = 0; i < drugs.length; i++) for (let j = i + 1; j < drugs.length; j++) {
-      const a = drugs[i], b = drugs[j], ab = labels[a] ? interactionMentions(labels[a], [b]) : [], ba = labels[b] ? interactionMentions(labels[b], [a]) : [];
-      pairs.push({ a, b, known:ab.length + ba.length > 0, mentions:[...ab.map(m => ({ ...m, label:a })), ...ba.map(m => ({ ...m, label:b }))].slice(0, 6) });
-    }
-    pairs.sort((x, y) => Number(y.known) - Number(x.known));
-    return json({ drugs, pairs, labels:Object.fromEntries(Object.entries(labels).map(([k, v]) => [k, { found:v.found, setId:v.setId, effective:v.effective }])), errors, asOf:day(),
-      note:"From the FDA labels (openFDA): a pair is shown as known when one drug's interaction, contraindication or warning section names the other. Not finding it does not mean the drugs do not interact." });
-  }
   if (path === "/api/faers") {
     const names = Array.isArray(body.names) ? body.names.map(String) : [];
     try { return json({ result:await faersReactions(names) }); } catch (error) { return json({ error:error.message }, 502); }
@@ -12873,7 +12827,7 @@ async function loadReview(){
   const meta=(data.caseMeta||{})[curCase.id]||{};
   h+='<div class="card" style="padding:10px;margin-bottom:10px"><b>Where it is</b> '+stageBadge(caseStage(curCase))+' <span class="sub">'+esc(((data.profiles||[]).find(p=>p.email===curCase.assignee)||{}).name||curCase.assignee||"nobody")+'</span><div style="margin-top:6px">'+(meta.timeline?'<b>'+esc(meta.timeline.category)+'</b><div style="margin-top:4px">'+clockHtml(curCase)+'</div>':"")+'</div><div style="margin-top:8px">'+clinHtml(curCase)+'</div>'+(kbCard?'<div style="margin-top:8px">'+kbCard+'</div>':"")+'</div>';
   h+='<div class="card" style="padding:10px;margin-bottom:10px"><b>Triage, causality, signal context and privacy</b><div style="margin:6px 0">'+triageBadge(curCase)+'</div>'+crossLinks(data.articles[curCase.pmid]||{id:curCase.pmid})+
-    '<div class="sub">Per event: Naranjo and WHO-UMC calculators (nothing changes until you apply a result), FAERS reporting context from openFDA, and the placebo-adjusted frequency from placebo-controlled trials (screening aids, not causality). Interactions are checked against the FDA labels.</div>'+d.events.map((e,i)=>'<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:6px"><b>'+esc((e.verbatim&&e.verbatim.value)||"event "+(i+1))+'</b><button type="button" class="btn outline sm" data-p8="cause|'+i+'">Causality…</button><button type="button" class="btn outline sm" data-p8="faers|'+i+'">FAERS context</button><button type="button" class="btn outline sm" data-p8="placebo|'+i+'">Placebo-adjusted</button>'+((e.causality_suggestions||[]).some(x=>x.state==="machine_suggestion")?badge("machine suggestion on file","amber"):"")+(e.naranjo?badge("Naranjo "+e.naranjo.score+" "+e.naranjo.category,"blue"):"")+'</div>').join("")+'<div id="faersres" style="margin-top:8px"></div><div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn outline sm" data-p8="ddi">Check drug interactions</button><button type="button" class="btn outline sm" data-p8="phi">Scan for patient-identifying data</button></div><div id="ddires" style="margin-top:8px"></div><div id="phires" style="margin-top:6px"></div></div>';
+    '<div class="sub">Per event: Naranjo and WHO-UMC calculators (nothing changes until you apply a result), FAERS reporting context from openFDA, and the placebo-adjusted frequency from placebo-controlled trials (screening aids, not causality). Interactions are checked against the FDA labels.</div>'+d.events.map((e,i)=>'<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:6px"><b>'+esc((e.verbatim&&e.verbatim.value)||"event "+(i+1))+'</b><button type="button" class="btn outline sm" data-p8="cause|'+i+'">Causality…</button><button type="button" class="btn outline sm" data-p8="faers|'+i+'">FAERS context</button>'+(flagOnC("placebo_context")?'<button type="button" class="btn outline sm" data-p8="placebo|'+i+'">Placebo-adjusted</button>':'')+''+((e.causality_suggestions||[]).some(x=>x.state==="machine_suggestion")?badge("machine suggestion on file","amber"):"")+(e.naranjo?badge("Naranjo "+e.naranjo.score+" "+e.naranjo.category,"blue"):"")+'</div>').join("")+'<div id="faersres" style="margin-top:8px"></div><div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">'+(flagOnC("interaction_check")?'<button type="button" class="btn outline sm" data-p8="ddi">Check drug interactions</button>':'')+'<button type="button" class="btn outline sm" data-p8="phi">Scan for patient-identifying data</button></div><div id="ddires" style="margin-top:8px"></div><div id="phires" style="margin-top:6px"></div></div>';
   h+='<div class="card" style="padding:10px;margin-bottom:10px"><b>Tags</b> <span class="sub">Labels for seriousness criteria and listedness. They also drive the Serious, Non-serious, Listed and Unlisted filters. Each change is recorded with your name.</span><div style="margin:6px 0">'+((curCase.tags||[]).length?curCase.tags.map(t=>'<span class="badge" title="added by '+esc(t.by)+'">'+esc(t.tag)+' <a href="#" data-p5="cuntag|'+esc(t.tag)+'" aria-label="Remove tag" style="text-decoration:none">x</a></span>').join(" "):'<span class="sub">No tags yet.</span>')+'</div><div style="display:flex;gap:6px;flex-wrap:wrap"><select id="ct_tag" aria-label="Tag">'+(data.standardTags||[]).map(t=>'<option>'+esc(t)+'</option>').join("")+'</select><input id="ct_custom" placeholder="or your own tag" style="width:140px"><button type="button" class="btn outline sm" data-p5="ctag">Add tag</button></div></div>';
   if(data.viewer.role==="manager"||(data.memberships||[]).some(m=>m.email===data.viewer.email&&m.role==="medical_reviewer"))h+='<div class="card" style="padding:10px;margin-bottom:10px"><b>Route this case</b><div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px"><button type="button" class="btn outline sm" data-p4="caseroute|draft">Send back to Draft (clears approval)</button><select id="routeto" aria-label="Person">'+(data.profiles||[]).filter(p=>p.active).map(p=>'<option value="'+esc(p.email)+'"'+(p.email===curCase.assignee?" selected":"")+'>'+esc(p.name||p.email)+'</option>').join("")+'</select><button type="button" class="btn outline sm" data-p4="caseroute|person">Reassign case</button><button type="button" class="btn outline sm" data-p4="routecase">Route to a stage or person…</button></div></div>';
   h+='<div class="card" style="padding:10px"><b>Version history</b>'+versions.map(v=>'<div class="sub">v'+v.n+" · "+esc(v.action)+" · "+esc(v.by||"")+" · "+esc(istT(v.at))+(v.note?" · "+esc(v.note):"")+'</div>').join("")+'</div>';
@@ -14016,6 +13970,7 @@ function bgHtml(){const d=bgState.data;if(!d)return '<div class="skel"></div>';i
   const tile=(k,label,n,sub)=>'<div class="bg-tile '+k+'"><span class="sub">'+label+'</span><b>'+nf(n)+'</b>'+(sub?'<span class="sub">'+sub+'</span>':"")+'</div>';
   const tiles='<div class="bg-tiles">'+tile("","Articles pulled",t.pulled,"since each client pull time")+tile("","New in the Library",t.added,"not held before")+tile("","Molecules done",t.done,"of "+nf(t.molecules))+tile(t.pending?"warn":"","Pending",t.pending,"days not pulled yet")+tile(t.running?"run":"","Pulling now",t.running,"")+tile(t.failed?"bad":"","Failed",t.failed,t.failed?"need a retry":"")+'</div>';
   const sch=d.scheduler,schLine='<div class="sub" style="margin:-4px 0 12px">Automatic pull '+(sch.autoPull?"on":"<b>off</b>")+' · scheduler last checked <b>'+esc(when(sch.lastBeatAt))+'</b>'+(sch.running?" · running now":"")+(sch.lastError?' · <span style="color:var(--red)">'+esc(sch.lastError)+'</span>':"")+(sch.lastCheckAt?' · last looked for due pulls <b>'+esc(when(sch.lastCheckAt))+'</b>'+(sch.checkDue?" ("+sch.checkDue+" client"+(sch.checkDue===1?"":"s")+" due)":" (nothing due)"):"")+' · pulls cover days up to <b>'+esc(d.through)+'</b>. Refreshes by itself.'+(sch.weekMode?'<br>Weekly mode: each client is pulled on Monday at its pull time, for the finished Monday to Sunday week only. A week that is already pulled is not pulled again.':"")+'</div>'
+    +(d.continuous&&d.continuous.on?'<div class="sub" style="margin:4px 0">Continuous surveillance on: every molecule is searched every 15 minutes for articles added to PubMed in the last three days. '+(d.continuous.last?'Last pass '+esc(when(d.continuous.last.at))+', '+d.continuous.last.checked+' molecule'+(d.continuous.last.checked===1?"":"s")+' checked, '+d.continuous.last.added+' new'+(d.continuous.last.errors?', '+d.continuous.last.errors+' with errors':'')+'. ':'No pass yet. ')+d.continuous.addedToday+' new today.</div>':'')
     +((sch.pulls||[]).length?'<h3 class="mqh" style="margin:6px 0 2px">Scheduled pull runs</h3><div class="bg-runs">'+sch.pulls.map(p=>'<div class="bg-run"><span>'+esc(when(p.at))+'</span><span class="bg-st '+(p.failed?"failed":p.windows?"done":"off")+'">'+esc(p.kind==="manual"?"Pull now":"Automatic")+'</span><span>'+esc((p.clients||[]).join(", ")||"all clients")+'</span><span><b>'+nf(p.molecules)+'</b> molecule'+(p.molecules===1?"":"s")+' · <b>'+nf(p.articles)+'</b> articles'+(p.failed?' · <span style="color:var(--red)">'+nf(p.failed)+' failed</span>':"")+(p.remaining?" · "+nf(p.remaining)+" still waiting":"")+'</span>'+(p.note?'<span class="sub">'+esc(p.note)+'</span>':"")+'</div>').join("")+'</div>':"");
   const live=wlPullsHtml(wlPulls.data);
   const chip=(k,l,n)=>'<button type="button" class="fchip'+(bgState.f===k?" on":"")+'" data-bgf="'+k+'">'+l+' <b>'+n+'</b></button>';
@@ -14056,6 +14011,11 @@ let wlPulls={data:null,timer:0,busy:false};
 // "Pulling now": every pull that is running (from a page or the automatic schedule), with what each molecule holds so far. Adapted from the Search & Pull progress table.
 function wlPullStage(m){return m.stage==="done"?"Done":m.stage==="stopped"?"Stopped":m.stage==="failed"?"Failed":m.stage==="names"?"Preparing the search…":m.stage==="counting"?"Asking PubMed how many…":m.stage==="checking"?"Comparing every PMID with PubMed…":m.stage==="finishing"?"Storing…":m.stage==="resuming"?"Resuming after a restart…":m.stage==="waiting"?"Waiting…":"Pulling"+(m.windows?" · "+m.windowsDone+" of "+m.windows+" search windows":"");}
 // PubMed's own errors in words: a 5xx or 429 is PubMed being busy or down, not a fault in the search, and the days are tried again.
+const flagOnC=id=>Boolean(data&&data.config&&data.config.flags&&data.config.flags[id]);
+async function loadFlags(){const box=$("flagbox");if(!box)return;
+  try{const r=await api("feature-flags",{});box.innerHTML=r.flags.map(f=>'<div style="display:flex;gap:12px;align-items:flex-start;justify-content:space-between;padding:8px 0;border-top:1px solid var(--line,#e5e5e5)"><div><b>'+esc(f.label)+'</b> <span class="sub">'+esc(f.area)+'</span><div class="sub">'+esc(f.description)+'</div></div><label style="display:flex;gap:6px;align-items:center;white-space:nowrap"><input type="checkbox" data-flag="'+esc(f.id)+'"'+(f.on?" checked":"")+'> '+(f.on?"On":"Off")+'</label></div>').join("");
+    box.querySelectorAll("[data-flag]").forEach(el=>el.onchange=async()=>{try{await api("feature-flags",{id:el.dataset.flag,on:el.checked});message("Saved. The change is in the audit trail.");await refresh();}catch(e){message(e.message,true);el.checked=!el.checked;}});
+  }catch(e){box.innerHTML='<div class="sub">'+esc(e.message)+'</div>';}}
 function pmErr(e){e=String(e||"");const m=/HTTP (429|5\d\d)/.exec(e);return m?"PubMed was unavailable (HTTP "+m[1]+"). These days are tried again by the next automatic pull, or now with Pull now.":e;}
 function wlPullsHtml(d){if(!d||!(d.pulls||[]).length)return "";const num=v=>Number(v||0).toLocaleString("en-IN");
   return d.pulls.map(p=>{const run=p.state==="running",bad=p.state==="failed"||p.molecules.some(m=>m.error),tot=p.molecules.reduce((n,m)=>n+(m.articles||0),0),added=p.molecules.reduce((n,m)=>n+(m.added||0),0),fin=p.molecules.filter(m=>m.stage==="done"||m.stage==="failed").length,pct=p.kind==="auto"?Math.round(100*p.molecules.reduce((n,m)=>n+(m.windows?m.windowsDone/m.windows:0),0)/Math.max(1,p.molecules.length)):Math.round(100*(run?fin:p.total)/Math.max(1,p.total));
@@ -15838,7 +15798,7 @@ function render() {
     panel("Assign by number",watchOptions?'<div class="grid"><label>Molecule<select id="rkwatch">'+watchOptions+'</select></label><label>Order<select id="rkorder"><option value="relevance">Most relevant first</option><option value="newest">Newest first</option><option value="oldest">Oldest first</option></select></label><label>Articles<select id="rkpool"><option value="open">All not yet complete</option><option value="unassigned">Unassigned only</option></select></label></div><div id="rkrows" style="margin-top:12px"></div><div style="display:flex;gap:8px;flex-wrap:wrap;margin:12px 0"><button type="button" class="btn outline" data-rkadd="1">Add range</button><button type="button" class="btn outline" data-rkpreview="1">Preview ranked list</button><button type="button" class="btn" data-rkapply="1">Assign</button></div><div id="rkpreview"></div>':'<div class="empty">Save a watchlist first.</div>',
       "Number the articles in the order you choose (#1 is the top) and give each range to a person, for example 1 to 20 to one person and 21 to 30 to another. Articles outside the ranges stay as they are.")+
     panel("Saved watchlists ("+data.watches.length+")",table(["Client","Molecule","Owner","Query",""],data.watches.map(w=>[esc(w.portfolio),esc(w.molecule||"—"),w.owner?esc((data.profiles.find(p=>p.email===w.owner)||{name:w.owner}).name):'<span class="sub">Auto</span>','<span class="sub">'+esc(w.query)+"</span>",'<button class="btn outline sm" data-delwatch="'+esc(encodeURIComponent(w.portfolio)+"|"+encodeURIComponent(w.molecule||""))+'">Delete</button>']),"Add a molecule or client watchlist to start."),"",true)+'</details>';
-  if(tab==="Settings") html=userPermsHtml()+panel("Unpaywall (open access)",'<form class="grid" data-route="settings"><label class="wide">Contact email for Unpaywall<input type="email" name="unpaywallEmail" value="'+esc(data.config.unpaywallEmail)+'" placeholder="you@example.com"'+(data.config.unpaywallFromEnv?' disabled':'')+'></label><div><button class="btn"'+(data.config.unpaywallFromEnv?' disabled':'')+'>Save</button></div></form>'+
+  if(tab==="Settings") html=userPermsHtml()+(data.viewer&&data.viewer.role==="manager"?panel("Feature flags",'<div class="sub" style="margin-bottom:8px">New capabilities are switched on here one at a time. Every change is recorded in the audit trail.</div><div id="flagbox"><div class="skel"></div></div>'):"")+panel("Unpaywall (open access)",'<form class="grid" data-route="settings"><label class="wide">Contact email for Unpaywall<input type="email" name="unpaywallEmail" value="'+esc(data.config.unpaywallEmail)+'" placeholder="you@example.com"'+(data.config.unpaywallFromEnv?' disabled':'')+'></label><div><button class="btn"'+(data.config.unpaywallFromEnv?' disabled':'')+'>Save</button></div></form>'+
       '<div class="row"><span>Status</span>'+(data.config.unpaywall?badge("Active","green"):badge("Not configured","amber"))+'</div>'+
       '<div id="ftall" class="sub" style="margin-top:10px">Counting full texts…</div><button type="button" class="btn" id="ftallgo" style="margin-top:6px">Fetch full text for all articles now</button><span class="sub"> Tries PubMed Central, Europe PMC, Unpaywall and the other open sources for every article without a stored full text. Closed-access articles stay as they are.</span>','<form data-route="recheck-access" style="margin-top:10px"><button class="btn outline">Re-check open access for all articles</button></form>',
       "Unpaywall requires a contact email on each request; it is sent to Unpaywall only. Every article with a DOI gets an open-access status (gold, hybrid, green, bronze or closed). Permissively licensed PDFs are stored, other open copies are linked. Closed articles are re-checked every 30 days."+(data.config.unpaywallFromEnv?" The email is set by the server environment (UNPAYWALL_EMAIL).":""))+
@@ -15904,6 +15864,7 @@ function render() {
   if(tab==="Settings"&&$("memorybox"))loadMemory();
   if(tab==="Settings"){const qi=$("setq");if(qi)qi.oninput=e=>{setQ=e.target.value;const pos=e.target.selectionStart;render();const n=$("setq");if(n){n.focus();n.setSelectionRange(pos,pos);}};}
   if(tab==="Settings"&&$("glbox"))loadGoLive();
+  if(tab==="Settings"&&$("flagbox"))loadFlags();
   if(tab==="Settings"&&$("bkbox"))loadBackups();
   if($("cpclient"))cpMolsFill();
   if($("molpullform"))$("molpullform").onsubmit=ev=>{ev.preventDefault();runMoleculePull(ev.target);};

@@ -1,0 +1,142 @@
+# LiteraSift enterprise transformation: preliminary assessment and release E1
+
+Assessed 11 December 2026 against the production branch (`claude/vigilant-planck-42pjio`, deployed to literasift.tech) and `origin/main`.
+Tests use synthetic data only.
+
+## 1. Which branch is "latest"
+
+`main` and production have diverged. They share merge base f847577.
+
+| | Commits not in the other | What they carry |
+|---|---|---|
+| Production branch | 364 | Everything users run today: Synchrony workflow, E2B(R3)/CIOMS exports, SQLite store, weekly pull model, coverage ledger, the Watchlists fixes in 2cc3864, and the placebo and interaction tools in 0524077 |
+| `origin/main` (3b46816) | 12 | A continuous discovery lane (from today − 2), a reconciliation lane (weekly report, daily 7-day reconciliation, rolling 30-day audit), keyword `safetyPriority` screening, an alert gateway (`alerts/server.mjs`: push, e-mail, mobile, `/api/alert-preferences`), lane leases (`runLane`, `workflowHealth`), and `scripts/run-watchlists.mjs` |
+
+**Decision:** production is the base. Main's 12 commits are ported one feature at a time, behind flags, not merged wholesale; a merge would conflict across most of `worker/index.js`. E1 ports the first one, continuous discovery, reimplemented on production's coverage ledger.
+
+## 2. Feature inventory
+
+### Implemented (in production, covered by tests)
+- **Surveillance:**
+  - scheduled PubMed pull per client and molecule (hourly tick, 5-minute probe, weekly or daily windows);
+  - coverage ledger with missed-window detection and catch-up (`ledgerFor`, `missedWindows`);
+  - historical backfill;
+  - late-arrival sweep and alert-e-mail reconciliation;
+  - synonym-expanded queries (`searchSpec`, `looseNames` check);
+  - Europe PMC and other sources;
+  - saved searches;
+  - duplicate detection on PMID, DOI and title;
+  - date basis fixed to the PubMed entry date `[crdt]`.
+- **Evidence:**
+  - file store, or SQLite plus the file store;
+  - PDF text and OCR;
+  - screenshots;
+  - library tracing.
+- **Medical intelligence:**
+  - clinical extraction that splits a paper into patients and links each item to its sentence or table cell;
+  - hypothetical and aggregate filters;
+  - suspect drug and event extraction;
+  - seriousness, IME, dechallenge and rechallenge, and listedness against SmPC;
+  - MedDRA coding support;
+  - drug knowledge base (brand to generic);
+  - AI suggestions that a human approves.
+- **Workflow:**
+  - roles (manager, screener, reviewer and others);
+  - molecule-based allocation;
+  - Synchrony DE → MR → QC → approval with auto-advance;
+  - QC return reason codes;
+  - calibration with a disagreement view;
+  - case clocks and SLA;
+  - handoff.
+- **Reporting:**
+  - E2B(R3) XML with ICH, EU and FDA profiles and field validation;
+  - CIOMS I PDF;
+  - FHIR R4;
+  - line listings;
+  - narrative.
+- **Governance:**
+  - hash-chained audit trail with `/api/audit-verify`;
+  - e-signature;
+  - login lockout;
+  - secure cookies;
+  - X-Frame-Options DENY;
+  - nosniff;
+  - CSP.
+- **Context tools (0524077):**
+  - placebo-adjusted event frequency from ClinicalTrials.gov (Mantel-Haenszel attributable fraction);
+  - label-based drug interaction check.
+
+### Partially implemented
+- **Adjudication:** disagreements are recorded and counted (calibration, QC reason codes), but there is no formal third-reviewer adjudication step with its own task state.
+- **Signals and trends:** literature counts and FAERS context exist, but there is no signal assessment record, RMP safety-concern mapping or reporting calendar.
+- **Modularization:** two modules extracted in E1 (`worker/modules/`). The rest is still one 16.8k-line file.
+- **Universal search and keyboard shortcuts:** a few shortcuts exist, but there is no command palette.
+- **Transactional database:** SQLite holds the operational state as one document (`bench.json` equivalent). It is not normalized and has no row-level transactions.
+
+### Proposed (not started)
+- Normalized relational schema with per-record migrations.
+- PSUR/PBRER aggregate assistance.
+- Formal adjudication workflow.
+- Split-panel article workspace redesign and command centre.
+- Porting main's reconciliation lane, 30-day audit and alert gateway.
+
+## 3. Bottlenecks and risks
+
+1. **Monolith.** `worker/index.js` holds the API and the page script in one file of 16,786 lines. Most merge conflicts and the inline-script CSP (`script-src 'unsafe-inline'`) both come from this.
+   - Fix: extract modules incrementally (started in E1), then move the page script to a hashed static file so the CSP can drop `'unsafe-inline'`.
+2. **Single state document.** Every write rewrites the whole state. `runs`, audit and logs grow without bound, so write time grows with history.
+   - Fix: normalize the hot collections (runs, assignments, audit) into SQLite tables behind the existing `load()`/`write()` API, with a reversible migration (`store-admin.mjs` already has migrate/rollback for the file → SQLite step).
+3. **Coverage integrity (fixed in E1).** A PMID-list import was recorded without a mode, and the coverage ledger read it as an automatic pull. The day it ran was therefore marked as searched, and the scheduled pull skipped that day. This affected the late-arrival sweep and alert-e-mail reconciliation.
+   - Imports are now tagged `mode:"pmids"`.
+   - The ledger ignores them, including old records recognised by their `PMID list (` query text.
+4. **Security.**
+   - No critical findings in this pass.
+   - Remaining hardening: `'unsafe-inline'` in the CSP (see 1).
+   - Outbound fetches to ClinicalTrials.gov and openFDA use fixed hosts with encoded parameters (no SSRF surface).
+
+## 4. Release E1 (this release)
+
+| Item | Detail |
+|---|---|
+| Feature flags | `worker/modules/flags.js`. Stored in `settings.flags`. Any signed-in user can read them; only a manager can change them. Every change is audited as `flag.set` and the audit chain still verifies. A manager-only Settings panel "Feature flags" shows them. |
+| Flags in this release | `continuous_surveillance` (off by default), `placebo_context` (on), `interaction_check` (on). Switching a context flag off removes its button and its endpoint returns 403. |
+| Continuous surveillance (flagged, off) | Runs every 15 minutes from the 5-minute probe when the flag is on. Searches today − 2 → today per molecule (the same query and synonym check as the scheduled pull) and imports only new PMIDs. It **never counts as coverage**, so the hourly or weekly scheduled pull still reconciles every window independently. Paused clients and molecules with automatic pull switched off are skipped. Only the run token or a manager can start a pass. Status appears under Background tasks. |
+| Coverage fix | PMID-list imports no longer mark a day as searched (see 3.3). |
+| Modularization | Placebo and interaction logic moved to `worker/modules/medical-context.js`. `scripts/build.sh` and the auto-updater ship `worker/modules/`. |
+
+**Changed files:**
+- `worker/index.js`
+- `worker/modules/flags.js` (new)
+- `worker/modules/medical-context.js` (new)
+- `server/index.mjs`
+- `scripts/build.sh`
+- `test/enterprise-e1.test.mjs` (new, 6 tests)
+- `docs/ENTERPRISE_ASSESSMENT.md`
+
+**Migration:** none. Flags live in the existing settings object with safe defaults. Existing records are unchanged; old PMID-list runs are recognised by their query text.
+
+**Rollback:** the auto-updater keeps `.prev` and rolls back on a failed health check. Alternatively, a manager switches the flag off; continuous surveillance is already off by default.
+
+**Tests:** `npm test` gives 421 tests: 420 pass, 0 fail, 1 skipped.
+
+**Known limitations:**
+- Continuous surveillance covers PubMed only.
+- It runs from the Node host's probe; the Cloudflare Worker variant has no 15-minute cron.
+- The flag panel has no per-client scope yet.
+
+## 5. Roadmap
+
+- **E2:**
+  - Port main's reconciliation lane (daily 7-day reconciliation and rolling 30-day audit) onto the coverage ledger, behind a flag.
+  - Indexing-delay report: the gap between entry date and publication date per molecule.
+- **E3:**
+  - Normalize runs, assignments and audit into SQLite tables, with a reversible migration and concurrency tests.
+- **E4:**
+  - Formal adjudication task: a third reviewer and field-level resolution recorded in the audit.
+  - Signal assessment record and RMP concern mapping.
+- **E5:**
+  - Move the page script out of the inline template.
+  - Strict CSP.
+  - Command palette and split-panel workspace.
+- **E6:**
+  - Alert gateway from main (push and e-mail preferences), behind a flag.

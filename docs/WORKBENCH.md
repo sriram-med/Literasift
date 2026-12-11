@@ -1383,3 +1383,9 @@ The Calcium alert lists 200 of 469 articles and is 3.5 MB; uploaded from a phone
   - The header says weekly mode pulls one finished Monday-to-Sunday week at a time.
 - Pull now's background loop pauses briefly after a failed call instead of calling again at once.
 - Tests: the shared test settings now pin daily mode (`pullWeek: "off"`). Weekly-mode tests set their mode themselves. Before this, 14 tests passed or failed depending on the weekday.
+
+## Enterprise release E1 (December 2026)
+- Feature flags (Settings → Feature flags, managers only; every change audited).
+- Continuous 15-minute surveillance behind the `continuous_surveillance` flag (off by default). It finds new articles early but never counts as coverage, so the scheduled pull still checks every window.
+- Fix: a PMID-list import (late-arrival sweep, alert e-mail) no longer marks its day as searched.
+- Assessment and roadmap: docs/ENTERPRISE_ASSESSMENT.md.

@@ -1,0 +1,23 @@
+// Feature flags (enterprise release E1). Each flag has a safe default; a manager can switch it in Settings, and every change is audited.
+// Flags are stored in the operational state as settings.flags = { id: true|false }. An unknown id is ignored, so removing a flag later is safe.
+export const FLAGS = [
+  { id:"continuous_surveillance", area:"Surveillance", default:false,
+    label:"Continuous surveillance every 15 minutes",
+    description:"Between the scheduled pulls, every molecule's saved search is run for the last three days of articles added to PubMed, so new articles reach the queue within about 15 minutes. The scheduled (weekly) pull still runs in full and reconciles independently: discovery never counts as coverage." },
+  { id:"placebo_context", area:"Medical intelligence", default:true,
+    label:"Placebo-adjusted frequency in the case workspace",
+    description:"Per event, the share of reports on the drug above placebo, from placebo-controlled trials with results on ClinicalTrials.gov (Mantel–Haenszel). Context for the assessor only." },
+  { id:"interaction_check", area:"Medical intelligence", default:true,
+    label:"Drug interaction check in the case workspace",
+    description:"For a case with several drugs, each pair is checked against the FDA labels' interaction, contraindication and warning sections." },
+];
+const byId = new Map(FLAGS.map(f => [f.id, f]));
+export function flagOn(state, id) {
+  const f = byId.get(id); if (!f) return false;
+  const v = state?.settings?.flags?.[id];
+  return typeof v === "boolean" ? v : f.default;
+}
+export function flagList(state) {
+  return FLAGS.map(f => ({ ...f, on:flagOn(state, f.id), changed:typeof state?.settings?.flags?.[f.id] === "boolean" }));
+}
+export function isFlag(id) { return byId.has(id); }
