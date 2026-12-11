@@ -1,5 +1,6 @@
 // Node host for worker/index.js: file storage, accounts (invite / sign-in / password reset), and an in-process scheduler.
 import http from "node:http";
+import { assessReadiness } from "./release-readiness.mjs";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { Readable } from "node:stream";
 import { gzipSync } from "node:zlib";
@@ -346,6 +347,9 @@ async function handler(req, res) {
     }
     const state = await (await asWorker(email, "/api/state")).json();
     if (state.viewer?.role !== "manager") return reply(res, 403, { error: "Manager access required." });
+    if (path === "/host/release-readiness" && req.method === "GET") {
+      return send(res, 200, JSON.stringify(assessReadiness(state)), { ...json, "Cache-Control": "private, no-store" });
+    }
     const origin = req.headers.origin || "", base = publicUrl || origin;
     const deliver = async (kind, to) => {
       const link = base + "/reset?token=" + await createToken(to, kind === "invite" ? "invite" : "reset");
