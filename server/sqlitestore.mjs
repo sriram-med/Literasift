@@ -47,6 +47,12 @@ export class SqliteBucket {
       arrayBuffer: async () => data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength),
       writeHttpMetadata(headers) { if (type) headers.set("Content-Type", type); } };
   }
+  // Metadata only (R2's head()): the version tag and size without copying the data.
+  async head(key) {
+    if (isFileKey(key) && this.files) return this.files.head ? this.files.head(key) : this.files.get(key);
+    const row = this.db.prepare("SELECT key, etag, size, content_type FROM objects WHERE key = ?").get(String(key));
+    return row ? { key, etag: row.etag, size: row.size, httpMetadata: row.content_type ? { contentType: row.content_type } : {} } : null;
+  }
   async put(key, value, options = {}) {
     if (isFileKey(key) && this.files) return this.files.put(key, value, options);
     const data = typeof value === "string" ? Buffer.from(value) : Buffer.from(await new Response(value).arrayBuffer());

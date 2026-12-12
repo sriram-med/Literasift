@@ -27,6 +27,11 @@ export class FileBucket {
       writeHttpMetadata(headers) { if (meta.httpMetadata?.contentType) headers.set("Content-Type", meta.httpMetadata.contentType); },
     };
   }
+  // Metadata only (R2's head()): the version tag and size without opening the file.
+  async head(key) {
+    const meta = await this.#meta(this.#name(key));
+    return meta ? { key, etag: meta.etag, size: meta.size, httpMetadata: meta.httpMetadata || {} } : null;
+  }
   // Removes one object. The audit log and the state file can never be deleted this way.
   async delete(key) {
     if (/^(audit2?\/|bench\.json$|ime\/|users)/.test(String(key))) throw new Error("This object cannot be deleted.");

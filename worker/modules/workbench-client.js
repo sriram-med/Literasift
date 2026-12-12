@@ -132,7 +132,9 @@ export function workbenchClient() {
   function restoreDraft() { const d = store.get(draftKey(ws.id), null), f = byId("review"); if (!d || !f) return; f.elements.status.value = d.status; f.elements.note.value = d.note; byId("ls3draft").hidden = true; draftStatus("Draft restored, not saved yet"); }
 
   async function loadRev(id) {
-    try { const r = await getJson("/api/v3/reviews/" + encodeURIComponent(id)); if (ws.id !== id) return; ws.rev = r.review.rev; const f = byId("review"); if (f && f.elements.rev) f.elements.rev.value = ws.rev; }
+    try { const r = await getJson("/api/v3/reviews/" + encodeURIComponent(id)); if (ws.id !== id) return; ws.rev = r.review.rev; const f = byId("review"); if (f && f.elements.rev) f.elements.rev.value = ws.rev;
+      // Other 3.0 additions (the QC rework note and the decision trail) use the same answer instead of asking again.
+      try { document.dispatchEvent(new CustomEvent("ls3:review", { detail:{ id, data:r } })); } catch (_) { /* a listener's error must not undo the revision */ } }
     catch (_) { /* without a revision the save works as in 2.x, without the conflict check */ }
   }
 

@@ -40,6 +40,15 @@ export const FLAGS = [
   { id:"allocation_preview", area:"Platform (3.0)", default:true,
     label:"Allocation preview",
     description:"Before an allocation is saved, the manager sees how many articles it moves, what it skips and each person's open work before and after against their capacity, and confirms or cancels." },
+  { id:"qc_policy", area:"Platform (3.0)", default:true,
+    label:"QC sampling policy per client and for new screeners",
+    description:"QC sampling can be set per client (sampling rate, whether every rejection and every potential ICSR is checked) and at a higher rate for screeners with few decisions so far. Where nothing is set, the global QC settings apply exactly as before. Switching it off ignores the policy." },
+  { id:"exception_inbox", area:"Platform (3.0)", default:true,
+    label:"Exceptions and bottlenecks",
+    description:"A manager view of work that needs attention (overdue, stuck in one stage, returned by QC and not reworked, waiting long for full text, without an owner, or in an inconsistent workflow state) and of where work piles up by stage and by person." },
+  { id:"live_sync", area:"Platform (3.0)", default:true,
+    label:"Notice of changes by others",
+    description:"While the app is open and visible, it checks every 30 seconds whether anyone else has changed the data and, if so, offers to refresh. It never reloads on its own, so nothing being typed is lost." },
 ];
 const byId = new Map(FLAGS.map(f => [f.id, f]));
 export function flagOn(state, id) {

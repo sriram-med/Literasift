@@ -76,7 +76,7 @@ test("the page carries the 3.0 workspace script and tokens after the main script
   const t = await makeEnv(seed(1));
   const html = await (await t.get(MANAGER, "/")).text();
   const scripts = html.split("<script>").slice(1).map(x => x.split("</script>")[0]);
-  assert.equal(scripts.length, 2);
+  assert.equal(scripts.length, 3, "main page, workspace (3.0 Beta), operations (3.0 RC)");
   assert.doesNotThrow(() => new vm.Script(scripts[0], { filename:"page.js" }));
   assert.doesNotThrow(() => new vm.Script(scripts[1], { filename:"workbench.js" }));
   assert.equal(scripts[1], WORKBENCH_SCRIPT);

@@ -6,7 +6,7 @@
 //
 // Validation is a small dependency-free schema builder (the worker ships without a build step, so Zod is not bundled; the API mirrors it).
 
-export const CONTRACT_VERSION = "3.0.0-beta.1";
+export const CONTRACT_VERSION = "3.0.0-rc.1";
 
 // ---- schema builder ----
 const fail = (path, msg) => ({ ok:false, errors:[{ path:path || "(root)", message:msg }] });
