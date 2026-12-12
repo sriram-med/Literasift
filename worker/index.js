@@ -124,7 +124,12 @@ const withSettings = (base, state) => Object.assign(Object.create(base), {
 async function pubmedText(env, operation, params, timeout = 20000) {
   await ncbiThrottle(env);
   const query = { db:"pubmed", ...ncbiParams(env), ...params };
-  if (env.PUBMED_TRANSPORT) return env.PUBMED_TRANSPORT(operation, query, timeout);
+  if (env.PUBMED_TRANSPORT) {
+    // The server's Bio.Entrez bridge: its answers and HTTP failures feed the same controller, so pauses and the circuit breaker also hold there.
+    try { const text = await env.PUBMED_TRANSPORT(operation, query, timeout); ncbiController.record(env, { ok:true, status:200 }); return text; }
+    catch (error) { const status = Number(/HTTP (\d{3})/.exec(String(error.message))?.[1]) || 0; ncbiController.record(env, { ok:false, status, error:error.message });
+      if (status) throw new NcbiError("PubMed returned HTTP " + status, { status, retryable:status === 429 || status >= 500 }); throw error; }
+  }
   // A long term or id list goes as a POST body (NCBI's advice), so a large search strategy is never cut off by a URL length limit.
   const req = buildNcbiRequest(operation, query);
   let response;

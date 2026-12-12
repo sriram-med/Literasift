@@ -107,3 +107,19 @@ test("with the eastern-day flag on, a pull at 06:00 IST does not search a US day
     assert.equal(r.body.expectedThrough, "2026-11-01", "weekly: the last full week that has ended in US Eastern time");
   } finally { t0.mock.timers.reset(); }
 });
+
+test("the server's Bio.Entrez bridge: HTTP 429 and 503 from it are retried through the same controller and the pull still completes", async () => {
+  const day = dAgo(2), recs = [{ pmid:"901", date:day }, { pmid:"902", date:day }], ncbi = fakeNcbi(recs);
+  let fails = 2; const seen = [];
+  const transport = async (operation, params) => {
+    seen.push(operation);
+    if (operation === "esearch" && fails-- > 0) throw new Error("PubMed returned HTTP " + (fails ? "429" : "503"));
+    const u = new URL("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/" + operation + ".fcgi"); for (const [k, v] of Object.entries(params)) u.searchParams.set(k, v);
+    return (await ncbi.handler(u.toString())).text();
+  };
+  const t = await setup(W1, { PUBMED_TRANSPORT:transport });
+  const r = await t.call(MANAGER, "/api/pull-client", { client:"k1", from:day, to:day, dateField:"crdt" });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const w = (await t.state()).runs.at(-1).windows[0];
+  assert.equal(w.state, "reconciled"); assert.equal(w.expected, 2); assert.ok(seen.filter(x => x === "esearch").length >= 3, "the failed searches were tried again");
+});
