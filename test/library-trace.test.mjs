@@ -6,7 +6,7 @@ const dAgo = n => new Date(Date.now() + 5.5 * 3600000 - n * 86400000).toISOStrin
 const down = ncbi => async (url, init) => /eutils/.test(String(url)) ? ncbi.handler(url, init) : Promise.reject(new Error("evidence source unavailable (test)"));
 
 test("library trace explains, per molecule of a client, why it has or has no folder", async () => {
-  const t = await makeEnv({ clients:[{ id:"c1", name:"Synthetic Client" }], settings:{ autoPullFrom:dAgo(6) },
+  const t = await makeEnv({ clients:[{ id:"c1", name:"Synthetic Client" }], settings:{ autoPullFrom:dAgo(6), pullWeek:"off" },
     watches:[{ portfolio:"Synthetic Client", molecule:"leflunomide", query:"x", client:"c1" } ] });
   await withFetch(down(fakeNcbi([{ pmid:"39200001", date:dAgo(5), title:"Leflunomide liver injury" }])), () => t.call(MANAGER, "/api/scheduled", { force:true }));
   { const s = await t.state(); s.watches.push({ portfolio:"Synthetic Client", molecule:"never pulled", query:"y", client:"c1" }); await t.BUCKET.put("bench.json", JSON.stringify(s)); }

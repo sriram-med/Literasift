@@ -7,6 +7,9 @@
 //   versions                list the saved versions of the state document
 //   rollback <version>      write an earlier state version back as the newest one
 //   export-files            write the SQLite objects back to the file store (to return to the file store with current data)
+//   diff <from> <to>        which top-level collections differ between two state versions
+//   compact-history         convert every remaining full-copy version to the compact format now (writes also do this a few at a time)
+//   expand-history          write every version back as a full copy (run before going back to a release older than E3)
 import { join } from "node:path";
 import { SqliteBucket, migrateFileStore, restoreBackup, exportToFileStore } from "./sqlitestore.mjs";
 
@@ -20,6 +23,9 @@ try {
   else if (command === "restore") { if (!arg) throw new Error("Give the backup file."); print(restoreBackup(arg, dbPath)); }
   else if (command === "versions") { const s = new SqliteBucket(dbPath, filesDir); print(s.versions()); s.close(); }
   else if (command === "rollback") { const s = new SqliteBucket(dbPath, filesDir); print(await s.rollbackState(arg)); s.close(); }
+  else if (command === "diff") { const s = new SqliteBucket(dbPath, filesDir); print(s.diff(arg, process.argv[4])); s.close(); }
+  else if (command === "compact-history") { const s = new SqliteBucket(dbPath, filesDir); print(s.compactHistory()); s.close(); }
+  else if (command === "expand-history") { const s = new SqliteBucket(dbPath, filesDir); print(s.expandHistory()); s.close(); }
   else if (command === "export-files") print(await exportToFileStore(dbPath, filesDir));
   else { console.error("Unknown command. See the comment at the top of this file."); process.exit(2); }
 } catch (error) { console.error("Error: " + error.message); process.exit(1); }

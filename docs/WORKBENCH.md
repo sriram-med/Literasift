@@ -1393,3 +1393,8 @@ The Calcium alert lists 200 of 469 articles and is 3.5 MB; uploaded from a phone
 ## Enterprise release E2 (December 2026)
 - Background tasks → Surveillance completeness: per molecule over 30 days, articles found by the scheduled pull against those recovered later (missed, early pick-up, other), windows awaiting retry, completeness %, median indexing delay and late-indexed articles; CSV download. Flag `completeness_report`, on by default.
 - Articles now store their PubMed entry date and publication date.
+
+## Enterprise release E3 (December 2026)
+- The SQLite version history stores only the collections that changed in each save (byte-for-byte rebuild); the newest 2,000 versions are kept; older full copies are converted a few per save.
+- Settings → Backups → State versions: the last 20 saves and which collections each changed. Server commands: store-admin.mjs diff, compact-history, expand-history (see RUNBOOK).
+- PADER: an AI-drafted case narrative may only contain numbers from the case facts it was given.

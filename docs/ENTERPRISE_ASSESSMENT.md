@@ -159,11 +159,48 @@ What was missing was a way to **measure** completeness. E2 adds that measurement
 - Only PubMed is measured.
 - The report period is fixed at 30 days in the UI; the API accepts 7–365.
 
-## 6. Roadmap
+## 6. Release E3: compact, traceable version history and concurrency tests
+
+**Scope decision:** the roadmap item was to normalize runs, assignments and the audit trail into SQLite tables. On inspection, the code loads or saves the state as one document in about 300 places and reads its collections in more than 1,300, so a full split would touch most of the application at once. That is the opposite of an incremental, low-risk migration. E3 therefore does the storage half inside the store, where it is invisible to the application:
+- the size and growth of the version history;
+- per-collection traceability;
+- proof of concurrency safety across separate connections.
+
+Moving individual read paths to SQL queries is left for later releases, one at a time.
+
+| Item | Detail |
+|---|---|
+| Version history by collection | Each save is split into its top-level collections (runs, assignments, articles, settings, ...). Each collection's text is stored once under its SHA-256, and a version is a list of [collection, hash] pairs. Saving a settings change stores a few bytes instead of the whole document. The document is rebuilt byte for byte. A document that cannot be split exactly is stored whole, so correctness never depends on the split. In tests, 21 versions of a 150 KB document take less space than two full copies. |
+| Retention | Raised from the newest 200 versions to the newest 2,000. Parts that no version uses are collected every 50 saves. |
+| Migration | Automatic and bounded: on each save, up to 5 older full copies are converted, each checked byte for byte before the full copy is removed. A full copy whose version number already holds different data is kept, never deleted. `store-admin.mjs compact-history` converts the rest at once. |
+| Rollback | `store-admin.mjs expand-history` writes every version back as a full copy for a release older than E3. After an automatic rollback, the older release's new versions are numbered after E3's (its counter is kept ahead) and are converted when E3 runs again. |
+| Traceability | Each version records which collections changed. Settings → Backups → State versions lists the last 20, and `store-admin.mjs diff <from> <to>` compares any two. |
+| Concurrency | Tests with two separate database connections (two server processes): 40 writers contend with compare-and-swap with no lost update, every version rebuilds, and the integrity check passes. The worker's hash-chained audit trail stays valid with 16 concurrent entries from both connections. |
+| Medical accuracy fix | An AI-drafted PADER case narrative may now contain only numbers from the facts the AI was given. Before, the report's own dates were also allowed, so "12 days" passed on a report dated the 12th (found because the test failed on 12 December). |
+
+**Changed files:**
+- `server/sqlitestore.mjs`
+- `server/store-admin.mjs`
+- `worker/index.js` (Backups panel, PADER narrative check)
+- `test/enterprise-e3.test.mjs` (new, 9 tests)
+- `test/library-trace.test.mjs` (pinned to daily pulls, so it does not depend on the weekday)
+- `docs/RUNBOOK.md`
+- `docs/ENTERPRISE_ASSESSMENT.md`
+- `docs/WORKBENCH.md`
+
+**Migration:** automatic; see above. No downtime and no manual step. The file store (non-SQLite deployments) is unchanged.
+
+**Tests:** `npm test`: 434 tests, 433 pass, 0 fail, 1 skipped.
+
+**Known limitations:**
+- Every save still writes the current document whole (only the history is compact).
+- The application still reads the state as one document; SQL read paths come later.
+- Rollback to a version stays an administrator command, with no button in the app.
+
+## 7. Roadmap
 
 - **E2 (done):** surveillance completeness and indexing-delay report.
-- **E3:**
-  - Normalize runs, assignments and audit into SQLite tables, with a reversible migration and concurrency tests.
+- **E3 (done):** compact, traceable version history and concurrency tests. Moving individual read paths (runs, audit) to SQL queries follows one at a time.
 - **E4:**
   - Formal adjudication task: a third reviewer and field-level resolution recorded in the audit.
   - Signal assessment record and RMP concern mapping.

@@ -38,7 +38,10 @@ If something is wrong after an update, go back to the previous version:
   systemctl start literasift
   ```
   The current database is kept beside the restored one. Tell the managers what time the data goes back to.
-- **Go back to an earlier state version** (a bad bulk change, for example): `store-admin.mjs versions`, then `store-admin.mjs rollback <version>`.
+- **Go back to an earlier state version** (a bad bulk change, for example): `store-admin.mjs versions`, then `store-admin.mjs rollback <version>`. The last 20 versions, and which collections each one changed, are also listed under Settings → Backups → State versions.
+- **See what a change touched:** `store-admin.mjs diff <from> <to>` lists the collections (runs, assignments, settings, ...) that differ between two versions, with their sizes.
+- **Version history format (since release E3):** each version stores only the collections that changed; the newest 2,000 versions are kept. Versions written by older releases are converted a few at a time on each save, each one checked byte for byte. To convert the rest at once: `store-admin.mjs compact-history`.
+- **Going back to a release older than E3:** stop the service, run `store-admin.mjs backup`, then `store-admin.mjs expand-history` (writes every version back as a full copy, the format older releases read), deploy the older release, start the service. The automatic rollback after a failed deploy needs none of this: the older release keeps working, and its new versions are picked up and converted when E3 runs again.
 - Move a copy of the newest backup **off the VPS** regularly (another machine or storage). A backup that lives only on the same disk is not a backup.
 
 ## 5. People and sign-in

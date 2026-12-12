@@ -8235,7 +8235,9 @@ async function apiCore(request, env, path) {
       return json(st);
     }
     const r = await env.BUCKET.get("system/backup-status.json"); const st = r ? await r.json() : null;
-    return json({ status:st, canRun:typeof env.BACKUP_NOW === "function" });
+    // State versions (enterprise E3): what each recent save of the operational state changed. Read-only here; rollback is an administrator command (RUNBOOK).
+    let history = null; try { if (typeof env.BUCKET.versions === "function") history = { versions:env.BUCKET.versions(20).map(v => ({ version:v.version, at:v.at, note:v.note || "", changed:v.changed, bytes:v.size })), stats:env.BUCKET.historyStats?.() || null }; } catch { /* the panel works without it */ }
+    return json({ status:st, canRun:typeof env.BACKUP_NOW === "function", history });
   }
   if (path === "/api/notify-pref" && viewer) { await write(env, d => { const x = d.profiles.find(p => p.email === email); if (x) x.notifyEmail = body.email !== false; }); return json({ ok:true }); }
   if ((path === "/api/notifications" || path === "/api/notifications-read") && viewer) {
@@ -8641,7 +8643,9 @@ async function apiCore(request, env, path) {
       if (r.error) return json({ error:r.error }, r.status || 502);
       const text = String(r.json?.text || "").trim().slice(0, 12000);
       if (!text) return json({ error:"The AI returned no text. Nothing was changed." }, 502);
-      const unsupported = paderUnsupported(text, paderAllowed(rep, user));
+      // A case narrative may only carry numbers from the facts the AI was given (the case and the counts), not the report's own dates:
+      // otherwise "12 days" would pass on a report dated the 12th.
+      const unsupported = paderUnsupported(text, rfield ? new Set(paderNumbers(user)) : paderAllowed(rep, user));
       if (unsupported.length) { await audit(env, { by:email, action:"pader.ai_rejected", target:rep.id, detail:{ part, field:rfield || field, unsupported:unsupported.join(", ") } }); return json({ rejected:true, unsupported, text, message:"The AI text states numbers that are not in the case or the counts (" + unsupported.join(", ") + "), so it was not used." }); }
       await saveRep(rep.id, x => { const sec = x.parts[part]; if (one) { const rr = (sec.reports || [])[idx]; if (rr) rr[rfield] = text; } else (sec.fields ||= {})[field] = text; sec.source = "edited"; sec.aiBy = r.model; sec.review = { status:"pending" }; });
       return json({ ok:true, text, tokens:r.tokens });
@@ -13900,7 +13904,10 @@ async function loadBackups(){const box=$("bkbox");if(!box)return;
       '<div class="bkrow">'+(test?badge(test.ok?"restore test passed":"restore test failed",test.ok?"green":"red")+' <span class="sub">'+esc(istT(test.at))+(test.file?" · "+esc(test.file):"")+(test.objects?" · "+test.objects+" records readable":"")+(test.reason?" · "+esc(test.reason):"")+'</span>':'<span class="sub">Not tested yet.</span>')+'</div>'+
       ((st.files||[]).length?'<details class="sub"><summary>'+st.files.length+' backup'+(st.files.length===1?"":"s")+' kept in '+esc(st.dir||"")+'</summary>'+st.files.map(f=>esc(f.name)+" · "+mb(f.bytes)+" · "+esc(istT(f.at))).join("<br>")+'</details>':"");
     const btns=r.canRun?'<div style="display:flex;gap:8px;margin-top:8px"><button type="button" class="btn sm" data-bkrun="1">Back up now</button><button type="button" class="btn outline sm" data-bktest="1">Test the latest backup</button></div>':"";
-    box.innerHTML=panelInner("Backups",head+btns,"Every day the whole database is copied with a checksum, and the copy is opened on its own to prove it can be restored. The newest 14 are kept. Copy them off the server now and then.");
+    const kb=b=>b<1048576?Math.max(1,Math.round(b/1024))+" KB":mb(b),hv=r.history,hs=hv&&hv.stats,hist=hv&&hv.versions&&hv.versions.length?'<details class="appanel" style="margin-top:10px"><summary><b>State versions</b> <span class="sub">every save of the operational data is kept'+(hs?' · '+hs.manifests+' versions, '+kb(hs.bytes)+(hs.fullCopies?' · '+hs.fullCopies+' older copies still being compacted':'')+' · newest '+hs.keep+' kept':'')+'</span></summary>'
+      +table(["Version","Saved","What changed","Size","Note"],hv.versions.map(v=>['<b>'+v.version+'</b>',esc(istT(v.at)),v.changed?esc(v.changed.join(", ")||"nothing"):'<span class="sub">older format</span>',kb(v.bytes),esc(v.note)]),"No versions.")
+      +'<div class="sub" style="margin-top:6px">An administrator can compare two versions or restore one on the server: store-admin.mjs diff, versions, rollback (see the runbook).</div></details>':"";
+    box.innerHTML=panelInner("Backups",head+btns+hist,"Every day the whole database is copied with a checksum, and the copy is opened on its own to prove it can be restored. The newest 14 are kept. Copy them off the server now and then.");
     box.onclick=async ev=>{const b=ev.target.closest("[data-bkrun],[data-bktest]");if(!b)return;b.disabled=true;b.textContent=b.dataset.bkrun?"Backing up…":"Testing…";try{await api(b.dataset.bkrun?"backup-run":"backup-test",{});}catch(e){message(e.message,true);}loadBackups();};}
   catch(e){box.innerHTML=panelInner("Backups",'<div class="sub">'+esc(e.message)+'</div>');}}
 async function loadLineListing(){
