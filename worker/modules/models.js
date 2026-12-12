@@ -6,7 +6,7 @@
 //
 // Validation is a small dependency-free schema builder (the worker ships without a build step, so Zod is not bundled; the API mirrors it).
 
-export const CONTRACT_VERSION = "3.0.0-alpha.1";
+export const CONTRACT_VERSION = "3.0.0-beta.1";
 
 // ---- schema builder ----
 const fail = (path, msg) => ({ ok:false, errors:[{ path:path || "(root)", message:msg }] });
@@ -98,6 +98,7 @@ export const LifecycleEvent = z.object({
 export const ListQuery = z.object({
   limit:z.number({ min:1, max:500, int:true }).optional(), cursor:z.string({ max:200 }).optional(), state:z.enum(REVIEW_STATES).optional(),
   client:z.string({ max:200 }).optional(), molecule:z.string({ max:300 }).optional(), owner:z.string({ max:320 }).optional(), q:z.string({ max:200 }).optional(),
+  sort:z.enum(["due", "newest", "oldest", "title"]).optional(),
 }, { name:"ListQuery" });
 
 // ---- revision fingerprint for conflict detection ----

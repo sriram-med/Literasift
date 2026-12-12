@@ -38,3 +38,36 @@ Lifecycle recording adds no measurable time to a save. The full-state refresh gr
 - Events are queued in memory between the committed write and the log append; a process crash in that gap loses those events (the state change itself is kept).
 - Enforcement is not switched on: illegal moves are recorded and reported, not refused, until the Beta workbench moves through the state machine itself.
 - The existing screens still use `/api/state`. Only conflict detection on `/api/review` is wired into the write path in this release.
+
+## 3.0 Beta: review workspace
+
+Builds on Alpha. Additive: no stored record changes shape. The screen additions sit behind the flag `workspace_v3` and the allocation preview behind `allocation_preview` (both on); switching either off returns that part to 2.x.
+
+| Part | What the user sees | Where |
+|---|---|---|
+| Article tabs | The review window keeps up to eight opened articles as tabs (per browser tab). A dot marks one with an unsaved draft. | `worker/modules/workbench-client.js` |
+| Focus mode | "Focus" (or the F key) gives the review window the whole screen; the choice is remembered on the device. | same |
+| Adjustable split | A bar between the article and the decision can be dragged, or moved with the arrow keys. Narrow screens keep the stacked layout. | same |
+| PDF beside the decision | When the stored full text is a PDF, "Show PDF" shows it in the browser's own viewer in place of the text, with a link to open it in a new tab. The server serves a PDF inline only to LiteraSift's own pages (`?inline=1`, `X-Frame-Options: SAMEORIGIN`, `frame-ancestors 'self'`); any other stored type stays a download. | `worker/index.js` (`/api/full-text`), `server/index.mjs` |
+| Drafts and conflicts | The status and decision notes are kept on the device as they are typed, and kept again at the moment of saving. A save sends the article's revision; if someone else changed the article meanwhile, the save is refused (Alpha), the article reopens with the saved version, and the draft is offered back. Drafts are cleared when the save succeeds. | `workbench-client.js`, Alpha's `/api/review` check |
+| Repository | "Repository" in the top bar (or the command palette): every article the user may see, from `/api/v3/reviews`, in a virtualized table (only visible rows are drawn, pages of 200 load as you scroll), with search, client, order, counts per workflow state, chosen columns and saved views (on the device). Enter or a click opens the article. | `workbench-client.js`, `v3-api.js` |
+| Workflow board | The same articles as a board with one column per workflow state, its count and its first cards (`GET /api/v3/board`). | same |
+| Workflow check | Managers: the Alpha consistency report in the Repository, with links to the affected articles. | same |
+| Allocation preview | Before an allocation is saved, a dialog shows how many articles it gives out, what it skips and each person's open screening and QC work before and after against their capacity, with anyone over capacity first. Cancel changes nothing. The server's dry run (`dryRun:true` on `/api/allocation-apply`) applies the plan to a copy; with the flag off a dry run is refused, never applied. | `worker/index.js`, `workbench-client.js` |
+| Command palette | New actions: open the repository, open the board, check workflow consistency (managers), toggle focus mode. | `workbench-client.js` |
+
+The workspace code is a separate module sent after the main page script, so it needs no template escaping and can move to a file served under a strict content security policy in Stable. The design tokens from Alpha are now on the page (`--ls-*`) and the new components use the existing theme variables.
+
+### Tests
+`test/v3-beta.test.mjs` (7 tests): the board and list order, the allocation dry run (writes nothing; refused when off; managers only), inline PDF headers and the non-PDF and flag-off cases, the page carrying both scripts, and the workspace script run against a stub page (draft kept on a refused save and cleared on success, palette actions by flag and role, a cancelled preview never sending the allocation). Full suite: 522 tests, 518 pass, 0 fail, 4 skipped.
+
+Browser end-to-end checks are part of Stable. This environment cannot download a browser for automated runs, so the Beta screens were checked against the code and stubs, and are checked on the live site after the merge.
+
+### Not in Beta
+- PDF annotation drawn on the page (PDF.js) is not included: it needs a vendored PDF.js of about 2 MB, which is a dependency decision. The PDF is viewed with the browser's own viewer; evidence passages stay linked through the existing extraction citations.
+- The Surveillance Hub screen waits for the search overhaul, which owns the pull, scheduler and coverage code, to land, so the two are not built twice.
+- Drafts cover the review status and decision notes. Disposition choices and case forms keep their own save paths.
+
+### Migration and rollback
+- Migration: none. Drafts, tabs, column choices and saved views live in the user's browser.
+- Rollback: revert the merge, or switch `workspace_v3` and `allocation_preview` off.

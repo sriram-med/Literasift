@@ -25,6 +25,12 @@ export const FLAGS = [
   { id:"lifecycle_events", area:"Platform (3.0)", default:true,
     label:"Workflow lifecycle events",
     description:"Every change of a review item's or case's workflow state (from any screen, bulk action or automation) is recorded as an event in a daily log outside the main data, and moves the workflow does not expect are flagged for managers. It records only; it never blocks a change." },
+  { id:"workspace_v3", area:"Platform (3.0)", default:true,
+    label:"LiteraSift 3.0 review workspace",
+    description:"The 3.0 additions to the screens: article tabs, focus mode and an adjustable split in the review window, the stored PDF shown beside the decision, unsaved-draft recovery with a warning when someone else changed the article, and the Repository and lifecycle board. Switching it off returns the screens to 2.x." },
+  { id:"allocation_preview", area:"Platform (3.0)", default:true,
+    label:"Allocation preview",
+    description:"Before an allocation is saved, the manager sees how many articles it moves, what it skips and each person's open work before and after against their capacity, and confirms or cancels." },
 ];
 const byId = new Map(FLAGS.map(f => [f.id, f]));
 export function flagOn(state, id) {
