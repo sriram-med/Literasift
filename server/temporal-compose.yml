@@ -45,6 +45,8 @@ services:
         condition: service_completed_successfully
     ports:
       - "127.0.0.1:7233:7233"
+    volumes:
+      - ./dynamic-config.yml:/etc/temporal/config/dynamicconfig/docker.yaml:ro
     environment:
       DB: postgres12
       DB_PORT: 5432

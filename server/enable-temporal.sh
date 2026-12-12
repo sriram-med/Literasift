@@ -15,6 +15,7 @@ if [[ ! -s $runtime/.env ]]; then
   (umask 077; printf 'TEMPORAL_DB_PASSWORD=%s\n' "$(openssl rand -hex 32)" > "$runtime/.env")
 fi
 install -m 600 "$server_dir/temporal-compose.yml" "$runtime/compose.yml"
+install -m 644 "$server_dir/temporal-dynamic-config.yml" "$runtime/dynamic-config.yml"
 cd "$runtime"
 if ! docker compose up -d temporal; then
   docker compose logs --tail 25 schema
@@ -25,7 +26,11 @@ cli() {
 }
 for attempt in {1..20}; do
   if cli operator cluster health; then break; fi
-  if [[ $attempt == 20 ]]; then echo "Temporal did not become healthy." >&2; exit 1; fi
+  if [[ $attempt == 20 ]]; then
+    docker compose logs --tail 30 temporal
+    echo "Temporal did not become healthy." >&2
+    exit 1
+  fi
   sleep 3
 done
 cli operator namespace describe --namespace default >/dev/null 2>&1 ||
