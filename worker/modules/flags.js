@@ -19,6 +19,15 @@ export const FLAGS = [
   { id:"interaction_check", area:"Medical intelligence", default:true,
     label:"Drug interaction check in the case workspace",
     description:"For a case with several drugs, each pair is checked against the FDA labels' interaction, contraindication and warning sections." },
+  { id:"query_governance", area:"Coverage closeout (pilot)", default:false,
+    label:"Query governance: propose, compare, approve",
+    description:"An edited molecule search becomes a proposed version that never runs in a pull. A manager compares it with the current search on the same dates and date basis (added and lost PMIDs, failed or truncated windows, alert e-mail discrepancies), then approves it with an effective date or rejects it. Rolling back creates a new version." },
+  { id:"coverage_certificate", area:"Coverage closeout (pilot)", default:false,
+    label:"Coverage certificate and exception queue",
+    description:"The Closeout tab: per client, molecule, query version, date basis and window, whether the executed search was independently verified as an exact PMID set. Every uncertified window becomes an owned, dated exception with a reason code, a bounded retry and its history. Pasted PMIDs and continuous discovery never certify coverage." },
+  { id:"frozen_pack", area:"Coverage closeout (pilot)", default:false,
+    label:"Frozen client pack with issue blockers",
+    description:"An issued client pack is built from one frozen snapshot (rows, decisions, QC, evidence hashes, query versions, exceptions, template version) stored with its hash; Word, workbook, reconciliation and summary all come from it. Unresolved coverage exceptions block the issue unless policy allows accepting them with an approver and rationale. A revision lists what changed in decisions and evidence, not only PMIDs." },
 ];
 const byId = new Map(FLAGS.map(f => [f.id, f]));
 export function flagOn(state, id) {
