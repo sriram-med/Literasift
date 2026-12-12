@@ -16,6 +16,7 @@ import { makeXsdValidator } from "./xsd.mjs";
 import { mirrorLibrary } from "./library.mjs";
 import { rankEvidence } from "./evidence-search.mjs";
 import { synchronyTools } from "./synchrony-tools.mjs";
+import { startSidequest, startTemporal } from "./synchrony-automation.mjs";
 
 const e = process.env;
 const port = Number(e.PORT || 8787), dataDir = e.DATA_DIR || "/var/lib/literasift";
@@ -264,7 +265,15 @@ async function handler(req, res) {
     if (!FONT_FILES.has(name)) return send(res, 404, "Not found", { "Content-Type": "text/plain" });
     return send(res, 200, await readFile(new URL("./fonts/" + name + ".woff2", import.meta.url)), { "Content-Type": "font/woff2", "Cache-Control": "public, max-age=31536000, immutable" });
   }
-  if (path === "/healthz") return send(res, 200, "ok " + await deployedVersion(), { "Content-Type": "text/plain", "X-LiteraSift-NCBI": env.PUBMED_TRANSPORT ? "bio-entrez" : "native-http" });
+  if (path === "/healthz") return send(res, 200, "ok " + await deployedVersion(), {
+    "Content-Type": "text/plain",
+    "X-LiteraSift-NCBI": env.PUBMED_TRANSPORT ? "bio-entrez" : "native-http",
+    "X-LiteraSift-Synchrony": [
+      env.DOCX_TEXT_FN && "mammoth", env.DOCLING_TEXT_FN && "docling",
+      env.CITATION_MATCH_FN && "rapidfuzz", env.SIDEQUEST_EXPORTS && "sidequest",
+      env.TEMPORAL_FOLLOWUPS && "temporal",
+    ].filter(Boolean).join(",") || "built-in",
+  });
   const ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0].trim();
   const form = async () => new URLSearchParams((await readBody(req, 10000)).toString());
 
@@ -504,6 +513,24 @@ async function tickSynchrony() {
 }
 setTimeout(tickSynchrony,15000);
 setInterval(tickSynchrony,60000);
+async function runAutomationStage(stage) {
+  const response = await worker.fetch(new Request("http://localhost/api/synchrony-stage", {
+    method: "POST", headers: { Authorization: "Bearer " + runToken },
+    body: JSON.stringify({ stage }),
+  }), env);
+  await response.body?.cancel();
+  if (!response.ok) throw new Error("Synchrony " + stage + " failed (" + response.status + ").");
+}
+if (e.SYNCHRONY_SIDEQUEST === "1") {
+  startSidequest(e, dataDir, () => runAutomationStage("exports"))
+    .then(() => { env.SIDEQUEST_EXPORTS = true; })
+    .catch(error => console.error("Sidequest startup failed:", error.message));
+}
+if (e.TEMPORAL_ADDRESS) {
+  startTemporal(e, () => runAutomationStage("followups"), () => { env.TEMPORAL_FOLLOWUPS = false; })
+    .then(() => { env.TEMPORAL_FOLLOWUPS = true; })
+    .catch(error => console.error("Temporal startup failed:", error.message));
+}
 // Daily consistent backup of the SQLite store with an integrity check; the newest 14 are kept. Each backup is then opened as a copy and checked
 // (checksum, integrity, object count), and the result is recorded for the Settings page, so a backup that cannot be restored is noticed.
 async function testBackup(file) {

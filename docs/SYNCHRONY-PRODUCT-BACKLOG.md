@@ -40,6 +40,10 @@ The Node host loads these adapters independently. Leave a setting absent to use 
 | `DOCLING_PYTHON` | Absolute path to a Python interpreter with `docling==2.156.0` and its local model assets | Enables structured PDF text extraction through the Node PDF reader, with the existing PDF/OCR reader as the fallback. Validate model availability and memory usage with a synthetic PDF before enabling. |
 | `RAPIDFUZZ_PYTHON` | Absolute path to a Python interpreter with `rapidfuzz==3.14.7` | Adds similar-title suggestions to reviewer evidence views using citations the reviewer can access in that client portfolio. |
 
+On the Linux VPS, run `bash /opt/literasift/server/enable-synchrony-integrations.sh` as root after the updated app is deployed. The installer uses the pinned Node dependency lockfile, creates separate Python environments for Docling and citation tools, and checks the integration headers after restarting LiteraSift. Pass an existing local Temporal server address, such as `127.0.0.1:7233`, to enable the Temporal worker. Use a persistent Temporal server dedicated to this deployment. The installer leaves the service configuration at the previous settings if the readiness check fails.
+
+Sidequest prepares approved export packages using its own SQLite queue in the application data directory. Temporal schedules deadline escalation using a single follow-up sweep in the configured namespace. Each calls the existing case logic, and the built-in scheduler handles its stage when the corresponding worker is disabled. The Sidequest dashboard is disabled.
+
 ## 36 feature proposals
 
 ### A. AI efficiency and evidence quality

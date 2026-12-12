@@ -7446,7 +7446,12 @@ async function apiCore(request, env, path) {
     await audit(env, { by:email, action:"review", target:"PMID " + reviewed.pmid, detail:reviewed.before + " → " + body.status + (body.note ? " (note saved)" : "") });
     return json({ ok:true });
   }
-  if (path === "/api/synchrony-tick" && service) return json({ regulatory:env.REGULATORY_REFRESH === "off" ? null : await refreshRegulatory(env).catch(e => ({ error:String(e.message || e) })), paderDrafts:await paderAutomation(env).catch(() => 0), ...(await prepareSynchrony(env)), aiScreened:await runAiArticleScreen(env), packages:await prepareSynchronyExports(env), reference:await checkReferenceSafety(env).catch(() => null), escalated:await escalateCases(env).catch(() => []) });
+  if (path === "/api/synchrony-stage" && service) {
+    if (body.stage === "exports") return json({ packages:await prepareSynchronyExports(env) });
+    if (body.stage === "followups") return json({ escalated:(await escalateCases(env)).length });
+    return json({ error:"Unknown Synchrony stage." }, 400);
+  }
+  if (path === "/api/synchrony-tick" && service) return json({ regulatory:env.REGULATORY_REFRESH === "off" ? null : await refreshRegulatory(env).catch(e => ({ error:String(e.message || e) })), paderDrafts:await paderAutomation(env).catch(() => 0), ...(await prepareSynchrony(env)), aiScreened:await runAiArticleScreen(env), packages:env.SIDEQUEST_EXPORTS ? null : await prepareSynchronyExports(env), reference:await checkReferenceSafety(env).catch(() => null), escalated:env.TEMPORAL_FOLLOWUPS ? null : await escalateCases(env).catch(() => []) });
   if (path === "/api/synchrony" && viewer) return synchronyApi(env,state,viewer,body);
   if (path === "/api/planner" && viewer) {
     // The calendar and "do next" list: the viewer's own work, or anyone's for a manager.
@@ -10690,8 +10695,8 @@ async function apiCore(request, env, path) {
     // While more batches of the same pull follow at once, the housekeeping waits for the last one, so a big pull is not slowed (and the server kept busy) by it every few seconds.
     const between = remaining > 0;
     const evidence = between ? { queued:0, deferred:true } : await collectEvidence(env, undefined, { batch:4 });
-    const synchrony = between ? null : await prepareSynchrony(env); if (!between) { await checkReferenceSafety(env).catch(() => null); await escalateCases(env).catch(() => null); }
-    const packages = between ? null : await prepareSynchronyExports(env);
+    const synchrony = between ? null : await prepareSynchrony(env); if (!between) { await checkReferenceSafety(env).catch(() => null); if (!env.TEMPORAL_FOLLOWUPS) await escalateCases(env).catch(() => null); }
+    const packages = between || env.SIDEQUEST_EXPORTS ? null : await prepareSynchronyExports(env);
     await write(env, data => { const h = data.scheduler ||= { beats:[] }; h.running = false; h.lastFinishedAt = new Date().toISOString(); h.lastError = failed[0]?.error || ""; h.consecutiveFailures = failed.length ? (h.consecutiveFailures || 0) + 1 : 0;
       if (!failed.length) h.lastSuccessAt = h.lastFinishedAt; if (good) h.lastBatch = { runId:good.runId, portfolio:good.portfolio, molecule:good.molecule, from:good.from, to:good.to, coverage:good.coverage, retrieved:good.retrieved, at:h.lastFinishedAt };
       h.beats = [{ at:startedAt, ok:!failed.length, batches:results.length, failed:failed.length, remaining }, ...(h.beats || [])].slice(0, 50);
