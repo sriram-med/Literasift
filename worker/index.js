@@ -7,6 +7,8 @@ import { labelIndicationCheck, bestStatus, IND_STATUS } from "./modules/indicati
 import { lifecycleSnapshot, diffLifecycle, queueLifecycleEvents } from "./modules/lifecycle.js";
 import { recordRev } from "./modules/models.js";
 import { v3Api } from "./modules/v3-api.js";
+import { WORKBENCH_SCRIPT, WORKBENCH_CSS } from "./modules/workbench-client.js";
+import { tokensCss } from "./modules/design-tokens.js";
 const CLINICAL_VERSION = 3;
 const indKey = (drugs, indication) => [...drugs].map(d => String(d).toLowerCase()).sort().join("+") + "#" + String(indication || "").toLowerCase().trim();
 const INDICATION_NOTE = "Checked against the Indications and Usage section of the US label (openFDA). A use the label does not name may be off-label (an E2B special situation) or worded differently; confirm against the label, and against the EU SmPC or local label for other markets.";
@@ -2426,6 +2428,21 @@ function sameArticleElsewhere(state, a, byPmid) {
 const decisionGroup = v => v === "excluded" ? "rejected" : v === "potential_icsr" || v === "aggregate_safety" ? "safety" : "";
 // Archived articles (rejections QC agreed with): who may see them, and the fields the Archive tab shows.
 // How many articles each person holds, as DE and as QC, for an IRD range (whatever their screening state), in total and per client.
+// 3.0 allocation preview: open DE and QC work per person in two versions of the state (before and after a plan), for the people the plan names
+// and anyone whose load changes. Open DE work is an article they screen that has no decision yet (or came back from QC); open QC work is
+// an article planned for them or waiting in their QC.
+function allocationLoad(before, after, groups) {
+  const count = st => { const m = new Map(), bump = (e, k) => { if (!e) return; const x = m.get(e) || { de:0, qc:0 }; x[k]++; m.set(e, x); };
+    for (const a of st.assignments || []) { if (a.archived || a.status === "Complete") continue;
+      if (!a.disposition || a.status === "QC returned") bump(a.reviewer, "de");
+      if (a.qc?.status === "pending") bump(a.qc.reviewer, "qc"); else if (a.qcPlanned && a.qc?.status !== "approved") bump(a.qcPlanned, "qc"); }
+    return m; };
+  const b = count(before), f = count(after), named = new Set(groups.flatMap(g => [g.de, g.qc]).filter(Boolean));
+  for (const e of new Set([...b.keys(), ...f.keys()])) { const x = b.get(e) || { de:0, qc:0 }, y = f.get(e) || { de:0, qc:0 }; if (x.de !== y.de || x.qc !== y.qc) named.add(e); }
+  return [...named].map(e => { const p = (before.profiles || []).find(x => x.email === e) || {}, capacity = Number(p.capacity) > 0 ? Number(p.capacity) : DEFAULT_CAPACITY, x = b.get(e) || { de:0, qc:0 }, y = f.get(e) || { de:0, qc:0 };
+    return { email:e, name:p.name || e, capacity, away:Boolean(p.awayFrom && (!p.awayUntil || p.awayUntil >= day())), deBefore:x.de, deAfter:y.de, qcBefore:x.qc, qcAfter:y.qc, over:y.de + y.qc > capacity };
+  }).sort((p, q) => Number(q.over) - Number(p.over) || (q.deAfter + q.qcAfter) - (p.deAfter + p.qcAfter) || p.name.localeCompare(q.name));
+}
 function teamLoad(state, from, to) {
   const pname = e => state.profiles.find(p => p.email === e)?.name || e || "", cname = id => (state.clients || []).find(c => c.id === id)?.name || "No client";
   const load = {}, P = e => (load[e] ||= { email:e, name:pname(e), deOpen:0, deDone:0, qcPlanned:0, qcWaiting:0, qcDone:0, byClient:{} }), C = (e, c) => (P(e).byClient[c] ||= { de:0, qc:0 });
@@ -8027,6 +8044,12 @@ async function apiCore(request, env, path) {
     const headers = new Headers({"Cache-Control":"private, no-store","X-Content-Type-Options":"nosniff",
       "Content-Disposition":'attachment; filename="'+key.split("/").pop()+'"'});
     object.writeHttpMetadata(headers);
+    // 3.0 Beta: the review workbench shows a stored PDF beside the decision. Only a PDF may be shown inline, and only inside LiteraSift's own
+    // pages (any other type stays a download, so a stored XML or HTML file can never run in the app's origin).
+    if (new URL(request.url).searchParams.get("inline") === "1" && /\.pdf$/i.test(key) && /pdf/i.test(headers.get("Content-Type") || "application/pdf") && flagOn(state, "workspace_v3")) {
+      headers.set("Content-Type", "application/pdf"); headers.set("Content-Disposition", 'inline; filename="' + key.split("/").pop() + '"');
+      headers.set("X-Frame-Options", "SAMEORIGIN"); headers.set("Content-Security-Policy", "frame-ancestors 'self'");
+    }
     return new Response(object.body,{headers});
   }
   if (request.method !== "POST") return json({ error:"Route unavailable." }, 404);
@@ -8291,8 +8314,9 @@ async function apiCore(request, env, path) {
       if (g.de && g.de === g.qc) return json({ error:"The DE and the QC of a range must be different people." }, 400);
       for (const id of ids) { if (seen.has(id)) return json({ error:"Ranges overlap: an article is in two ranges." }, 400); seen.add(id); }
     }
-    let moved = 0; const skipped = [];
-    await write(env, data => {
+    let moved = 0, skipped = [];
+    const allocate = data => {
+      moved = 0; skipped = [];
       for (const g of groups) for (const id of g.ids.map(String)) {
         const a = data.assignments.find(x => x.id === id); if (!a) { skipped.push({ id, why:"not found" }); continue; }
         const notes = [];
@@ -8300,7 +8324,15 @@ async function apiCore(request, env, path) {
         if (g.qc) { if (g.qc === a.reviewer) skipped.push({ id, pmid:a.pmid, why:"the QC is this article's DE" }); else { a.qcPlanned = g.qc; if (a.qc?.status === "pending") a.qc.reviewer = g.qc; notes.push("QC " + g.qc); } }
         if (notes.length) { (a.history ||= []).push({ status:a.status, note:"Allocated by manager: " + notes.join(", ") + (g.label ? " (" + g.label + ")" : ""), by:email, at }); moved++; }
       }
-    });
+    };
+    // 3.0: a dry run applies the plan to a copy and returns what would change, with each person's open work before and after against
+    // their capacity, so the manager sees overloads before anything is saved. Nothing is written or audited.
+    if (body.dryRun === true) {
+      if (!flagOn(state, "allocation_preview")) return json({ error:"The allocation preview is switched off (feature flag allocation_preview). Nothing was changed." }, 409);
+      const copy = structuredClone(state); allocate(copy);
+      return json({ ok:true, dryRun:true, moved, skipped, people:allocationLoad(state, copy, groups) });
+    }
+    await write(env, allocate);
     await audit(env, { by:email, action:"review.allocation", target:moved + " articles", detail:{ ranges:groups.map(g => ({ label:g.label || "", count:g.ids.length, de:g.de || "", qc:g.qc || "" })), skipped:skipped.length } });
     return json({ ok:true, moved, skipped });
   }
@@ -14612,7 +14644,7 @@ function alcDraw(){
   const nm=el=>names[Number(el.dataset.c)];
   const saveTeams=async list=>{try{const res=await api("alloc-teams",{teams:list});r.teams=res.teams;alcState.teamDraft=null;alcState.plan=null;alcDraw();}catch(e){alert(e.message);}};
   const apply=async(groups,label)=>{const sum=groups.map(g=>g.label+": "+g.ids.length+(g.de?" to "+pn(g.de):"")+(g.qc?", QC "+pn(g.qc):"")).join(String.fromCharCode(10));
-    if(!confirm(sum+String.fromCharCode(10,10)+"Allocate?"))return false;
+    if(!flagOnC("allocation_preview")&&!confirm(sum+String.fromCharCode(10,10)+"Allocate?"))return false;
     const res=await api("allocation-apply",{groups});message((label?label+": ":"")+"allocated "+res.moved+(res.skipped.length?", skipped "+res.skipped.length:"")+".");if(res.skipped.length)alert("Skipped: "+res.skipped.slice(0,10).map(x=>(x.pmid?"PMID "+x.pmid:x.id)+" ("+x.why+")").join(", "));await loadAllocation();return true;};
   box.onchange=async ev=>{const t=ev.target;
     if(t.id==="alcmolecule"){alcState.molecule=t.value;alcState.pick.clear();return alcDraw();}
@@ -18028,6 +18060,9 @@ async function portalPage(request, env, path) {
     "<footer>Generated " + e(istStamp(new Date().toISOString())) + " · This page is private to " + e(c.name) + "; do not forward the link. Link valid until " + e(c.portal.expires || "revoked") + ".</footer></main></body></html>";
   return new Response(page, { headers:{ ...headers, "Content-Type":"text/html; charset=utf-8", "Content-Security-Policy":"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" } });
 }
+// LiteraSift 3.0: the design tokens (--ls-*) and the 3.0 workspace script are added after the main page script. They are joined here, outside
+// the page template, so the script source needs no template escaping; a replacer function keeps "$" sequences in it literal.
+const appPage = html.replace("</script></html>", () => "</script><style>" + tokensCss(":root") + WORKBENCH_CSS + "</style><script>" + WORKBENCH_SCRIPT + "</script></html>");
 export default {
   sptk:{ verifiedPmidSet, independentPullSet, spTokens, spCheck, spFormat, spNormalize, spStats, spDiff, spTermRows, spOrParts, spPmids, spDateClause, spWindowPlan, spRequests, spCatalog, SP_TOOLS, SP_RULES },
   pushNote, manualReview, buildPdf, logoLockup, FAVICON, parseDmeWorkbook, parseEuActions, euActionsFor, nextPaderPeriod, paderDue, suggestDecision, readAlertEmail, alertTermList, searchSpec, scheduleSlots, primaryMolecule, overlapCounts, pdfToText, buildFullTextEvidence, autoAdvance, addWorkingDays, workingDaysBetween, workItems, timelines, dashboardFor, deskQueues, assessmentMatrix, formatAgreement, jobsBoard, evidenceKind, deadlineBasis, istStamp, extractInvestigations, extractClinical, zipFiles, stageOf, eventSeriousness, redactPhi, phiLeaks, prrStats, naranjoScore, whoUmcCategory, mergeDiscovered, buildUnits, segmentPatients, rolesIn, mayAccess, buildNarrative, validateE2b, assessMinimumCriteria, duplicateSignals, diffCaseData, execute, libraryLayout, maskPii, parsePmidList, captureFromPreprint, captureFromWiley, captureFromElsevier, captureFromCore, captureFromRxiv, applyDetection, seriesSummary, robustHikes, ciomsPdf, fhirBundle, lineListing, e2bBatch, caseNarrativeText, normalizeCase, readXlsx, parseImeWorkbook, audit, verifyAuditChain, auditAnchor,
@@ -18035,7 +18070,7 @@ export default {
     const path = new URL(request.url).pathname;
     if (path === "/mcp" && request.method === "POST") return mcp(request,env);
     if (path.startsWith("/portal/") && (request.method === "GET" || request.method === "HEAD")) { try { return await portalPage(request, env, path); } catch (error) { return new Response("Unavailable", { status:500 }); } }
-    if (!path.startsWith("/api/")) return new Response(html, { headers: { "Content-Type":"text/html; charset=utf-8" } });
+    if (!path.startsWith("/api/")) return new Response(appPage, { headers: { "Content-Type":"text/html; charset=utf-8" } });
     try { return await api(request, env, path); }
     catch (error) { return json({ error:error.message }, 500); }
   }
