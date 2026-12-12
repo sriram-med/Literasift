@@ -172,7 +172,7 @@ export function opsClient() {
 export const OPS_SCRIPT = "(" + opsClient.toString() + ")();";
 
 export const OPS_CSS = [
-  ".ls3-rework{border:1px solid var(--border);border-left:4px solid var(--amber);border-radius:10px;padding:8px 10px;margin:0 0 10px;font-size:13.5px;display:flex;flex-direction:column;gap:4px}.ls3-rework[hidden]{display:none}",
+  ".ls3-rework{border:1px solid var(--amber);background:var(--amber-soft);border-radius:10px;padding:8px 10px;margin:0 0 10px;font-size:13.5px;display:flex;flex-direction:column;gap:4px}.ls3-rework[hidden]{display:none}",
   ".ls3-code{display:inline-block;background:var(--amber-soft);color:var(--amber);border-radius:999px;padding:1px 8px;font-size:12.5px;font-weight:600}",
   ".ls3-trail{border:1px solid var(--border);border-radius:10px;padding:6px 10px;margin:10px 0;font-size:13.5px}.ls3-trail summary{cursor:pointer;font-weight:600}",
   ".ls3-dgrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:8px}.ls3-dcol{display:flex;flex-direction:column;gap:3px;min-width:0;overflow-wrap:anywhere}",
@@ -181,6 +181,6 @@ export const OPS_CSS = [
   ".ls3-why{display:inline-block;background:var(--accent);border-radius:999px;padding:1px 8px;font-size:12px;margin:1px 0}.ls3-busy td{background:var(--amber-soft)}",
   ".ls3-barv{display:inline-block;height:8px;border-radius:4px;background:var(--primary);min-width:2px}.linkbtn{background:none;border:0;padding:0;color:var(--primary);cursor:pointer;font:inherit;text-align:left}",
   ".ls3-fs{border:1px solid var(--border);border-radius:10px;margin:12px 0;padding:8px 12px}",
-  ".ls3-sync{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:50;display:flex;gap:8px;align-items:center;background:var(--card);border:1px solid var(--border);border-left:4px solid var(--blue,#2f6fb5);border-radius:12px;padding:8px 12px;box-shadow:0 10px 24px -12px #0006;font-size:13.5px;max-width:94vw}.ls3-sync[hidden]{display:none}",
+  ".ls3-sync{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:50;display:flex;gap:8px;align-items:center;background:var(--card);border:1px solid var(--blue,#2f6fb5);border-radius:12px;padding:8px 12px;box-shadow:0 10px 24px -12px #0006;font-size:13.5px;max-width:94vw}.ls3-sync[hidden]{display:none}",
   "@media (max-width:760px){.ls3-dgrid{grid-template-columns:1fr}}",
 ].join("");
