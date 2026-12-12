@@ -5,6 +5,7 @@
 // passed in by the worker so this module holds no second copy of them.
 import { CONTRACT, CONTRACT_VERSION, ListQuery, REVIEW_STATES, Review, Article, recordRev } from "./models.js";
 import { reviewState, nextStates, reviewIssues, lifecycleReport, readLifecycle, REVIEW_TRANSITIONS, CASE_TRANSITIONS } from "./lifecycle.js";
+import { exceptionsOf, bottlenecksOf, latestEventAt, EXCEPTION_KINDS, ownerOf as opsOwner } from "./ops.js";
 
 const DEFAULT_LIMIT = 50;
 // Cursors are opaque to clients: "o" + the offset in base 36 (no Buffer, so the module also runs outside Node).
@@ -39,6 +40,20 @@ export function toArticle(id, x, links) {
   };
 }
 
+// DE, QC and medical review side by side for one item (3.0 RC): what each recorded, and whether QC agreed. Earlier QC returns come
+// from the item's history, so the screener sees every round, not only the last.
+export function decisionsOf(a) {
+  const d = a.disposition && a.disposition.value ? a.disposition : null, q = a.qc || null, s = v => String(v || "");
+  const de = d ? { value:s(d.value), ...(d.reason ? { reason:s(d.reason) } : {}), ...(d.note ? { note:s(d.note).slice(0, 2000) } : {}), ...(d.by ? { by:s(d.by) } : {}), ...(d.at ? { at:s(d.at) } : {}) } : null;
+  const qc = q ? { status:s(q.status), ...(q.reviewer ? { reviewer:s(q.reviewer) } : {}), ...(q.reason ? { reason:s(q.reason) } : {}), ...(q.code ? { code:s(q.code) } : {}),
+    ...(q.note ? { note:s(q.note).slice(0, 2000) } : {}), ...(q.decidedBy ? { by:s(q.decidedBy) } : {}), ...(q.decidedAt ? { at:s(q.decidedAt) } : {}), ...(q.requestedAt ? { requestedAt:s(q.requestedAt) } : {}), rounds:Number(q.rounds) || 0,
+    ...(a.qcComment?.note ? { comment:{ note:s(a.qcComment.note).slice(0, 2000), by:s(a.qcComment.by), at:s(a.qcComment.at) } } : {}) } : null;
+  const mr = a.mrComment?.note ? { note:s(a.mrComment.note).slice(0, 2000), ...(a.mrComment.code ? { code:s(a.mrComment.code) } : {}), by:s(a.mrComment.by), at:s(a.mrComment.at) } : null;
+  const returns = (a.history || []).filter(h => /^QC returned/.test(String(h.note || ""))).slice(-10).map(h => ({ at:s(h.at), by:s(h.by), note:s(h.note).replace(/^QC returned:?\s*/, "").slice(0, 1000) }));
+  const agreement = q?.status === "approved" ? "qc_agreed" : q?.status === "returned" ? "qc_returned" : q?.status === "pending" ? "qc_pending" : de ? "not_sampled" : "none";
+  return { de, qc, mr, returns, agreement };
+}
+
 function readQuery(url) {
   const raw = Object.fromEntries(url.searchParams), q = {};
   for (const k of ["cursor", "state", "client", "molecule", "owner", "q", "sort"]) if (raw[k]) q[k] = raw[k];
@@ -59,7 +74,7 @@ const SORTS = {
   title:(x, y) => cmp(x.title.toLowerCase(), y.title.toLowerCase()) || cmp(x.id, y.id),
 };
 
-// ctx: { state, viewer, email, manager, mayAccess, caseVisible, rolesIn, flagOn, json, bucket }
+// ctx: { state, viewer, email, manager, mayAccess, caseVisible, rolesIn, flagOn, json, bucket, defaultCapacity }
 export async function v3Api(request, path, ctx) {
   const { state, viewer, manager, json } = ctx;
   if (!ctx.flagOn(state, "v3_api")) return json({ error:"The 3.0 API is switched off (feature flag v3_api)." }, 403);
@@ -104,7 +119,7 @@ export async function v3Api(request, path, ctx) {
       const r = Review.parse(toReview(state, a));
       const roles = ctx.rolesIn(state, ctx.email, a.portfolio), role = manager ? "manager" : roles.has("medical_reviewer") ? "medical_reviewer" : roles.has("qc") ? "qc" : "screener";
       const events = ctx.bucket ? await readLifecycle(ctx.bucket, { days:Math.min(90, Number(url.searchParams.get("days")) || 30), entityId:id, limit:200 }) : [];
-      return out({ review:r, issues:reviewIssues(a), next:nextStates("review", r.state, role, r.owner === ctx.email), events,
+      return out({ review:r, issues:reviewIssues(a), next:nextStates("review", r.state, role, r.owner === ctx.email), events, decisions:decisionsOf(a),
         history:(a.history || []).slice(-50).map(h => ({ at:h.at || "", by:h.by || "", status:h.status || "", note:String(h.note || "").slice(0, 500) })) });
     }
 
@@ -130,6 +145,24 @@ export async function v3Api(request, path, ctx) {
       const res = page(list, q);
       for (const item of res.items) Article.parse(item);
       return out(res);
+    }
+
+    if (path === "/api/v3/exceptions" || path === "/api/v3/bottlenecks") {
+      if (!ctx.flagOn(state, "exception_inbox")) return out({ error:"Exceptions and bottlenecks are switched off (feature flag exception_inbox)." }, 403);
+      const bott = path === "/api/v3/bottlenecks";
+      if (bott && !manager) return out({ error:"Managers only." }, 403);
+      const num = k => { const v = url.searchParams.get(k); return v === null || v === "" ? undefined : Number(v); };
+      const now = Date.now(), all = ctx.bucket ? await readLifecycle(ctx.bucket, { days:30, limit:100000 }) : [], eventAt = latestEventAt(all);
+      // A manager sees every item they may access; anyone else sees the items they are the one to act on.
+      const items = (state.assignments || []).filter(a => !a.archived && ctx.mayAccess(state, viewer, a) && (manager || opsOwner(a) === ctx.email));
+      if (bott) {
+        const windowDays = Math.max(1, Math.min(30, num("days") || 7)), cut = new Date(now - windowDays * 86400000).toISOString();
+        return out(bottlenecksOf(state, items, { now, eventAt, events:all.filter(e => e.at >= cut), windowDays, defaultCapacity:ctx.defaultCapacity || 100 }));
+      }
+      const q = readQuery(url), kind = url.searchParams.get("kind") || "";
+      const res = exceptionsOf(state, items, { now, eventAt, stuckDays:num("stuckDays"), returnedDays:num("returnedDays"), fullTextDays:num("fullTextDays") });
+      const list = kind ? res.items.filter(r => r.kinds.includes(kind)) : res.items;
+      return out({ ...page(list, q), counts:res.counts, limits:res.limits, kinds:EXCEPTION_KINDS.map(([id, label]) => ({ id, label })), scope:manager ? "all" : "mine" });
     }
 
     if (path === "/api/v3/lifecycle-check") {

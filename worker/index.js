@@ -12,6 +12,8 @@ import { citationRow, citationSearchFields, citationMatches, citationFacets, cit
 import { lifecycleSnapshot, diffLifecycle, queueLifecycleEvents } from "./modules/lifecycle.js";
 import { recordRev } from "./modules/models.js";
 import { v3Api } from "./modules/v3-api.js";
+import { qcPolicyFor, sampledReason, normalizeQcPolicy, qcPolicyReport } from "./modules/qc-policy.js";
+import { OPS_SCRIPT, OPS_CSS } from "./modules/ops-client.js";
 import { WORKBENCH_SCRIPT, WORKBENCH_CSS } from "./modules/workbench-client.js";
 import { tokensCss } from "./modules/design-tokens.js";
 import * as CO from "./modules/closeout.js";
@@ -8335,6 +8337,12 @@ async function apiCore(request, env, path) {
   const email = request.headers.get("oai-authenticated-user-email")?.toLowerCase();
   const service = env.RUN_TOKEN && request.headers.get("Authorization") === "Bearer " + env.RUN_TOKEN;
   if (!email && !(service && ["/api/scheduled","/api/synchrony-tick","/api/synchrony-stage"].includes(path))) return json({ error:"Sign-in required." }, 401);
+  // 3.0 RC: has anything changed since the page loaded? Answered from the state file's version tag alone, without reading the state,
+  // so the page can ask every 30 seconds. The tag is a content hash: it tells nothing about the data. (Flag live_sync is checked by the page.)
+  if (path === "/api/v3/sync" && email && request.method === "GET") {
+    const object = typeof env.BUCKET.head === "function" ? await env.BUCKET.head(KEY) : await env.BUCKET.get(KEY);
+    return new Response(JSON.stringify({ etag:object?.etag || "" }), { headers:{ "Content-Type":"application/json", "Cache-Control":"no-store" } });
+  }
   const { state } = await load(env);
   // The owner initializes the first profile while the Site is owner-private.
   if (email && state.profiles.length === 0) {
@@ -8346,7 +8354,7 @@ async function apiCore(request, env, path) {
   const viewer = state.profiles.find(p => p.email === email && p.active);
   const manager = viewer?.role === "manager";
   if (!viewer && !service) return json({ error:"Your account needs a Literature Bench profile." }, 403);
-  if (path.startsWith("/api/v3/") && viewer) return v3Api(request, path, { state, viewer, email, manager, mayAccess, caseVisible, rolesIn, flagOn, json, bucket:env.BUCKET });
+  if (path.startsWith("/api/v3/") && viewer) return v3Api(request, path, { state, viewer, email, manager, mayAccess, caseVisible, rolesIn, flagOn, json, bucket:env.BUCKET, defaultCapacity:DEFAULT_CAPACITY });
   if (request.method === "GET" && path === "/api/state") {
     const nameOf = e => e && activeEmail(state, e) ? { email:e, name:state.profiles.find(p => p.email === e)?.name || e } : null;
     const routing = { qc:nameOf(teamOfDe(state, email)?.qc), medical:nameOf(teamOfQc(state, email)?.mr) };
@@ -10598,6 +10606,19 @@ async function apiCore(request, env, path) {
     }
     return json({ flags:flagList(state) });
   }
+  // 3.0 RC: the QC sampling policy (per client, and a higher rate for new screeners). Read by any manager; changed by a manager, audited.
+  if (path === "/api/qc-policy" && viewer) {
+    if (viewer.role !== "manager") return json({ error:"Only a manager can see or change the QC sampling policy." }, 403);
+    if (body.policy !== undefined) {
+      let clean; try { clean = normalizeQcPolicy(body.policy, state); } catch (e) { return json({ error:e.message }, e.status || 400); }
+      const before = state.settings?.qcPolicy || null, at = new Date().toISOString();
+      await write(env, data => { data.settings ||= {}; data.settings.qcPolicy = { ...clean, updatedAt:at, updatedBy:email }; });
+      await audit(env, { by:email, action:"qc.policy", target:"QC sampling policy", detail:{ before, after:clean } });
+      const fresh = (await load(env)).state;
+      return json({ ok:true, ...qcPolicyReport(fresh, flagOn(fresh, "qc_policy")) });
+    }
+    return json(qcPolicyReport(state, flagOn(state, "qc_policy")));
+  }
   if (path === "/api/placebo-adjusted" && viewer) {
     const drug = String(body.drug || "").trim().slice(0, 100), event = String(body.event || "").trim().slice(0, 120);
     if (drug.length < 2 || event.length < 2) return json({ error:"Enter a drug and an event." }, 400);
@@ -11123,8 +11144,10 @@ async function apiCore(request, env, path) {
       if (!["potential_icsr", "full_text_needed", "aggregate_safety", "excluded"].includes(value)) return json({ error:"Choose potential ICSR, full text needed, aggregate safety relevance, or exclude." }, 400);
       const clientExtra = ((state.clients || []).find(c => c.id === clientIdFor(state, item))?.extraReasons) || [];
       if (value === "excluded" && ((!EXCLUSION_REASONS.includes(reason) && !clientExtra.includes(reason)) || (reason.startsWith("Other") && note.length < 3))) return json({ error:"Choose a reason for the exclusion" + (reason.startsWith("Other") ? " and explain it in the note." : "."), reasons:EXCLUSION_REASONS }, 400);
-      const rate = Number(state.settings?.qcRate ?? 10), hash = [...(item.pmid + "|" + item.portfolio)].reduce((n, c) => (n * 31 + c.charCodeAt(0)) >>> 0, 7) % 100;
-      const allRejected = value === "excluded" && state.settings?.qcAllExcluded !== false, needsQc = value === "potential_icsr" ? state.settings?.qcPotentialIcsr === true : value === "full_text_needed" ? false : allRejected || hash < rate;
+      // QC sampling: the global settings, or the 3.0 policy for this client and screener where one is set (qc-policy.js; flag qc_policy).
+      const qp = qcPolicyFor(state, { clientId:clientIdFor(state, item), screener:item.reviewer === email ? email : "" }, flagOn(state, "qc_policy"));
+      const rate = qp.rate, hash = [...(item.pmid + "|" + item.portfolio)].reduce((n, c) => (n * 31 + c.charCodeAt(0)) >>> 0, 7) % 100;
+      const allRejected = value === "excluded" && qp.allExcluded, needsQc = value === "potential_icsr" ? qp.potentialIcsr : value === "full_text_needed" ? false : allRejected || hash < rate;
       const qcReviewer = needsQc ? pickArticleQc(state,item) : "";
       // An old browser tab must not overwrite a newer decision: when the page sends the decision time it was showing (baseAt, "" for none),
       // the save is refused if the decision changed since. The check runs inside the write, so two saves cannot both pass it.
@@ -11135,7 +11158,7 @@ async function apiCore(request, env, path) {
         a.disposition = { value, reason, note, by:email, at, evidence:evidenceRef(data.articles[a.pmid]) };
         a.status = value === "full_text_needed" ? "Full text needed" : needsQc ? "Awaiting QC" : "Complete";
         if (value === "full_text_needed") addDocRequest(data, a, "fulltext", email, note);
-        a.qc = needsQc ? { status:"pending", reviewer:qcReviewer, requestedAt:at, rounds:(a.qc?.rounds || 0) + (a.qc?.status === "returned" ? 1 : 0), reason:value === "potential_icsr" ? "all potential ICSRs are checked" : allRejected ? "every rejection is re-checked by QC" : "sampled" } : undefined;
+        a.qc = needsQc ? { status:"pending", reviewer:qcReviewer, requestedAt:at, rounds:(a.qc?.rounds || 0) + (a.qc?.status === "returned" ? 1 : 0), reason:value === "potential_icsr" ? "all potential ICSRs are checked" : allRejected ? "every rejection is re-checked by QC" : sampledReason(qp) } : undefined;
         delete a.stage; delete a.routedToMedical;
         if (!needsQc && value === "potential_icsr") { a.medicalReviewer = pickMedical(data, a.portfolio, a.reviewer, (a.molecules || [])[0] || "", { de:a.reviewer }) || a.medicalReviewer || undefined; a.history.push({ status:a.status, note:"Routed to medical review" + (a.medicalReviewer ? ": " + a.medicalReviewer : " (no medical reviewer available)"), by:"routing", at }); } });
       if (raced) return json({ error:"Someone recorded a newer decision for this article after you opened it. Reload it before deciding again.", stale:true }, 409);
@@ -18760,7 +18783,7 @@ async function portalPage(request, env, path) {
 }
 // LiteraSift 3.0: the design tokens (--ls-*) and the 3.0 workspace script are added after the main page script. They are joined here, outside
 // the page template, so the script source needs no template escaping; a replacer function keeps "$" sequences in it literal.
-const appPage = html.replace("</script></html>", () => "</script><style>" + tokensCss(":root") + WORKBENCH_CSS + "</style><script>" + WORKBENCH_SCRIPT + "</script></html>");
+const appPage = html.replace("</script></html>", () => "</script><style>" + tokensCss(":root") + WORKBENCH_CSS + OPS_CSS + "</style><script>" + WORKBENCH_SCRIPT + "</script><script>" + OPS_SCRIPT + "</script></html>");
 export default {
   sptk:{ verifiedPmidSet, independentPullSet, spTokens, spCheck, spFormat, spNormalize, spStats, spDiff, spTermRows, spOrParts, spPmids, spDateClause, spWindowPlan, spRequests, spCatalog, SP_TOOLS, SP_RULES },
   pushNote, manualReview, buildPdf, logoLockup, FAVICON, parseDmeWorkbook, parseEuActions, euActionsFor, nextPaderPeriod, paderDue, suggestDecision, readAlertEmail, alertTermList, searchSpec, scheduleSlots, primaryMolecule, overlapCounts, pdfToText, buildFullTextEvidence, autoAdvance, addWorkingDays, workingDaysBetween, workItems, timelines, dashboardFor, deskQueues, assessmentMatrix, formatAgreement, jobsBoard, evidenceKind, deadlineBasis, istStamp, extractInvestigations, extractClinical, zipFiles, stageOf, eventSeriousness, redactPhi, phiLeaks, prrStats, naranjoScore, whoUmcCategory, mergeDiscovered, buildUnits, segmentPatients, rolesIn, mayAccess, buildNarrative, validateE2b, assessMinimumCriteria, duplicateSignals, diffCaseData, execute, libraryLayout, maskPii, parsePmidList, captureFromPreprint, captureFromWiley, captureFromElsevier, captureFromCore, captureFromRxiv, applyDetection, seriesSummary, robustHikes, ciomsPdf, fhirBundle, lineListing, e2bBatch, caseNarrativeText, normalizeCase, readXlsx, parseImeWorkbook, audit, verifyAuditChain, auditAnchor,
@@ -18769,7 +18792,15 @@ export default {
     if (path === "/mcp" && request.method === "POST") return mcp(request,env);
     if (path.startsWith("/portal/") && (request.method === "GET" || request.method === "HEAD")) { try { return await portalPage(request, env, path); } catch (error) { return new Response("Unavailable", { status:500 }); } }
     if (!path.startsWith("/api/")) return new Response(appPage, { headers: { "Content-Type":"text/html; charset=utf-8" } });
-    try { return await api(request, env, path); }
-    catch (error) { return json({ error:error.message }, 500); }
+    // 3.0 RC: a change made by this request is reported back as "before after" version tags (X-LiteraSift-Write), so the page can tell
+    // its own changes from other people's. Read from the stored object's metadata only; skipped where the bucket has no head().
+    const watch = request.method === "POST" && typeof env.BUCKET?.head === "function";
+    const tagOf = async () => { try { return (await env.BUCKET.head(KEY))?.etag || ""; } catch { return ""; } };
+    const before = watch ? await tagOf() : "";
+    let response;
+    try { response = await api(request, env, path); }
+    catch (error) { response = json({ error:error.message }, 500); }
+    if (watch) { const after = await tagOf(); if (after && after !== before) { try { response.headers.set("X-LiteraSift-Write", before + " " + after); } catch { /* immutable headers: the page falls back to its own check */ } } }
+    return response;
   }
 };

@@ -71,3 +71,30 @@ Browser end-to-end checks are part of Stable. This environment cannot download a
 ### Migration and rollback
 - Migration: none. Drafts, tabs, column choices and saved views live in the user's browser.
 - Rollback: revert the merge, or switch `workspace_v3` and `allocation_preview` off.
+
+## 3.0 Release candidate: QC, exceptions and change awareness
+
+Builds on Beta. Additive: one new optional setting (`settings.qcPolicy`); no stored record changes shape. Each part has its own flag, all on by default: `qc_policy`, `exception_inbox`, `live_sync`. With no QC policy saved, QC routing is exactly the 2.x routing.
+
+| Part | What the user sees | Where |
+|---|---|---|
+| QC sampling policy | Managers ("QC sampling policy" in the command palette): per client, the sampled percentage and whether every rejection and every potential ICSR goes to QC; and a higher rate for a screener's first N decisions. An empty field uses the global setting. The higher of the client's and the new-screener rate applies. Saved through `POST /api/qc-policy` (managers only, audited as `qc.policy` with before and after). The reason recorded on each QC request says which rule picked it, e.g. "sampled (new screener: 3 of the first 50 decisions, 100%)". It decides only which decisions go to QC; it never approves, rejects or changes a decision. | `worker/modules/qc-policy.js`, `/api/disposition` |
+| Needs attention | "Show work that needs attention" (palette): every open item that is past its due date, without anyone to act on it, returned by QC and not reworked for 2 days, waiting 14 days for full text, without movement in its stage for 7 days, or in a workflow state that does not add up, with the reasons, the stage, who has it and for how long. Managers see everything they may access; others see the items they are the one to act on. `GET /api/v3/exceptions` (filters: `kind`, `stuckDays`, `returnedDays`, `fullTextDays`). | `worker/modules/ops.js`, `ops-client.js` |
+| Bottlenecks | Managers ("Show where work piles up"): open items per stage with their median and oldest age, the stage most held up, each person's open screening, QC and medical review work against capacity with overdue counts, and the stage moves of the last days from the workflow event log. `GET /api/v3/bottlenecks?days=7`. | same |
+| QC rework note | When QC sent an item back, the screener sees the QC code and note above the decision when opening it, with the round number and earlier returns. | `ops-client.js` |
+| Decision trail | Under the decision, what the screener, QC and the medical reviewer each recorded, and whether QC agreed (`decisions` in `GET /api/v3/reviews/:id`). | `v3-api.js`, `ops-client.js` |
+| Notice of changes by others | While the page is open and visible it asks every 30 seconds whether the data changed (`GET /api/v3/sync`, answered from the stored file's version tag without reading the data). A change made by someone else, or by an automatic pull, shows a bar with Refresh and Later. Nothing reloads on its own. The page's own saves are recognised from the `X-LiteraSift-Write` header (version before and after) that every changing request now carries, so they do not trigger the bar. | `worker/index.js`, `server/storage.mjs`, `server/sqlitestore.mjs` (`head()`), `ops-client.js` |
+
+The contract version is now `3.0.0-rc.1` (adds `decisions` to the review detail and the two new routes).
+
+### Tests
+`test/v3-rc.test.mjs` (9 tests): QC routing with no policy (unchanged), per-client rate and rejection rule, the new-screener rate and its end, the flag switched off, validation and manager-only access; each exception reason and its order; the bottleneck stages, people and flow; the routes' scope and flag; the decision trail across two QC rounds; the change check and the write header; the page carrying three scripts that parse; the operations script against a stub page (own saves ignored, others' changes noticed, palette by role and flag, the rework note escaped); and `head()` in both stores.
+
+### Not in the RC
+- The exceptions view lists and links; it does not reassign or close anything. Reassignment stays with the existing allocation screen.
+- The bottleneck flow numbers come from the workflow event log, which started with 3.0 Alpha; until it covers the chosen period they are partial, and the screen says so.
+- The change notice checks every 30 seconds rather than pushing changes; a push channel would need a long-lived connection through the host, which is an infrastructure change.
+
+### Migration and rollback
+- Migration: none. The QC policy is empty until a manager saves one.
+- Rollback: revert the merge, or switch `qc_policy`, `exception_inbox` or `live_sync` off. Removing `settings.qcPolicy` from the state is not needed: with the flag off it is ignored.
