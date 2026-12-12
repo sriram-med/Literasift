@@ -234,17 +234,54 @@ Asked for: easy filtering by temporal relationship, route of administration and 
 - Only routes that are stated are found. Products named only by brand are not linked to their ingredients here.
 - "Redesign the whole interface" is delivered for the screening queue, the case workspace and the new Insights tab. Other screens keep their current layout.
 
-## 8. Roadmap
+## 8. Release E5: indication and approved use, and clinical context in screening and the assignment lists
+
+Asked for: bring the features built earlier into screening and the assignment tabs, read the indication, and check it against the FDA label for approved use.
+
+| Item | Detail |
+|---|---|
+| Indication from the article | Read only from sentences that name the watched drug, with the sentence quoted. Example patterns: "prescribed X for Y", "for the treatment of Y", "a woman with Y was started on X", "X therapy for Y", "patients with Y treated with X". Durations ("for 5 years"), doses and vague reasons ("for unknown reasons") are never taken as indications. |
+| Indication from a case | The product indication field of each suspect or interacting drug. |
+| Label check | The reported indication is searched in the Indications and Usage section of the drug's US label (openFDA, cached 30 days) and the matching label sentence is quoted. Results: named in the label; similar wording (all its words in one sentence); not named (possible off-label use, an E2B special situation); no US label found. |
+| How the label match works | British spellings are normalised (leukaemia, oedema, haem-). Common abbreviations and lay terms are expanded (RA, T2DM, AF, high blood pressure, IBD). An abbreviation is matched only through its expansion, so "ALL" never matches the word "all". A subtype the label does not name is not assumed to be covered: "plaque psoriasis" does not match a label that only says "psoriasis". A fixed-dose product is looked up by its full name, then its components. |
+| Automatic checking | Housekeeping checks up to 8 articles per run whose indication has not been checked for its drugs. A failed lookup is recorded and retried after 6 hours. An indication typed by a reviewer is kept and not overwritten. |
+| Screening (Review dialog) | New Clinical context panel: indication with its label check (label sentence, label version, DailyMed link, a field to correct the indication and re-check); route with its passage; timing with its basis and passage; products, with a label interaction check for the drug, its fixed-dose components and the co-medication named. |
+| All Assignments and My Queue | Clinical summary strip. Its tiles filter the list: onset after start, onset before drug, with co-medication, fixed-dose combination, use named in the US label, use not in the US label, indication not checked. There is also a button to open Insights. New filters for timing and approved use, and an indication chip on each card with its label status. In My Queue, a tile opens the filtered list. |
+| Case workspace | The Clinical context card adds "Indication and approved use": each suspect product against its own label, with the quote and DailyMed link. |
+| Insights | Approved-use filter, a "Use not in US label" tile, an "Approved use (US label)" chart and an "Indications" chart (flagged where not in the label), and indication columns in the list and the CSV. An article's own indication is no longer counted as an event in the drug × event heatmap. |
+| Flag | `indication_check` (on by default). |
+
+**Changed files:**
+- `worker/modules/indication.js` (new)
+- `worker/modules/clinical-context.js`
+- `worker/modules/insights.js`
+- `worker/modules/flags.js`
+- `worker/index.js`
+- `test/enterprise-e5.test.mjs` (new, 7 tests)
+- `test/enterprise-e4.test.mjs`
+- `test/helpers.mjs` (`INDICATION_AUTO=0` in tests)
+- `docs/ENTERPRISE_ASSESSMENT.md`
+- `docs/WORKBENCH.md`
+
+**Migration:** automatic. The clinical context is recomputed for stored articles (version 3, 500 per housekeeping call), and their indications are then checked against the labels a few per call. Set `INDICATION_AUTO=0` to make the checks on-demand only.
+
+**Known limitations:**
+- Only the US label is checked, not the EU SmPC or other markets. Label wording can differ from the article's, so "not named" is a prompt to review, not a finding.
+- An indication is found only when the text states it near the drug's name. Brand names are not mapped to ingredients.
+- openFDA allows about 1,000 requests a day without an API key; set `OPENFDA_API_KEY` for heavy use.
+
+## 9. Roadmap
 
 - **E2 (done):** surveillance completeness and indexing-delay report.
 - **E3 (done):** compact, traceable version history and concurrency tests. Moving individual read paths (runs, audit) to SQL queries follows one at a time.
 - **E4 (done):** clinical context (route, timing, combinations) across queue, case workspace and the Insights dashboard.
-- **E4b:**
+- **E5 (done):** indication and approved-use check against the US label; clinical context in screening and the assignment lists.
+- **E6:**
   - Formal adjudication task: a third reviewer and field-level resolution recorded in the audit.
   - Signal assessment record and RMP concern mapping.
-- **E5:**
+- **E7:**
   - Move the page script out of the inline template.
   - Strict CSP.
   - Command palette and split-panel workspace.
-- **E6:**
+- **E8:**
   - Alert gateway from main (push and e-mail preferences), behind a flag.

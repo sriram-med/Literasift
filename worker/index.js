@@ -3,7 +3,10 @@ import { FLAGS, flagOn, flagList } from "./modules/flags.js";
 import { esummaryDates, completenessRows, completenessTotals, completenessCsv } from "./modules/completeness.js";
 import { articleClinical, caseClinical, combinationParts, routesIn, ttoBucket, TEMPORAL_CATEGORIES, ROUTE_TERMS } from "./modules/clinical-context.js";
 import { insightsOf } from "./modules/insights.js";
-const CLINICAL_VERSION = 2;
+import { labelIndicationCheck, bestStatus, IND_STATUS } from "./modules/indication.js";
+const CLINICAL_VERSION = 3;
+const indKey = (drugs, indication) => [...drugs].map(d => String(d).toLowerCase()).sort().join("+") + "#" + String(indication || "").toLowerCase().trim();
+const INDICATION_NOTE = "Checked against the Indications and Usage section of the US label (openFDA). A use the label does not name may be off-label (an E2B special situation) or worded differently; confirm against the label, and against the EU SmPC or local label for other markets.";
 const KEY = "bench.json";
 const blank = () => ({ profiles: [], watches: [], articles: {}, assignments: [], runs: [], cases: [] });
 const day = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
@@ -6572,6 +6575,21 @@ async function collectEvidence(baseEnv, ids, opts = {}) {
     results.forEach(([id, r]) => Object.assign(state.articles[id], r));
     await write(env, data => results.forEach(([id, r]) => data.articles[id] && Object.assign(data.articles[id], r)));
   }
+  // The indication read from the text is checked against the US label, a few articles per call (labels are cached for 30 days).
+  if (!ids && env.INDICATION_AUTO !== "0" && flagOn(state, "indication_check")) {
+    // Due: an indication was read, no reviewer typed one, and it has not been checked for these drugs (a failed lookup waits 6 hours).
+    const due = a => { const ind = a.clinical?.indication?.text, mols = moleculesOf(a.id), c = a.indicationCheck; if (!ind || !mols.length || c?.typed) return false;
+      if (c?.failedAt && Date.now() - Date.parse(c.failedAt) < 6 * 3600000) return false;
+      return !c || Boolean(c.failedAt) || c.key !== indKey(mols.slice(0, 3), ind); };
+    for (const a of articles.filter(due).slice(0, 8)) {
+      const mols = moleculesOf(a.id).slice(0, 3), ind = a.clinical.indication.text;
+      let check;
+      try { const results = []; for (const d of mols) results.push(await labelIndicationCheck(env, d, ind)); check = { key:indKey(mols, ind), at:new Date().toISOString(), indication:ind, status:bestStatus(results), results, auto:true }; }
+      catch (e) { check = { ...(a.indicationCheck || {}), key:a.indicationCheck?.key || "", failedAt:new Date().toISOString(), error:String(e.message || e).slice(0, 160) }; }
+      a.indicationCheck = check;
+      await write(env, data => { if (data.articles[a.id]) data.articles[a.id].indicationCheck = check; });
+    }
+  }
   // Articles somebody still has to screen, QC or review come first, so the queue in front of people is filled before the backlog.
   const openWork = new Set(state.assignments.filter(x => !["Complete", "Full text needed"].includes(x.status) || (x.qc && x.qc.status === "pending")).map(x => x.pmid));
   const pending = articles.filter(a=>needsFullText(a) || needsScreen(a) || needsRetraction(a) || needsOa(a) || needsEnrich(a) || needsEntities(a) || needsLinks(a) || needsPdfText(a) || needsSmpc(a))
@@ -9946,6 +9964,34 @@ async function apiCore(request, env, path) {
     return json({ ok:true, mode, pulled:done.length, remaining:Math.max(0, todo.length - done.length), failed });
   }
   if ((path === "/api/insights" || path === "/api/case-clinical") && viewer && !flagOn(state, "clinical_insights")) return json({ error:"This feature is switched off in Settings (feature flags)." }, 403);
+  if (path === "/api/indication-check" && viewer) {
+    // The reported indication against the Indications and Usage section of each drug's US label. Article: the watched molecules and the
+    // indication read from the text (or one the reviewer typed). Case: each suspect or interacting product with its recorded indication.
+    if (!flagOn(state, "indication_check")) return json({ error:"This feature is switched off in Settings (feature flags)." }, 403);
+    const lim = s => String(s || "").trim().slice(0, 200);
+    if (body.caseId) {
+      const c = (state.cases || []).find(x => x.id === body.caseId || x.number === body.caseId);
+      if (!c || !caseVisible(state, viewer, c)) return json({ error:"Case not found." }, 404);
+      const prods = normalizeCase(c.data).products.filter(p => hasVal(p.name) && p.role !== "concomitant").slice(0, 4);
+      const results = [];
+      try { for (const p of prods) results.push(hasVal(p.indication) ? await labelIndicationCheck(env, v(p.name), v(p.indication)) : { drug:v(p.name), indication:"", status:"none", statusLabel:IND_STATUS.none, quote:"" }); }
+      catch (e) { return json({ error:String(e.message || e).slice(0, 200) }, 502); }
+      const check = { at:new Date().toISOString(), status:bestStatus(results), results };
+      await write(env, data => { const x = (data.cases || []).find(y => y.id === c.id); if (x) x.indicationCheck = check; });
+      return json({ ...check, note:INDICATION_NOTE });
+    }
+    const pmid = String(body.pmid || "");
+    const asg = state.assignments.filter(a => a.pmid === pmid && mayAccess(state, viewer, a)), art = state.articles[pmid];
+    if (!art || !asg.length) return json({ error:"Article not found." }, 404);
+    const drugs = [...new Set(asg.flatMap(a => a.molecules || []))].slice(0, 3), indication = lim(body.indication) || art.clinical?.indication?.text || "";
+    if (!drugs.length) return json({ error:"No molecule is attached to this article." }, 400);
+    const results = [];
+    try { for (const d of drugs) results.push(indication ? await labelIndicationCheck(env, d, indication) : { drug:d, indication:"", status:"none", statusLabel:IND_STATUS.none, quote:"" }); }
+    catch (e) { return json({ error:String(e.message || e).slice(0, 200) }, 502); }
+    const check = { key:indKey(drugs, indication), at:new Date().toISOString(), indication, typed:Boolean(lim(body.indication)), status:bestStatus(results), results };
+    await write(env, data => { if (data.articles[pmid]) data.articles[pmid].indicationCheck = check; });
+    return json({ ...check, note:INDICATION_NOTE });
+  }
   if (path === "/api/case-clinical" && viewer) {
     // Temporal relationship per suspect drug and event, routes of administration and product combinations of one case, from its recorded fields.
     const c = (state.cases || []).find(x => x.id === body.id || x.number === body.id);
@@ -9969,7 +10015,8 @@ async function apiCore(request, env, path) {
           status:c.status || "", overdue:Boolean(c.dueAt && c.dueAt < today && !["Sent to PV Nexus", "Closed: not a valid ICSR"].includes(c.status)),
           routes:[...new Map(sus.flatMap(p => p.routes).map(r => [r.code, r])).values()], temporal:{ category:cl.summary.category, categoryLabel:TEMPORAL_CATEGORIES[cl.summary.category], latencyDays:cl.summary.latencyDays, bucket:ttoBucket(cl.summary.latencyDays) },
           combination:{ kind:cl.combination.kind }, drugs:[...new Set(sus.map(p => low(p.name)))], events:[...new Set(d.events.map(e => low(v(e.pt) || v(e.verbatim))).filter(Boolean))],
-          pairs, interactingPairs:pairs.filter(p => p.some(n => interacting.includes(n))).map(p => p.join(" + ")) });
+          pairs, interactingPairs:pairs.filter(p => p.some(n => interacting.includes(n))).map(p => p.join(" + ")),
+          indication:{ text:(cl.indications.find(x => x.role !== "concomitant" && x.indication) || {}).indication || "", status:cl.indications.some(x => x.role !== "concomitant" && x.indication) ? (c.indicationCheck?.status || "unchecked") : "none" } });
       }
     } else {
       for (const a of state.assignments.filter(x => !x.archived && mayAccess(state, viewer, x))) {
@@ -9979,11 +10026,13 @@ async function apiCore(request, env, path) {
         items.push({ kind:"article", id:a.id, pmid:a.pmid, number:"", title:art.title || "PMID " + a.pmid, clientId, clientName:cname(clientId), molecule:a.molecules?.[0] || "",
           status:a.status || "", overdue:Boolean(a.dueAt && a.dueAt < today && !["Complete", "Full text needed"].includes(a.status)),
           routes:cl?.routes || [], temporal:cl ? cl.temporal : { category:"unknown", categoryLabel:TEMPORAL_CATEGORIES.unknown, latencyDays:null, bucket:"unknown" },
-          combination:{ kind:cl?.combination.kind || "Single drug" }, drugs:mols, events:[...new Set((art.events || []).map(e => low(e.term)).filter(Boolean))],
-          pairs:mols.flatMap(m => co.map(x => [m, x].sort())), interactingPairs:[] });
+          // The article's own indication is not an adverse event, even where the event scanner tagged the term.
+          combination:{ kind:cl?.combination.kind || "Single drug" }, drugs:mols, events:[...new Set((art.events || []).map(e => low(e.term)).filter(t => { const ind = low(art.indicationCheck?.indication || cl?.indication?.text); return t && !(ind && (" " + ind + " ").includes(" " + t + " ")); }))],
+          pairs:mols.flatMap(m => co.map(x => [m, x].sort())), interactingPairs:[],
+          indication:{ text:art.indicationCheck?.indication || cl?.indication?.text || "", status:art.indicationCheck?.status || (cl?.indication ? "unchecked" : "none") } });
       }
     }
-    const f = Object.fromEntries(["client", "molecule", "route", "temporal", "tto", "combination", "status", "drug", "event", "pair", "q"].map(k => [k, typeof body[k] === "string" ? body[k].slice(0, 200) : ""]));
+    const f = Object.fromEntries(["client", "molecule", "route", "temporal", "tto", "combination", "status", "drug", "event", "pair", "label", "indication", "q"].map(k => [k, typeof body[k] === "string" ? body[k].slice(0, 200) : ""]));
     f.overdue = body.overdue === true;
     return json({ source:body.source === "cases" ? "cases" : "articles", filters:f, routeTerms:ROUTE_TERMS, ...insightsOf(items, f), myPortfolios:manager ? null : myPf.length });
   }
@@ -12186,6 +12235,8 @@ details.tools{margin:0 0 14px}details.tools>summary{cursor:pointer;color:var(--b
 .dbars{display:flex;gap:8px;align-items:flex-end;height:150px}.dbar{flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:4px;border:0;background:none;cursor:pointer;height:100%;font:inherit;color:inherit;padding:0}.dbar i{display:block;width:100%;max-width:34px;background:var(--brand);border-radius:6px 6px 2px 2px;min-height:3px}.dbar i.hot{background:var(--red)}.dbar b{font-size:12px}.dbar span{font-size:11px;color:var(--muted)}
 @media(max-width:760px){.plitem{flex-direction:column}.pl-side{justify-items:start;text-align:left}.pl-btns{justify-content:flex-start}.cal{gap:3px}.cal-c{min-height:64px;padding:4px}.cal-i,.cal-more{display:none}.cal-c:has(.cal-i)::after{content:"";width:8px;height:8px;border-radius:50%;background:var(--brand);margin:2px auto 0}}
 .acards{display:grid;gap:10px;padding:12px 14px 16px}
+.rvc{border:1px solid var(--border);border-radius:10px;padding:10px 12px;margin:0 0 12px;background:var(--card)}.rvc-h{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;margin-bottom:6px}.rvc-row{display:grid;grid-template-columns:92px 1fr;gap:10px;padding:7px 0;border-top:1px solid var(--border);font-size:13px}.rvc-l{color:var(--muted);font-size:12px;font-weight:600;padding-top:2px}.rvc-ev{font-style:italic;margin-top:3px}.rvc-edit{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap}.rvc-edit input{flex:1;min-width:180px}.rvc-lab{margin-top:5px}
+.qclin{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:12px 14px;margin-bottom:14px}.qclin-h{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;margin-bottom:10px}.qclin-h .btn{margin-left:auto}.qclin-t{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px}.qct{font:inherit;text-align:left;border:1px solid var(--border);background:var(--card);color:var(--fg);border-radius:10px;padding:8px 10px;cursor:pointer;display:flex;flex-direction:column;gap:1px}.qct>span:first-child{font-size:12px;color:var(--muted)}.qct b{font-size:20px;font-weight:600;font-variant-numeric:tabular-nums}.qct:hover{border-color:var(--brand)}.qct.on{background:var(--brand-soft);border-color:var(--brand)}.qct.warn{border-color:var(--amber)}.qct.warn .sub{color:var(--amber)}.qct:focus-visible{outline:2px solid var(--brand);outline-offset:2px}.badge.cc-ind{max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .qchips{display:flex;flex-wrap:wrap;gap:8px;margin:-6px 0 14px}.qchip{font:inherit;font-size:13px;border:1px solid var(--border);background:var(--card);color:var(--fg);border-radius:999px;padding:5px 12px;cursor:pointer;display:inline-flex;gap:6px;align-items:center}.qchip b{font-variant-numeric:tabular-nums;color:var(--muted);font-weight:600}.qchip:hover{border-color:var(--brand)}.qchip.on{background:var(--brand-soft);border-color:var(--brand);color:var(--brand)}.qchip.on b{color:var(--brand)}.qchip.clear{border-style:dashed;color:var(--muted)}.qchip:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
 .cc-sec{margin-top:10px}.cc-lbl{font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);font-weight:600;margin-bottom:6px}.cc-pair{border:1px solid var(--border);border-radius:8px;padding:8px 10px;margin-bottom:8px}.cc-head{display:flex;gap:6px;flex-wrap:wrap;align-items:center}.cc-track{position:relative;height:28px;margin:8px 0 2px 40px}.cc-track .cc-line{position:absolute;left:0;right:0;top:13px;height:2px;background:var(--border)}.cc-start{position:absolute;left:-40px;top:6px;font-size:11px;color:var(--muted)}.cc-onset{position:absolute;top:7px;width:12px;height:12px;border-radius:50%;background:var(--brand);box-shadow:0 0 0 2px var(--card)}.cc-onset.before{background:var(--amber)}.cc-stop{position:absolute;right:0;top:-4px;font-size:11px}.cc-facts{display:flex;gap:14px;flex-wrap:wrap;font-size:13px}.cc-ev{margin:4px 0;padding-left:8px;border-left:2px solid var(--border)}.cc-tbl{width:100%;font-size:13px;border-collapse:collapse}.cc-tbl th{text-align:left;font-weight:600;color:var(--muted);font-size:12px}.cc-tbl td,.cc-tbl th{padding:4px 6px;border-bottom:1px solid var(--border)}
 .badge.cc-route{background:var(--brand-soft);color:var(--brand)}.badge.cc-tto{font-variant-numeric:tabular-nums}.badge.cc-combo{border:1px dashed var(--border)}
@@ -14782,7 +14833,9 @@ document.addEventListener("click",e=>{const b=e.target.closest&&e.target.closest
 document.addEventListener("toggle",e=>{if(e.target&&e.target.hasAttribute&&e.target.hasAttribute("data-cmpbox"))cmpState.open=e.target.open;},true);
 // ---- Insights (enterprise E4): one filter row, the numbers that matter, and charts that filter the list when clicked. Every count is the length of the list it opens. ----
 const ins={f:{},source:"articles",data:null,busy:false,seq:0};
-const INS_LABEL={client:"Client",molecule:"Molecule",route:"Route",temporal:"Timing",tto:"Time to onset",combination:"Combination",status:"Status",drug:"Drug",event:"Event",pair:"Drug pair",overdue:"Overdue",q:"Search"};
+const INS_LABEL={client:"Client",molecule:"Molecule",route:"Route",temporal:"Timing",tto:"Time to onset",combination:"Combination",status:"Status",drug:"Drug",event:"Event",pair:"Drug pair",label:"Approved use",indication:"Indication",overdue:"Overdue",q:"Search"};
+const IND_UI={on_label:["✓ Named in US label","green"],similar:["≈ Similar wording in label","blue"],not_in_label:["⚠ Not in US label","amber"],no_label:["No US label found",""],unchecked:["Label not checked yet",""],none:["No indication found",""]};
+const INS_LABELS=[["on_label","Named in the US label"],["similar","Similar wording in the label"],["not_in_label","Not named in the US label"],["no_label","No US label found"],["unchecked","Not yet checked"],["none","No indication found"]];
 const INS_COMBOS=["Single drug","With co-medication","Fixed-dose combination","Co-suspect drugs","Interaction reported","No drug recorded"];
 const INS_CSS='<style>.ins-row{display:flex;flex-wrap:wrap;gap:8px;align-items:end;margin-bottom:10px}.ins-row label{display:flex;flex-direction:column;gap:2px;font-size:12px;color:var(--muted)}.ins-row select,.ins-row input[type=search]{min-width:130px}.ins-seg{display:inline-flex;border:1px solid var(--border);border-radius:10px;overflow:hidden}.ins-seg button{border:0;background:transparent;padding:7px 12px;cursor:pointer;color:var(--fg)}.ins-seg button[aria-pressed=true]{background:var(--brand);color:var(--card)}'
   +'.ins-chips{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 12px}.ins-chip{border:1px solid var(--border);background:var(--brand-soft);color:var(--fg);border-radius:999px;padding:3px 10px;font-size:12px;cursor:pointer}'
@@ -14791,9 +14844,9 @@ const INS_CSS='<style>.ins-row{display:flex;flex-wrap:wrap;gap:8px;align-items:e
   +'.ibar{display:grid;grid-template-columns:minmax(110px,40%) 1fr 44px;gap:8px;align-items:center;width:100%;border:0;background:transparent;padding:4px 2px;cursor:pointer;color:var(--fg);text-align:left;border-radius:6px}.ibar:hover,.ibar:focus-visible{background:var(--accent)}.ibar.on{background:var(--brand-soft)}.ibar .il{font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.ibar .it{height:14px;display:block}.ibar .it i{display:block;height:14px;min-width:2px;background:var(--brand);border-radius:0 4px 4px 0}.ibar b{font-size:12.5px;font-weight:600;text-align:right}'
   +'.icols{display:flex;align-items:flex-end;gap:6px;height:150px;border-bottom:1px solid var(--border);padding-top:16px}.icol{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%;border:0;background:transparent;cursor:pointer;color:var(--fg);padding:0;border-radius:6px 6px 0 0}.icol:hover,.icol:focus-visible{background:var(--accent)}.icol.on{background:var(--brand-soft)}.icol i{display:block;width:min(24px,70%);background:var(--brand);border-radius:4px 4px 0 0;min-height:2px}.icol b{font-size:12px;margin-bottom:3px}.icol.unk i{background:var(--border)}.icolx{display:flex;gap:6px;margin-top:4px}.icolx span{flex:1;text-align:center;font-size:11px;color:var(--muted)}'
   +'.ihm{border-collapse:separate;border-spacing:2px;font-size:12px;width:100%}.ihm th{font-weight:500;color:var(--muted);text-align:left;padding:2px 4px;max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.ihm thead th{writing-mode:vertical-rl;transform:rotate(180deg);height:90px;text-align:left;vertical-align:bottom}.ihm td{padding:0}.ihm button{width:100%;min-width:30px;height:28px;border:0;border-radius:4px;cursor:pointer;font-size:12px}.ihm button:focus-visible{outline:2px solid var(--fg)}.ins-scale{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted);margin-top:6px}.ins-scale i{display:inline-block;width:80px;height:8px;border-radius:4px;background:linear-gradient(90deg,color-mix(in oklab,var(--brand) 8%,var(--card)),var(--brand))}'
-  +'.ins-warn{color:var(--amber);font-weight:600}.ins-flag{font-size:11px;margin-left:6px;padding:1px 6px;border-radius:999px;border:1px solid var(--amber);color:var(--amber)}</style>';
+  +'.ins-warn{color:var(--amber);font-weight:600}.ibar .il{display:flex;align-items:center;min-width:0}.ilt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}.ins-flag{flex-shrink:0;white-space:nowrap;font-size:11px;margin-left:6px;padding:1px 6px;border-radius:999px;border:1px solid var(--amber);color:var(--amber)}</style>';
 function insBars(key,list,empty){if(!list.length)return '<div class="sub">'+(empty||"Nothing to show.")+'</div>';const max=Math.max(1,...list.map(x=>x.n));
-  return '<div role="list">'+list.map(x=>'<button type="button" role="listitem" class="ibar'+(ins.f[key]===x.key?" on":"")+'" data-insf="'+key+'|'+esc(x.key)+'" title="'+esc(x.label)+': '+x.n+'. Click to filter the list." aria-label="'+esc(x.label)+': '+x.n+'. Filter by this."><span class="il">'+esc(x.label)+(x.flag?'<span class="ins-flag">'+esc(x.flag)+'</span>':"")+'</span><span class="it"><i style="width:'+(100*x.n/max).toFixed(1)+'%"></i></span><b>'+x.n+'</b></button>').join("")+'</div>';}
+  return '<div role="list">'+list.map(x=>'<button type="button" role="listitem" class="ibar'+(ins.f[key]===x.key?" on":"")+'" data-insf="'+key+'|'+esc(x.key)+'" title="'+esc(x.label)+': '+x.n+'. Click to filter the list." aria-label="'+esc(x.label)+': '+x.n+'. Filter by this."><span class="il"><span class="ilt">'+esc(x.label)+'</span>'+(x.flag?'<span class="ins-flag">'+esc(x.flag)+'</span>':"")+'</span><span class="it"><i style="width:'+(100*x.n/max).toFixed(1)+'%"></i></span><b>'+x.n+'</b></button>').join("")+'</div>';}
 function insCols(key,list){const max=Math.max(1,...list.map(x=>x.n));
   return '<div class="icols">'+list.map(x=>'<button type="button" class="icol'+(x.key==="unknown"?" unk":"")+(ins.f[key]===x.key?" on":"")+'" data-insf="'+key+'|'+esc(x.key)+'" title="'+esc(x.label)+': '+x.n+'. Click to filter the list." aria-label="Time to onset '+esc(x.label)+': '+x.n+'. Filter by this."><b>'+x.n+'</b><i style="height:'+(x.n?Math.max(2,Math.round(118*x.n/max)):0)+'px"></i></button>').join("")+'</div><div class="icolx">'+list.map(x=>'<span>'+esc(x.label)+'</span>').join("")+'</div>';}
 function insHeat(m){if(!m.drugs.length||!m.events.length)return '<div class="sub">No drug and event recorded together yet.</div>';const max=Math.max(1,...m.cells.flat());
@@ -14808,10 +14861,10 @@ function insHtml(){const d=ins.data,f=ins.f,opt=(k,list,cur)=>'<option value="">
     +sel("route","Route",[["none","Not stated"]].concat(((d&&d.options&&d.options.routes)||[]).concat(ins.f.route&&ins.f.route!=="none"&&!((d&&d.options&&d.options.routes)||[]).some(r=>r.code===ins.f.route)?(d.routeTerms||[]).filter(r=>r.code===ins.f.route):[]).map(r=>[r.code,r.term])))
     +sel("temporal","Timing",[["during","Onset during treatment"],["after_start","Onset after start (stop not recorded)"],["after_stop","Onset after treatment stopped"],["before","Onset before exposure"],["uncertain","Order uncertain"],["unknown","Insufficient data"]])
     +sel("tto","Time to onset",[["lt1","Under 1 day"],["1to7","1–7 days"],["8to30","8–30 days"],["31to90","31–90 days"],["91to365","91–365 days"],["gt365","Over 1 year"],["unknown","Not known"]])
-    +sel("combination","Combination",INS_COMBOS.map(c=>[c,c]))+sel("status","Status",o.statuses.map(s=>[s,s]))
+    +sel("combination","Combination",INS_COMBOS.map(c=>[c,c]))+(flagOnC("indication_check")?sel("label","Approved use",INS_LABELS):"")+sel("status","Status",o.statuses.map(s=>[s,s]))
     +'<label style="flex-direction:row;align-items:center;gap:6px;padding-bottom:6px"><input type="checkbox" data-insk="overdue"'+(f.overdue?" checked":"")+'> Overdue only</label></div>';
   const active=Object.entries(f).filter(([,v])=>v);
-  const chips=active.length?'<div class="ins-chips">'+active.map(([k,v])=>'<button type="button" class="ins-chip" data-insclear="'+k+'" title="Remove this filter">'+esc(INS_LABEL[k]||k)+': '+esc(k==="overdue"?"yes":k==="route"?((d&&d.routeTerms||[]).find(r=>r.code===v)||{term:v==="none"?"Not stated":v}).term:v)+' ×</button>').join("")+'<button type="button" class="ins-chip" data-insclear="*">Clear all</button></div>':"";
+  const chips=active.length?'<div class="ins-chips">'+active.map(([k,v])=>'<button type="button" class="ins-chip" data-insclear="'+k+'" title="Remove this filter">'+esc(INS_LABEL[k]||k)+': '+esc(k==="overdue"?"yes":k==="label"?((INS_LABELS.find(x=>x[0]===v)||[v,v])[1]):k==="route"?((d&&d.routeTerms||[]).find(r=>r.code===v)||{term:v==="none"?"Not stated":v}).term:v)+' ×</button>').join("")+'<button type="button" class="ins-chip" data-insclear="*">Clear all</button></div>':"";
   if(!d)return INS_CSS+row+chips+'<div class="skel"></div>';
   if(d.error)return INS_CSS+row+chips+'<div class="empty" style="color:var(--red)">'+esc(d.error)+'</div>';
   const k=d.kpis,c=d.charts,pct=(a,b)=>b?Math.round(100*a/b)+"%":"–",kpi=(l,v,sub,warn)=>'<div class="ins-kpi'+(warn?" warn":"")+'"><span>'+l+'</span><b>'+v+'</b><span>'+(sub||"")+'</span></div>';
@@ -14819,6 +14872,7 @@ function insHtml(){const d=ins.data,f=ins.f,opt=(k,list,cur)=>'<option value="">
     +kpi("Median time to onset",k.medianLatencyDays==null?"–":k.medianLatencyDays+" d",k.withTiming+" with a known onset")
     +kpi("Onset before exposure",k.beforeExposure,k.beforeExposure?'<span class="ins-warn">⚠ check the dates</span>':"timing argues against",k.beforeExposure>0)
     +kpi("Route stated",pct(k.routeStated,k.items),k.routeStated+" items")
+    +(flagOnC("indication_check")?kpi("Use not in US label",k.notInLabel,k.notInLabel?'<span class="ins-warn">⚠ possible off-label</span>':k.withIndication+" with an indication",k.notInLabel>0):"")
     +kpi("More than one drug",k.multiDrug,ins.source==="cases"?k.interacting+" with an interacting drug":"co-medication named")
     +kpi("Overdue",k.overdue,k.overdue?'<span class="ins-warn">⚠ past due date</span>':"none past due",k.overdue>0)+'</div>';
   const card=(t,sub,body)=>'<section class="ins-card"><h3>'+t+'</h3><p>'+sub+'</p>'+body+'</section>';
@@ -14829,10 +14883,12 @@ function insHtml(){const d=ins.data,f=ins.f,opt=(k,list,cur)=>'<option value="">
     +card("Product combinations","Single drug, co-medication, fixed-dose combinations, co-suspect and interacting drugs.",insBars("combination",c.combos))
     +card("Drug and event","How many items name each drug with each event. Click a cell to list them.",insHeat(c.matrix))
     +card("Drug pairs","Drugs recorded together"+(ins.source==="cases"?"; flagged where the case records one as interacting. Check pairs against the labels in the case workspace.":" (the watched drug and a named co-medication)."),insBars("pair",c.pairs.map(p=>({...p,flag:p.interacting?"interacting":""})),"No drug pairs."))
+    +(flagOnC("indication_check")?card("Approved use (US label)","Whether the reported indication is named in the Indications and Usage section of the drug's US label. Not named means a possible off-label use to confirm.",insBars("label",c.labels||[],"No indication found."))
+      +card("Indications","The most frequent reported indications; flagged where the US label does not name them.",insBars("indication",(c.indications||[]).map(x=>({...x,flag:x.offLabel?"not in label":""})),"No indication found.")):"")
     +card("By client","Items per client; the list shows which are overdue.",insBars("client",c.clients.map(x=>({key:(o.clients.find(y=>y.name===x.key)||{}).id||"",label:x.label,n:x.n,flag:x.overdue?x.overdue+" overdue":""})).filter(x=>x.key)))
     +card("By status","Where the items are in the workflow.",insBars("status",c.statuses))+'</div>';
   const dd=v=>v==null?"–":(v<1?"<1":Math.round(v))+" d";
-  const rows=table(["Item","Client","Route","Time to onset","Timing","Combination","Status",""],d.rows.map(r=>['<b>'+esc(r.number||("PMID "+r.pmid))+'</b><div class="sub" style="max-width:420px">'+esc(r.title)+'</div>',esc(r.client)+'<div class="sub">'+esc(r.molecule)+'</div>',esc(r.routes.join(", ")||"–"),dd(r.latencyDays),esc(r.temporal),esc(r.combination)+(r.drugs.length>1?'<div class="sub">'+esc(r.drugs.join(" + "))+'</div>':""),esc(r.status)+(r.overdue?' <span class="ins-warn">⚠ overdue</span>':""),
+  const rows=table(["Item","Client","Indication","Route","Time to onset","Timing","Combination","Status",""],d.rows.map(r=>['<b>'+esc(r.number||("PMID "+r.pmid))+'</b><div class="sub" style="max-width:420px">'+esc(r.title)+'</div>',esc(r.client)+'<div class="sub">'+esc(r.molecule)+'</div>',(r.indication?esc(r.indication)+'<div>'+badge((IND_UI[r.labelStatus]||IND_UI.none)[0],(IND_UI[r.labelStatus]||IND_UI.none)[1])+'</div>':'<span class="sub">–</span>'),esc(r.routes.join(", ")||"–"),dd(r.latencyDays),esc(r.temporal),esc(r.combination)+(r.drugs.length>1?'<div class="sub">'+esc(r.drugs.join(" + "))+'</div>':""),esc(r.status)+(r.overdue?' <span class="ins-warn">⚠ overdue</span>':""),
     r.kind==="case"?'<button type="button" class="btn sm" data-opencase="'+esc(r.id)+'">Open</button>':'<button type="button" class="btn sm" data-review="'+esc(r.id)+'">Open</button>']),"No items match these filters.");
   return INS_CSS+row+chips+kpis+grid+'<section class="ins-card"><h3>'+d.matched+' matching '+(ins.source==="cases"?"case":"article")+(d.matched===1?"":"s")+(d.matched>d.rows.length?' <span class="sub">(first '+d.rows.length+' shown)</span>':"")+'</h3><p>The same list every chart above counts. Timing, route and combinations are read from the '+(ins.source==="cases"?"case fields":"article text")+' with the passage they came from; confirm them in the item before relying on them.</p><div class="row" style="justify-content:flex-start;gap:8px;margin-bottom:8px"><button type="button" class="btn sm outline" data-inscsv="1">Download CSV</button></div>'+rows+'</section>';}
 async function insLoad(){const box=$("insbox");if(!box)return;const my=++ins.seq;ins.busy=true;box.innerHTML=insHtml();
@@ -14844,7 +14900,7 @@ document.addEventListener("click",e=>{const t=e.target.closest&&e.target.closest
   else if(t.dataset.inssrc){if(ins.source===t.dataset.inssrc)return;ins.source=t.dataset.inssrc;ins.f={};ins.data=null;}
   else if(t.dataset.insclear){if(t.dataset.insclear==="*")ins.f={};else delete ins.f[t.dataset.insclear];}
   else if(t.dataset.inscsv){const d=ins.data;if(!d||!d.rows)return;const q=v=>{const s=String(v==null?"":v);return /[",\\n]/.test(s)?'"'+s.split('"').join('""')+'"':s;};
-    const csv=[["Item","PMID","Title","Client","Molecule","Route","Time to onset (days)","Timing","Combination","Drugs","Events","Status","Overdue"]].concat(d.rows.map(r=>[r.number||"",r.pmid,r.title,r.client,r.molecule,r.routes.join("; "),r.latencyDays==null?"":r.latencyDays,r.temporal,r.combination,r.drugs.join("; "),r.events.join("; "),r.status,r.overdue?"yes":""])).map(x=>x.map(q).join(",")).join("\\r\\n");
+    const csv=[["Item","PMID","Title","Client","Molecule","Indication","US label","Route","Time to onset (days)","Timing","Combination","Drugs","Events","Status","Overdue"]].concat(d.rows.map(r=>[r.number||"",r.pmid,r.title,r.client,r.molecule,r.indication||"",(IND_UI[r.labelStatus]||IND_UI.none)[0],r.routes.join("; "),r.latencyDays==null?"":r.latencyDays,r.temporal,r.combination,r.drugs.join("; "),r.events.join("; "),r.status,r.overdue?"yes":""])).map(x=>x.map(q).join(",")).join("\\r\\n");
     const a=document.createElement("a");a.href=URL.createObjectURL(new Blob(["﻿"+csv],{type:"text/csv"}));a.download="literasift-insights-"+ins.source+".csv";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),4000);return;}
   insLoad();});
 document.addEventListener("change",e=>{const t=e.target;if(!t||!t.dataset||!t.dataset.insk||!$("insbox"))return;ins.f[t.dataset.insk]=t.type==="checkbox"?t.checked:t.value;insLoad();});
@@ -15174,8 +15230,18 @@ async function clinPanel(){
   const pr=(C.products||[]);
   const cb='<div><b>'+esc(C.kind||"")+'</b> <span class="sub">'+["suspect","interacting","concomitant"].map(k=>[k,(C.products||[]).filter(p=>(p.role||"suspect")===k).length]).filter(x=>x[1]).map(x=>x[1]+" "+x[0]).join(", ")+'</span></div>'+(pr.length?'<div class="chips" style="margin-top:4px">'+pr.map(p=>'<span class="badge'+(p.role==="interacting"?" amber":p.role==="suspect"?" blue":"")+'" title="'+esc(p.role||"")+'">'+esc(p.name)+(p.fixedDose&&p.fixedDose.length?" ("+esc(p.fixedDose.join(" + "))+")":"")+'</span>').join("")+'</div>':"");
   const names=r.checkNames||[];
-  box.innerHTML='<div class="cc-sec"><div class="cc-lbl">Temporal relationship</div>'+tl+'</div><div class="cc-sec"><div class="cc-lbl">Route of administration</div>'+rt+'</div><div class="cc-sec"><div class="cc-lbl">Products and combinations</div>'+cb+
+  const IN=(r.indications||[]).filter(x=>x.role!=="concomitant");
+  const indSec=flagOnC("indication_check")?'<div class="cc-sec"><div class="cc-lbl">Indication and approved use (US label)</div>'+(IN.length?'<div id="ccind">'+IN.map(x=>'<div class="cc-pair"><b>'+esc(x.product)+'</b> · '+(x.indication?esc(x.indication):'<span class="sub">No indication recorded</span>')+'</div>').join("")+(IN.some(x=>x.indication)?'<div class="sub">Reading the US labels…</div>':"")+'</div>':'<div class="sub">No suspect drug recorded.</div>')+'</div>':"";
+  box.innerHTML=indSec+'<div class="cc-sec"><div class="cc-lbl">Temporal relationship</div>'+tl+'</div><div class="cc-sec"><div class="cc-lbl">Route of administration</div>'+rt+'</div><div class="cc-sec"><div class="cc-lbl">Products and combinations</div>'+cb+
     (names.length>=2&&flagOnC("interaction_check")?'<button type="button" class="btn outline sm" style="margin-top:8px" data-p8="ddi">Check interactions in FDA labels ('+names.length+' ingredients)</button>':"")+'</div><div class="sub">'+esc(r.note||"")+'</div>';
+  if(flagOnC("indication_check")&&IN.some(x=>x.indication))ccIndLoad(id);
+}
+async function ccIndLoad(id){
+  let r;try{r=await api("indication-check",{caseId:id});}catch(e){if(clinCaseId===id&&$("ccind"))$("ccind").insertAdjacentHTML("beforeend",'<div class="sub" style="color:var(--red)">'+esc(e.message)+'</div>');return;}
+  if(clinCaseId!==id||!$("ccind"))return;
+  $("ccind").innerHTML=(r.results||[]).map(x=>{const u=IND_UI[x.status]||IND_UI.none;return '<div class="cc-pair"><div class="cc-head"><b>'+esc(x.drug)+'</b> · '+(x.indication?esc(x.indication):'<span class="sub">No indication recorded</span>')+' '+badge(u[0],u[1])+'</div>'+
+    (x.quote?'<blockquote class="sub cc-ev">Label: '+esc(x.quote)+'</blockquote>':"")+(x.label&&x.label.found?'<div class="sub">US label'+(x.label.brand?" ("+esc(x.label.brand)+")":"")+(x.label.effective?", effective "+esc(isoDay8(x.label.effective)):"")+' · <a target="_blank" rel="noopener" href="'+esc(x.label.url)+'">DailyMed</a></div>':"")+
+    (x.status==="not_in_label"?'<div class="sub" style="color:var(--amber)">⚠ Possible off-label use (E2B special situation). Confirm against the label and the local SmPC before recording it.</div>':"")+'</div>';}).join("")+'<div class="sub">'+esc(r.note||"")+'</div>';
 }
 async function ddiPanel(){
   let drugs=[...new Set((curCase.data.products||[]).map(p=>(p.name&&p.name.value)||"").filter(Boolean))];const box=$("ddires");
@@ -15399,7 +15465,7 @@ async function extractRun(runId){
   }catch(e){message(e.message,true);}
   extracting=null;drawProgress();
 }
-let curTabs=[], data, tab, active, filt={q:"",status:"",portfolio:"",oa:"",ft:"",special:"",sort:"relevance",source:"",country:"",ime:"",client:"",route:"",tto:"",combo:""}, shown=[];
+let curTabs=[], data, tab, active, filt={q:"",status:"",portfolio:"",oa:"",ft:"",special:"",sort:"relevance",source:"",country:"",ime:"",client:"",route:"",tto:"",combo:"",label:"",timing:""}, shown=[];
 const NL=String.fromCharCode(10);
 const tbadge=(text,color,title)=>'<span class="badge '+(color||"")+'" title="'+esc(title||"")+'">'+esc(text)+'</span>';
 function factsHtml(f,mols){
@@ -15547,6 +15613,20 @@ function queueStrip(items){
     ["Overdue",c(a=>isOpenItem(a)&&a.dueAt&&a.dueAt<t),"red"],["QC returned",c(a=>a.qc&&a.qc.status==="returned"),"red"],
     ["Complete",c(a=>a.status==="Complete"),"green"]],"Counts cover all assignments in this view before list filters.");
 }
+// Clinical summary of the assignments in view: each tile is a filter on the list below (the same filters as the selects above).
+function qClinStrip(items){
+  if(!flagOnC("clinical_insights")||!items.length)return "";
+  const arts=items.map(a=>data.articles[a.pmid]||{}),n=f=>arts.filter(f).length,cl=x=>x.clinical||{};
+  const tiles=[
+    ["route","","Route stated",n(x=>(cl(x).routes||[]).length),"",""],
+    ["timing","after_start","Onset after start",n(x=>((cl(x).temporal||{}).category)==="after_start"),"time to onset known",""],
+    ["timing","before","Onset before drug",n(x=>((cl(x).temporal||{}).category)==="before"),"timing argues against","warn"],
+    ["combo","With co-medication","With co-medication",n(x=>((cl(x).combination||{}).kind)==="With co-medication"),"",""],
+    ["combo","Fixed-dose combination","Fixed-dose combination",n(x=>((cl(x).combination||{}).kind)==="Fixed-dose combination"),"",""]];
+  if(flagOnC("indication_check"))tiles.push(["label","on_label","Use named in US label",n(x=>indStatusOf(x)==="on_label"),"approved indication",""],["label","not_in_label","Use not in US label",n(x=>indStatusOf(x)==="not_in_label"),"possible off-label","warn"],["label","unchecked","Indication not checked",n(x=>indStatusOf(x)==="unchecked"),"checked in the background",""]);
+  return '<section class="qclin" aria-label="Clinical summary"><div class="qclin-h"><b>Clinical summary</b><span class="sub">Read from the article text with the passage it came from. Click a tile to filter the list.</span><button type="button" class="btn outline sm" data-qinsights="1">Open Insights dashboard</button></div><div class="qclin-t">'+
+    tiles.filter(t=>t[0]!=="route").map(([k,v,l,c,sub,warn])=>'<button type="button" class="qct'+(warn&&c?" warn":"")+(filt[k]===v?" on":"")+'" data-qclin="'+k+'|'+esc(v)+'" aria-pressed="'+(filt[k]===v)+'"><span>'+esc(l)+'</span><b>'+c+'</b><span class="sub">'+(warn&&c?"⚠ ":"")+esc(sub||Math.round(100*c/items.length)+"% of "+items.length)+'</span></button>').join("")+'</div></section>';
+}
 function queueView(items){
   shown=items;
   const portfolios=[...new Set(items.map(a=>a.portfolio))].sort();
@@ -15554,25 +15634,32 @@ function queueView(items){
   const countries=[...new Set(items.map(a=>artCountry(data.articles[a.pmid])||"Unknown"))].sort();
   const more=sel("oa","Access",[["","Any"],["open","Open access"],["closed","Closed access"],["unchecked","Not yet checked"]])+sel("ft","Full text",[["","Any"],["stored","Stored"],["link","Open-access link only"],["none","None"]])+sel("country","Country",[["","Any"]].concat(countries))+sel("ime","Events",[["","Any"],["ime","Important medical events"],["icsr","ICSR candidates"]])+sel("source","Source",[["","Any"],["pubmed","PubMed"],["agency","Government agencies"]])+((data.clients||[]).length?sel("client","Client",[["","Any"]].concat(data.clients.map(c=>[c.id,c.name]),[["none","No client"]])):"")+sel("portfolio","Client",[["","Any"]].concat(portfolios))+sel("sort","Sort",[["likely","Likely cases first"],["relevance","Most relevant"],["newest","Newest"],["oldest","Oldest"]].concat(libNumbers?[["number","Library number"]]:[]));
   const rset=new Map();items.forEach(a=>((artClin(a)||{}).routes||[]).forEach(r=>rset.set(r.code,r.term)));
-  const clinSel=flagOnC("clinical_insights")?sel("route","Route",[["","Any route"]].concat([...rset].sort((x,y)=>x[1].localeCompare(y[1])),[["none","Not stated"]]))+sel("tto","Time to onset",[["","Any"]].concat(Q_TTO))+sel("combo","Products",[["","Any"],["Single drug","Single drug"],["With co-medication","With co-medication"],["Fixed-dose combination","Fixed-dose combination"]]):"";
+  const clinSel=flagOnC("clinical_insights")?sel("route","Route",[["","Any route"]].concat([...rset].sort((x,y)=>x[1].localeCompare(y[1])),[["none","Not stated"]]))+sel("tto","Time to onset",[["","Any"]].concat(Q_TTO))+sel("combo","Products",[["","Any"],["Single drug","Single drug"],["With co-medication","With co-medication"],["Fixed-dose combination","Fixed-dose combination"]])+sel("timing","Timing",[["","Any"],["after_start","Onset after start"],["before","Onset before drug"],["unknown","Not stated"]])+(flagOnC("indication_check")?sel("label","Approved use",[["",'Any']].concat(INS_LABELS)):""):"";
   const t0=todayStr(),qc=(f)=>items.filter(f).length;
   const quick=[["overdue","Overdue",qc(a=>isOpenItem(a)&&a.dueAt&&a.dueAt<t0)],["unassigned","Unassigned",qc(a=>!a.reviewer)],["qcreturned","QC returned",qc(a=>a.qc&&a.qc.status==="returned")]].map(([k,l,n])=>'<button type="button" class="qchip'+(filt.special===k?" on":"")+'" data-qspecial="'+k+'" aria-pressed="'+(filt.special===k)+'">'+l+' <b>'+n+'</b></button>').join("")+
     '<button type="button" class="qchip'+(filt.sort==="likely"?" on":"")+'" data-qlikely="1" aria-pressed="'+(filt.sort==="likely")+'">Likely cases first <b>'+qc(isLikely)+'</b></button>'+
     '<button type="button" class="qchip'+(filt.ime==="ime"?" on":"")+'" data-qime="1" aria-pressed="'+(filt.ime==="ime")+'">IME <b>'+qc(a=>(data.articles[a.pmid]||{}).imeCount>0)+'</b></button>'+
-    ((filt.route||filt.tto||filt.combo)?'<button type="button" class="qchip clear" data-qclinclear="1">Clear clinical filters ×</button>':"");
+    ((filt.route||filt.tto||filt.combo||filt.label||filt.timing)?'<button type="button" class="qchip clear" data-qclinclear="1">Clear clinical filters ×</button>':"");
   const exp='<details class="menu"><summary class="btn outline">Export</summary><div class="menubox"><button data-pdf="queue" title="The filtered list as a PDF with a snapshot of each article">PDF with snapshots</button><button data-zip="queue" title="Stored full texts for the filtered list">Full texts (ZIP)</button><button data-cite="ris" data-scope="queue" title="EndNote, Zotero, Mendeley">Citations (RIS)</button><button data-retrieval="csv" title="Articles without stored full text, with DOI links">Retrieval list (CSV)</button><button data-retrieval="flag" title="Mark the listed articles without stored full text as Full text needed">Flag for manual retrieval</button></div></details>';
   const chip=filt.special?'<button type="button" class="badge blue" data-clearspecial="1" style="cursor:pointer" title="Clear this filter">'+esc({unassigned:"Unassigned",overdue:"Overdue",qcreturned:"QC returned",qcpending:"Waiting for QC",pendingevidence:"Evidence pending"}[filt.special]||filt.special)+' ×</button>':"";
-  return queueStrip(items)+'<section class="qwrap"><div class="filters slim"><input data-filter="q" placeholder="Search title, PMID or molecule" value="'+esc(filt.q)+'" aria-label="Search">'+chip+sel("status","Status",[["","All"]].concat(["Pending","In review","Full text needed","Awaiting QC","QC returned","Complete"]))+clinSel+'<details class="menu"><summary class="btn outline">More filters</summary><div class="menubox wide2">'+more+'</div></details>'+exp+'</div><div class="qchips" role="group" aria-label="Quick filters">'+quick+'</div><div id="qtable">'+queueBody(applyFilter(items))+"</div></section>";
+  return queueStrip(items)+qClinStrip(items)+'<section class="qwrap"><div class="filters slim"><input data-filter="q" placeholder="Search title, PMID or molecule" value="'+esc(filt.q)+'" aria-label="Search">'+chip+sel("status","Status",[["","All"]].concat(["Pending","In review","Full text needed","Awaiting QC","QC returned","Complete"]))+clinSel+'<details class="menu"><summary class="btn outline">More filters</summary><div class="menubox wide2">'+more+'</div></details>'+exp+'</div><div class="qchips" role="group" aria-label="Quick filters">'+quick+'</div><div id="qtable">'+queueBody(applyFilter(items))+"</div></section>";
 }
 const Q_TTO=[["lt1","Under 1 day"],["1to7","1 to 7 days"],["8to30","8 to 30 days"],["31to90","31 to 90 days"],["91to365","91 to 365 days"],["gt365","Over 1 year"],["unknown","Not stated"]];
 const artClin=a=>(data.articles[a.pmid]||{}).clinical||null;
-const clinOk=a=>{if(!filt.route&&!filt.tto&&!filt.combo)return true;const c=artClin(a);if(!c)return false;
+const indStatusOf=art=>(art&&art.indicationCheck&&art.indicationCheck.status&&!art.indicationCheck.failedAt?art.indicationCheck.status:(art&&art.clinical&&art.clinical.indication)||(art&&art.indicationCheck&&art.indicationCheck.indication)?"unchecked":"none");
+const indTextOf=art=>(art&&art.indicationCheck&&art.indicationCheck.indication)||(art&&art.clinical&&art.clinical.indication&&art.clinical.indication.text)||"";
+const clinOk=a=>{if(!filt.route&&!filt.tto&&!filt.combo&&!filt.label&&!filt.timing)return true;
+  if(filt.label&&indStatusOf(data.articles[a.pmid]||{})!==filt.label)return false;
+  const c=artClin(a);if(!c)return !filt.route&&!filt.tto&&!filt.combo&&!filt.timing;
+  if(filt.timing&&((c.temporal||{}).category||"unknown")!==filt.timing)return false;
   if(filt.route&&!(filt.route==="none"?!(c.routes||[]).length:(c.routes||[]).some(r=>r.code===filt.route)))return false;
   if(filt.tto&&((c.temporal||{}).bucket||"unknown")!==filt.tto)return false;
   if(filt.combo&&((c.combination||{}).kind||"")!==filt.combo)return false;return true;};
 function clinChips(a){const c=artClin(a);if(!c||!flagOnC("clinical_insights"))return "";const t=c.temporal||{},k=(c.combination||{}).kind||"",out=[];
   (c.routes||[]).slice(0,2).forEach(r=>out.push('<span class="badge cc-route" title="Route of administration, ICH E2B code '+esc(r.code)+(r.evidence?": "+esc(r.evidence):"")+'">'+esc(r.term)+'</span>'));
   if(t.latencyDays!=null)out.push('<span class="badge cc-tto'+(t.category==="before"?" amber":"")+'" title="'+esc((t.categoryLabel||"")+(t.basis?" · "+t.basis:""))+'">'+(t.category==="before"?"⚠ Onset before drug":"Onset "+esc(fmtDays(t.latencyDays)))+'</span>');
+  {const art=data.articles[a.pmid]||{},it=indTextOf(art);if(it&&flagOnC("indication_check")){const st=indStatusOf(art),u=IND_UI[st]||IND_UI.none,q=(art.indicationCheck&&(art.indicationCheck.results||[]).find(r=>r.quote)||{}).quote;
+    out.push('<span class="badge cc-ind'+(st==="not_in_label"?" amber":st==="on_label"?" green":"")+'" title="'+esc("Indication: "+it+" · "+u[0]+(q?" · Label: "+q:""))+'">For '+esc(it.length>34?it.slice(0,32)+"…":it)+' · '+esc(u[0].replace("Label not checked yet","label not checked"))+'</span>');}}
   if(k&&k!=="Single drug"){const cm=((c.combination||{}).concomitants||[]).concat(((c.combination||{}).fixedDose||[]).map(x=>x.name));out.push('<span class="badge cc-combo" title="'+esc(k+(cm.length?": "+cm.join(", "):""))+'">'+esc(k)+'</span>');}
   return out.join("");}
 function fmtDays(d){if(d==null)return "";const n=Math.abs(d);return n<1?"under 1 day":n<60?Math.round(n)+" d":n<730?Math.round(n/30.4)+" mo":(n/365).toFixed(1)+" y";}
@@ -16766,7 +16853,7 @@ function render() {
   if(tab==="My Queue"){
     const groups={};mine.forEach(a=>{const k=molOf(a);(groups[k]||={n:0,d:0}).n++;if(a.status==="Complete")groups[k].d++;});
     const done=mine.filter(a=>a.status==="Complete").length;
-    html=(mine.length?'<div class="covcard"><div class="cov-top"><div><b class="cov-n">'+Math.round(done/mine.length*100)+'%</b><span class="sub"> screened · '+done+' of '+mine.length+' articles</span></div><div class="chips">'+Object.entries(groups).sort((x,y)=>y[1].n-x[1].n).slice(0,8).map(([k,g])=>'<span class="badge mol">'+esc(k)+' '+g.d+'/'+g.n+'</span>').join("")+'</div></div><div class="bar"><i data-width="'+Math.round(done/mine.length*100)+'"></i></div></div>':"")+'<div class="mqtabs"><span class="seg" role="group" aria-label="View"><button type="button" class="segb'+(mqState.view==="timeline"?" on":"")+'" data-mqview="timeline">Timeline</button><button type="button" class="segb'+(mqState.view==="list"?" on":"")+'" data-mqview="list">Full list, filters and exports</button></span></div>'+(mqState.view==="list"?queueView(mine):'<div id="mqbox"><div class="skel"></div><div class="skel"></div></div>');
+    html=(mine.length?'<div class="covcard"><div class="cov-top"><div><b class="cov-n">'+Math.round(done/mine.length*100)+'%</b><span class="sub"> screened · '+done+' of '+mine.length+' articles</span></div><div class="chips">'+Object.entries(groups).sort((x,y)=>y[1].n-x[1].n).slice(0,8).map(([k,g])=>'<span class="badge mol">'+esc(k)+' '+g.d+'/'+g.n+'</span>').join("")+'</div></div><div class="bar"><i data-width="'+Math.round(done/mine.length*100)+'"></i></div></div>':"")+(mqState.view==="list"?"":qClinStrip(mine))+'<div class="mqtabs"><span class="seg" role="group" aria-label="View"><button type="button" class="segb'+(mqState.view==="timeline"?" on":"")+'" data-mqview="timeline">Timeline</button><button type="button" class="segb'+(mqState.view==="list"?" on":"")+'" data-mqview="list">Full list, filters and exports</button></span></div>'+(mqState.view==="list"?queueView(mine):'<div id="mqbox"><div class="skel"></div><div class="skel"></div></div>');
   }
   if(tab==="All Assignments") html=queueView(items);
   if(tab==="Insights") html=flagOnC("clinical_insights")?'<div id="insbox"></div>':'<div class="empty">The Insights dashboard is switched off in Settings (feature flags).</div>';
@@ -17026,7 +17113,7 @@ document.addEventListener("click",event=>{
   const lc=event.target.closest&&event.target.closest("[data-llcsv]");
   if(lc){fetch("/api/cases-export",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({format:"csv"})}).then(async res=>{if(!res.ok)throw new Error((await res.json().catch(()=>({}))).error||"Nothing to export.");const a=document.createElement("a");a.href=URL.createObjectURL(await res.blob());a.download="literasift-line-listing-"+istToday()+".csv";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),4000);}).catch(e=>message(e.message,true));return;}
   const sl=event.target.closest&&event.target.closest("[data-setsec]");if(sl){setSec=sl.dataset.setsec;setQ="";render();return;}
-  const target=event.target.closest("[data-bgopen],[data-bgf],[data-bglib],[data-wllib],[data-amdel],[data-emmap],[data-emextra],[data-apsave],[data-apon],[data-apoff],[data-apallon],[data-apnountil],[data-wlcimg],[data-wlccopy],[data-wlhr],[data-wlhcheck],[data-wlhpull],[data-wlsave],[data-wlall],[data-wlcopy],[data-wlcsv],[data-oadd],[data-orem],[data-outopen],[data-outexp],[data-repdl],[data-wlsel],[data-wlf],[data-wlpick],[data-wlpickall],[data-wlbulk],[data-wlusv],[data-wlusvs],[data-wldup],[data-emadopt],[data-emreplace],[data-emcopy],[data-assignmol],[data-wldefsave],[data-runsum],[data-docreq],[data-docnew],[data-wlopen],[data-wlclose],[data-wlnames],[data-wlcopyq],[data-glrun],[data-intakego],[data-intakeall],[data-intakepick],[data-clksave],[data-qclsave],[data-mrlsave],[data-rvprev],[data-rvnext],[data-exclword],[data-excllist],[data-irdapply],[data-ptmake],[data-ptrevoke],[data-ptcopy],[data-crsave],[data-mspull],[data-msdismiss],[data-msdismissall],[data-mscheck],[data-empull],[data-emrec],[data-emrecx],[data-artrestore],[data-arcagreed],[data-arcclear],[data-alopen],[data-alrange],[data-alcheck],[data-alpull],[data-ssbulkclear],[data-rcgo],[data-ccsched],[data-ssbulk],[data-ccdel],[data-ccdays],[data-ccopen],[data-ccall],[data-dwxlsx],[data-dwpng],[data-dwbuild],[data-dwrange],[data-dwcsv],[data-freeall],[data-freenone],[data-freedel],[data-ssdates],[data-ssdatesoff],[data-ssrange],[data-sscount],[data-ssedit],[data-sspreview],[data-sssave],[data-pickevent],[data-codesuggest],[data-codeapply],[data-libmode],[data-imeup],[data-imeclear],[data-imepromo],[data-imeunpromo],[data-masave],[data-pvremove],[data-opencase],[data-newcase],[data-icsrintake],[data-synfilter],[data-synview],[data-plwf],[data-syncmode],[data-showkey],[data-wsuse],[data-wsrun],[data-wsall],[data-wsadd],[data-person],[data-teamrole],[data-chpf],[data-mqwf],[data-mqview],[data-mqby],[data-addmol],[data-cpsweeks],[data-cpsexport],[data-moldates],[data-clientrange],[data-wlby],[data-cppull],[data-cpcompare],[data-cpretry],[data-cppullsame],[data-runrepair],[data-recocsv],[data-qbuild],[data-xlsx],[data-sptab],[data-sprange],[data-btclient],[data-clientpull],[data-go-clients],[data-dvf],[data-godash],[data-drugkind],[data-drugresolve],[data-plview],[data-plday],[data-planchor],[data-pldate],[data-dbwf],[data-plgo],[data-impdoc],[data-discsyn],[data-aireview],[data-aiflag],[data-refack],[data-ftupload],[data-memremove],[data-monitor],[data-clearspecial],[data-qspecial],[data-qlikely],[data-qime],[data-qclinclear],[data-dispsave],[data-qcdec],[data-exdec],[data-p3],[data-p4],[data-p5],[data-p6],[data-p7],[data-p8],[data-p9],[data-syncat],[data-synfolder],[data-reassign],[data-resume],[data-evretry],[data-batchzip],[data-dictedit],[data-wpreview],[data-wapply],[data-libdel],[data-articledel],[data-memdel],[data-unfetched],[data-keyremove],[data-bulkft],[data-authornote],[data-ftpaste],[data-backtolit],[data-autoassign],[data-synexport],[data-caseact],[data-ncbiremove],[data-rkadd],[data-rkdel],[data-rkpreview],[data-rkapply],[data-auditcsv],[data-auditverify],[data-auditanchor],[data-signopen],[data-signgo],[data-signsup],[data-tab],[data-export],[data-review],[data-pdf],[data-pdfrun],[data-zip],[data-cite],[data-retrieval],[data-suggest],[data-addsyn],[data-resetlink],[data-revoke],[data-libopen],[data-libzip],[data-libpdf],[data-libris],[data-delwatch]");
+  const target=event.target.closest("[data-bgopen],[data-bgf],[data-bglib],[data-wllib],[data-amdel],[data-emmap],[data-emextra],[data-apsave],[data-apon],[data-apoff],[data-apallon],[data-apnountil],[data-wlcimg],[data-wlccopy],[data-wlhr],[data-wlhcheck],[data-wlhpull],[data-wlsave],[data-wlall],[data-wlcopy],[data-wlcsv],[data-oadd],[data-orem],[data-outopen],[data-outexp],[data-repdl],[data-wlsel],[data-wlf],[data-wlpick],[data-wlpickall],[data-wlbulk],[data-wlusv],[data-wlusvs],[data-wldup],[data-emadopt],[data-emreplace],[data-emcopy],[data-assignmol],[data-wldefsave],[data-runsum],[data-docreq],[data-docnew],[data-wlopen],[data-wlclose],[data-wlnames],[data-wlcopyq],[data-glrun],[data-intakego],[data-intakeall],[data-intakepick],[data-clksave],[data-qclsave],[data-mrlsave],[data-rvprev],[data-rvnext],[data-exclword],[data-excllist],[data-irdapply],[data-ptmake],[data-ptrevoke],[data-ptcopy],[data-crsave],[data-mspull],[data-msdismiss],[data-msdismissall],[data-mscheck],[data-empull],[data-emrec],[data-emrecx],[data-artrestore],[data-arcagreed],[data-arcclear],[data-alopen],[data-alrange],[data-alcheck],[data-alpull],[data-ssbulkclear],[data-rcgo],[data-ccsched],[data-ssbulk],[data-ccdel],[data-ccdays],[data-ccopen],[data-ccall],[data-dwxlsx],[data-dwpng],[data-dwbuild],[data-dwrange],[data-dwcsv],[data-freeall],[data-freenone],[data-freedel],[data-ssdates],[data-ssdatesoff],[data-ssrange],[data-sscount],[data-ssedit],[data-sspreview],[data-sssave],[data-pickevent],[data-codesuggest],[data-codeapply],[data-libmode],[data-imeup],[data-imeclear],[data-imepromo],[data-imeunpromo],[data-masave],[data-pvremove],[data-opencase],[data-newcase],[data-icsrintake],[data-synfilter],[data-synview],[data-plwf],[data-syncmode],[data-showkey],[data-wsuse],[data-wsrun],[data-wsall],[data-wsadd],[data-person],[data-teamrole],[data-chpf],[data-mqwf],[data-mqview],[data-mqby],[data-addmol],[data-cpsweeks],[data-cpsexport],[data-moldates],[data-clientrange],[data-wlby],[data-cppull],[data-cpcompare],[data-cpretry],[data-cppullsame],[data-runrepair],[data-recocsv],[data-qbuild],[data-xlsx],[data-sptab],[data-sprange],[data-btclient],[data-clientpull],[data-go-clients],[data-dvf],[data-godash],[data-drugkind],[data-drugresolve],[data-plview],[data-plday],[data-planchor],[data-pldate],[data-dbwf],[data-plgo],[data-impdoc],[data-discsyn],[data-aireview],[data-aiflag],[data-refack],[data-ftupload],[data-memremove],[data-monitor],[data-clearspecial],[data-qspecial],[data-qlikely],[data-qime],[data-qclinclear],[data-qclin],[data-rvind],[data-rvddi],[data-qinsights],[data-dispsave],[data-qcdec],[data-exdec],[data-p3],[data-p4],[data-p5],[data-p6],[data-p7],[data-p8],[data-p9],[data-syncat],[data-synfolder],[data-reassign],[data-resume],[data-evretry],[data-batchzip],[data-dictedit],[data-wpreview],[data-wapply],[data-libdel],[data-articledel],[data-memdel],[data-unfetched],[data-keyremove],[data-bulkft],[data-authornote],[data-ftpaste],[data-backtolit],[data-autoassign],[data-synexport],[data-caseact],[data-ncbiremove],[data-rkadd],[data-rkdel],[data-rkpreview],[data-rkapply],[data-auditcsv],[data-auditverify],[data-auditanchor],[data-signopen],[data-signgo],[data-signsup],[data-tab],[data-export],[data-review],[data-pdf],[data-pdfrun],[data-zip],[data-cite],[data-retrieval],[data-suggest],[data-addsyn],[data-resetlink],[data-revoke],[data-libopen],[data-libzip],[data-libpdf],[data-libris],[data-delwatch]");
   if(!target)return;
   if(target.dataset.codesuggest!==undefined){
     collectCase();const i=Number(target.dataset.codesuggest),ev=curCase.data.events[i],box=$("codesug"+i);
@@ -17404,7 +17491,11 @@ document.addEventListener("click",event=>{
   if(target.dataset.qspecial){filt.special=filt.special===target.dataset.qspecial?"":target.dataset.qspecial;render();return;}
   if(target.dataset.qlikely){filt.sort=filt.sort==="likely"?"relevance":"likely";render();return;}
   if(target.dataset.qime){filt.ime=filt.ime==="ime"?"":"ime";render();return;}
-  if(target.dataset.qclinclear){filt.route="";filt.tto="";filt.combo="";render();return;}
+  if(target.dataset.qclinclear){filt.route="";filt.tto="";filt.combo="";filt.label="";filt.timing="";render();return;}
+  if(target.dataset.rvind){event.preventDefault();const v=($("rvindtxt")||{}).value||"";const auto=(((data.articles[target.dataset.rvind]||{}).clinical||{}).indication||{}).text||"";rvIndCheck(target.dataset.rvind,v.trim()===auto?"":v.trim());return;}
+  if(target.dataset.rvddi){event.preventDefault();rvDdi(target.dataset.rvddi);return;}
+  if(target.dataset.qclin){if(tab==="My Queue")mqState.view="list";const i=target.dataset.qclin.indexOf("|"),k=target.dataset.qclin.slice(0,i),v=target.dataset.qclin.slice(i+1);filt[k]=filt[k]===v?"":v;render();return;}
+  if(target.dataset.qinsights){tab="Insights";ins.source="articles";ins.f={};ins.data=null;render();return;}
   if(target.dataset.dispsave){const val=(document.querySelector('input[name="dispo"]:checked')||{}).value;if(!val){message("Choose a disposition.",true);return;}target.disabled=true;api("disposition",{id:active.id,value:val,reason:$("dispreason").value,note:$("dispnote").value}).then(async r=>{await refresh();if(val==="potential_icsr"&&!r.qc){await autoDraft(active.id);}message("Disposition saved"+(r.qc?(r.qc.reviewer?"; sent to QC ("+r.qc.reviewer+")":"; waiting for a QC reviewer"):"")+".");active=data.assignments.find(x=>x.id===active.id)||active;renderDispo();if(target.dataset.dispsave==="next")rvStep(1);}).catch(e=>message(e.message,true)).finally(()=>{target.disabled=false;});return;}
   if(target.dataset.qcdec){target.disabled=true;api("qc-decision",{id:active.id,decision:target.dataset.qcdec,note:$("qcnote")?$("qcnote").value:""}).then(async()=>{await refresh();message("QC decision recorded.");active=data.assignments.find(x=>x.id===active.id)||active;renderDispo();}).catch(e=>message(e.message,true)).finally(()=>{target.disabled=false;});return;}
   if(target.dataset.reassign){api("reassign",{ids:[active.id],to:$("reassignto").value,reason:$("reassignreason").value}).then(async()=>{await refresh();message("Reassigned.");$("dialog").close();}).catch(e=>message(e.message,true));return;}
@@ -17591,6 +17682,43 @@ function rvNav(){const i=rvIds.indexOf(active.id),n=rvIds.length,b=$("rvnav");if
   b.querySelector("[data-rvprev]").disabled=i<=0;b.querySelector("[data-rvnext]").disabled=i<0||i>=n-1;
   b.querySelector(".rvpos").innerHTML=i<0||n<2?"":'<b>'+(i+1)+'</b> of '+n+' <span class="sub">· '+(n-i-1)+' left</span>';}
 function rvStep(d){if(!$("dialog").open)return;const i=rvIds.indexOf(active.id),k=i+d;if(i<0||k<0||k>=rvIds.length)return;openReview(rvIds[k]);}
+// Screening: the clinical context of the article (indication with its US-label check, route, timing, products) beside the decision.
+function rvClinHtml(art,a){
+  if(!flagOnC("clinical_insights"))return "";
+  const c=art.clinical||{},t=c.temporal||{},cb=c.combination||{},it=indTextOf(art),chk=art.indicationCheck||null,onInd=flagOnC("indication_check");
+  const row=(l,body)=>'<div class="rvc-row"><div class="rvc-l">'+l+'</div><div class="rvc-v">'+body+'</div></div>';
+  const ev=x=>x?'<div class="sub rvc-ev">“'+esc(x)+'”</div>':"";
+  const ind=!onInd?"":row("Indication",'<div id="rvind">'+rvIndBody(art)+'</div><div class="rvc-edit"><input id="rvindtxt" value="'+esc(it)+'" placeholder="Indication, e.g. rheumatoid arthritis" aria-label="Indication to check"><button type="button" class="btn outline sm" data-rvind="'+esc(a.pmid)+'">Check FDA label</button></div>');
+  const routes=(c.routes||[]).length?c.routes.map(r=>'<span class="badge cc-route" title="E2B code '+esc(r.code)+'">'+esc(r.term)+'</span>').join(" ")+ev((c.routes[0]||{}).evidence):'<span class="sub">Not stated in the text</span>';
+  const timing=t.latencyDays!=null?'<b>'+(t.category==="before"?"⚠ Onset before the drug":"Onset "+esc(fmtDays(t.latencyDays))+" after start")+'</b> '+badge(t.categoryLabel||"",t.category==="before"?"amber":"blue")+(t.basis?'<div class="sub">Based on '+esc(t.basis)+'</div>':"")+ev((t.evidence||[])[0]):'<span class="sub">No start date, onset date or time to onset found</span>';
+  const prods='<b>'+esc(cb.kind||"Single drug")+'</b>'+((cb.concomitants||[]).length?'<div class="sub">Co-medication: '+esc(cb.concomitants.join(", "))+'</div>':"")+((cb.fixedDose||[]).length?'<div class="sub">Components: '+esc(cb.fixedDose.map(x=>x.parts.join(" + ")).join("; "))+'</div>':"")+
+    (flagOnC("interaction_check")&&((cb.concomitants||[]).length||(cb.fixedDose||[]).length||(a.molecules||[]).length>1)?'<div style="margin-top:6px"><button type="button" class="btn outline sm" data-rvddi="'+esc(a.pmid)+'">Check interactions in FDA labels</button><div id="rvddires"></div></div>':"");
+  return '<section class="rvc" aria-label="Clinical context"><div class="rvc-h"><b>Clinical context</b><span class="sub">Read from the article; confirm each item in the text.</span></div>'+ind+row("Route",routes)+row("Timing",timing)+row("Products",prods)+'</section>';
+}
+const isoDay8=e=>{const x=String(e||"");return x.length===8?x.slice(0,4)+"-"+x.slice(4,6)+"-"+x.slice(6):x;};
+function rvIndBody(art){
+  const it=indTextOf(art),chk=art.indicationCheck||null;
+  if(!it)return '<span class="sub">No indication found in the sentences that name the drug. Type one below to check it.</span>';
+  const st=indStatusOf(art),u=IND_UI[st]||IND_UI.none,ev=(art.clinical&&art.clinical.indication&&art.clinical.indication.evidence)||"";
+  return '<b>'+esc(it)+'</b> '+badge(u[0],u[1])+(chk&&chk.typed?' <span class="sub">(typed by a reviewer)</span>':"")+(ev&&!(chk&&chk.typed)?'<div class="sub rvc-ev">“'+esc(ev)+'”</div>':"")+
+    (chk&&chk.failedAt?'<div class="sub" style="color:var(--amber)">The label lookup failed ('+esc(chk.error||"")+'); it is retried automatically.</div>':"")+
+    (chk&&(chk.results||[]).length?chk.results.map(r=>'<div class="rvc-lab"><span class="sub">'+esc(r.drug)+(r.label&&r.label.found?' · US label'+(r.label.brand?" ("+esc(r.label.brand)+")":"")+(r.label.effective?" "+esc(isoDay8(r.label.effective)):""):"")+':</span> '+badge((IND_UI[r.status]||IND_UI.none)[0],(IND_UI[r.status]||IND_UI.none)[1])+(r.quote?'<div class="sub rvc-ev">Label: “'+esc(r.quote)+'”</div>':"")+(r.label&&r.label.url?' <a class="sub" target="_blank" rel="noopener" href="'+esc(r.label.url)+'">DailyMed</a>':"")+'</div>').join("")+(st==="not_in_label"?'<div class="sub" style="color:var(--amber)">Possible off-label use (an E2B special situation). The label may word it differently, and the EU SmPC or local label can differ: confirm before recording it.</div>':""):"");
+}
+async function rvIndCheck(pmid,typed){
+  const box=$("rvind");if(box)box.insertAdjacentHTML("beforeend",'<div class="sub" id="rvindbusy">Reading the US label…</div>');
+  try{const r=await api("indication-check",{pmid,indication:typed||""});const art=data.articles[pmid];if(art){art.indicationCheck=r;}
+    if(active&&active.pmid===pmid&&$("rvind"))$("rvind").innerHTML=rvIndBody(data.articles[pmid]||{});}
+  catch(e){const b=$("rvindbusy");if(b){b.textContent=e.message;b.style.color="var(--red)";}}
+}
+function rvIndAuto(pmid){const art=data.articles[pmid]||{};if(flagOnC("indication_check")&&indStatusOf(art)==="unchecked"&&!(art.indicationCheck&&art.indicationCheck.failedAt))rvIndCheck(pmid,"");}
+async function rvDdi(pmid){
+  const art=data.articles[pmid]||{},cb=(art.clinical||{}).combination||{},a=active||{};
+  const names=[...new Set([].concat((a.molecules||[]).flatMap(m=>{const p=(cb.fixedDose||[]).find(x=>x.name===m);return p?p.parts:[m];}),cb.concomitants||[]).map(x=>String(x).trim()).filter(x=>x.length>=3))].slice(0,8),box=$("rvddires");
+  if(names.length<2){box.innerHTML='<div class="sub">Only one drug is named, so there is no pair to check.</div>';return;}
+  box.innerHTML='<div class="sub">Reading the FDA labels of '+esc(names.join(", "))+'…</div>';
+  try{const r=await api("interaction-check",{drugs:names});box.innerHTML=r.pairs.map(p=>'<div style="margin:6px 0"><b>'+esc(p.a)+' + '+esc(p.b)+'</b> '+(p.known?badge("Named in a label","amber"):badge("Not named in either label",""))+p.mentions.map(m=>'<div class="sub">'+esc(m.label)+' label, '+esc(m.section)+': '+esc(m.text)+'</div>').join("")+'</div>').join("")+(r.errors.length?'<div class="sub" style="color:var(--red)">'+esc(r.errors.join("; "))+'</div>':'')+'<div class="sub">'+esc(r.note)+'</div>';}
+  catch(e){box.innerHTML='<div class="sub">'+esc(e.message)+'</div>';}
+}
 function openReview(id){
     active=data.assignments.find(a=>a.id===id);if(!active)return;
     if(absMissing([active.pmid]).length||ftMissing([active.pmid]).length){const at=id;Promise.all([absLoad([active.pmid]),ftLoad([active.pmid])]).then(()=>openReview(at));return;}
@@ -17598,7 +17726,7 @@ function openReview(id){
     const art=data.articles[active.pmid];
     $("citation").textContent=art.title;rvCountry(art);
     $("screensign").dataset.id=active.id;$("screensign").textContent=(active.signatures||[]).some(x=>!x.superseded)?"Signed · view signature":"Sign decision…";
-    $("detail").innerHTML=crossLinks(art)+(ftHtml(active.pmid,active.molecules,(art.entities||{}).diseases)?'<div style="font-size:13px;line-height:1.55">'+ftHtml(active.pmid,active.molecules,(art.entities||{}).diseases)+'</div>':absOf(art,active.pmid)?'<div class="sub" style="margin-bottom:4px">Abstract'+(art.abstractSource?" ("+esc(art.abstractSource)+")":"")+'</div><div style="font-size:13px;line-height:1.55">'+mark(absOf(art,active.pmid),active.molecules,(art.entities||{}).diseases)+'</div>':'<div class="sub">No abstract available yet.</div>')+
+    $("detail").innerHTML=crossLinks(art)+rvClinHtml(art,active)+(ftHtml(active.pmid,active.molecules,(art.entities||{}).diseases)?'<div style="font-size:13px;line-height:1.55">'+ftHtml(active.pmid,active.molecules,(art.entities||{}).diseases)+'</div>':absOf(art,active.pmid)?'<div class="sub" style="margin-bottom:4px">Abstract'+(art.abstractSource?" ("+esc(art.abstractSource)+")":"")+'</div><div style="font-size:13px;line-height:1.55">'+mark(absOf(art,active.pmid),active.molecules,(art.entities||{}).diseases)+'</div>':'<div class="sub">No abstract available yet.</div>')+
       (((art.entities||{}).diseases||[]).length?'<div class="sub" style="margin:10px 0 4px">Conditions mentioned (PubTator)</div><div class="chips">'+art.entities.diseases.map(t=>badge(t,"amber")).join("")+'</div>':"")+
       (((art.entities||{}).chemicals||[]).length?'<div class="sub" style="margin:10px 0 4px">Chemicals mentioned</div><div class="chips">'+art.entities.chemicals.map(t=>badge(t)).join("")+'</div>':"")+
       ((art.keyPassages||[]).length?'<div class="sub" style="margin:10px 0 4px">Key passages from the full text</div>'+art.keyPassages.map(t=>'<div style="font-size:13px;margin-bottom:6px">“'+mark(t,active.molecules)+'”</div>').join(""):"")+
@@ -17611,7 +17739,7 @@ function openReview(id){
       '<div style="margin-top:10px"><button type="button" class="btn outline sm" data-newcase="'+esc(active.pmid)+'">Send to Synchrony</button> '+(data.cases||[]).filter(c=>c.pmid===active.pmid).map(c=>'<a href="#" data-opencase="'+esc(c.id)+'">'+esc(c.number)+'</a>').join(" · ")+'</div>'+
       (art.fullTextKey?'<div style="margin-top:8px"><a href="/api/full-text/'+esc(active.pmid)+'">Download full text</a>'+(art.fullTextOrigin==="Uploaded"?' <span class="sub">(uploaded by '+esc(art.fullTextUploadedBy||"")+')</span>':"")+'</div>':"")+
       closedAccessHtml(art)+(data.viewer.role==="manager"?'<div style="margin-top:12px"><button type="button" class="btn outline sm" data-articledel="'+esc(active.pmid)+'" style="color:var(--red)">Delete this article from the library</button></div>':"");
-    renderDispo();loadExtraction();
+    renderDispo();loadExtraction();rvIndAuto(active.pmid);
     $("review").elements.status.value=["Pending","In review","Full text needed","Complete"].includes(active.status)?active.status:"In review";
     $("review").elements.note.value=active.note||"";
     if(!$("dialog").open)$("dialog").showModal();

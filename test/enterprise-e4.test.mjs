@@ -169,6 +169,6 @@ test("articles detected before E4 get their clinical context filled in by housek
   const t = await makeEnv({ articles:{ "1":art("1", "Drug A was given intravenously.") }, assignments:[asg("a1", "1", SCREENER)] });
   await t.call(MANAGER, "/api/evidence", {});
   const a = (await t.state()).articles["1"];
-  assert.equal(a.clinicalV, 2); assert.ok(a.clinical, "clinical context stored");
+  assert.equal(a.clinicalV, 3); assert.ok(a.clinical, "clinical context stored");
   assert.ok(a.clinical.routes.some(r => r.code === "042"));
 });

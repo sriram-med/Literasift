@@ -4,6 +4,7 @@
 
 // ---- Route of administration: ICH E2B route terms with their codes (E2B(R2) route list, also used as E2B(R3) "route of administration" text). ----
 // Order matters: more specific routes are tried first, so "intravitreal" is intraocular, not ophthalmic, and "IV infusion" is IV drip.
+import { indicationsIn } from "./indication.js";
 const ROUTES = [
   ["037", "Intrathecal", /\bintrathecal(?:ly)?\b/i],
   ["008", "Epidural", /\bepidural(?:ly)?\b/i],
@@ -176,8 +177,9 @@ export function caseClinical(data) {
   const temporal = suspects.flatMap(p => events.map(e => temporalPair(p, e)));
   const combination = caseCombination(products);
   const routes = products.map(p => ({ product:val(p.name), role:ROLE(p.role), recorded:val(p.route), routes:routesIn(val(p.route)), evidence:passages(p.route) }));
+  const indications = products.map(p => ({ product:val(p.name), role:ROLE(p.role), indication:val(p.indication), evidence:passages(p.indication) }));
   const known = temporal.filter(t => t.latencyDays != null && t.latencyDays >= 0);
-  return { temporal, routes, combination,
+  return { temporal, routes, combination, indications,
     summary:{ category:summaryCategory(temporal), latencyDays:known.length ? Math.min(...known.map(t => t.latencyDays)) : null,
       routes:[...new Set(routes.flatMap(r => r.routes.map(x => x.term)))], combination:combination.kind } };
 }
@@ -228,5 +230,5 @@ export function articleClinical(article, molecules, facts) {
   return { routes, temporal:{ latencyDays, bucket:ttoBucket(latencyDays), category, categoryLabel:TEMPORAL_CATEGORIES[category], basis, evidence,
       dechallenge:f.dechallenge?.result || "", rechallenge:f.rechallenge?.result || "" },
     combination:{ concomitants:co.slice(0, 8), fixedDose, kind:fixedDose.length ? "Fixed-dose combination" : co.length ? "With co-medication" : "Single drug" },
-    source:"article" };
+    indication:indicationsIn(text, molecules)[0] || null, source:"article" };
 }

@@ -1404,3 +1404,9 @@ The Calcium alert lists 200 of 469 articles and is 3.5 MB; uploaded from a phone
 - All Assignments and My Queue: route, time-to-onset and product filters, quick chips (Overdue, Unassigned, QC returned, Likely cases, IME), and route/onset/combination chips on each card.
 - Case workspace: Clinical context card (timeline per suspect drug and event with evidence, routes, roles) and the label interaction check on fixed-dose components.
 - Flag: clinical_insights (on by default).
+
+## Enterprise release E5 (December 2026)
+- Indication: read from the sentences naming the drug (articles) or the product field (cases), and checked against the Indications and Usage section of the US label (openFDA): named, similar wording, not named (possible off-label use), or no label; the label sentence and DailyMed link are shown.
+- Screening (Review dialog): Clinical context panel with indication and label check (editable), route, timing, products and a label interaction check.
+- All Assignments and My Queue: Clinical summary tiles that filter the list, timing and approved-use filters, indication chip on each card.
+- Case workspace and Insights: indication and approved use per product; approved-use and indication charts. Flag: indication_check (on by default); INDICATION_AUTO=0 turns off background checks.
