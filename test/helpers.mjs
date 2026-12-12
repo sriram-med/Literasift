@@ -13,15 +13,18 @@ export const pubmedXml = (pmid, { title = "Case " + pmid, abstract = "A case.", 
 export function fakeNcbi(records, options = {}) {
   const calls = [], fails = new Map(Object.entries(options.failWindows || {}));   // "from" -> remaining failures
   const dropDetails = new Set(options.dropDetails || []), dropSummary = new Set(options.dropSummary || []), noTitle = new Set(options.noTitle || []), cap = options.cap || 9999;
-  const handler = async url => {
-    const u = new URL(String(url)); calls.push(u.pathname.split("/").pop() + " " + (u.searchParams.get("term") || u.searchParams.get("id") || ""));
+  const handler = async (url, init) => {
+    const u = new URL(String(url)); if (init?.method === "POST" && typeof init.body === "string") for (const [k, v] of new URLSearchParams(init.body)) u.searchParams.set(k, v); calls.push(u.pathname.split("/").pop() + " " + (u.searchParams.get("term") || u.searchParams.get("id") || ""));
     const op = u.pathname.split("/").pop();
     if (op === "esearch.fcgi") {
-      const term = u.searchParams.get("term") || "", m = /(\d{4}\/\d{2}\/\d{2})\[(?:crdt|dp|mhda)\]:(\d{4}\/\d{2}\/\d{2})\[(?:crdt|dp|mhda)\]/.exec(term);
-      const from = m[1].replaceAll("/", "-"), to = m[2].replaceAll("/", "-");
-      if (fails.get(from) > 0) { fails.set(from, fails.get(from) - 1); return new Response("busy", { status: options.failStatus || 500 }); }
-      const ids = records.filter(r => r.date >= from && r.date <= to).map(r => r.pmid);
-      return new Response(JSON.stringify({ esearchresult: { count: String(ids.length), idlist: u.searchParams.get("retmax") === "0" ? [] : ids.slice(0, cap) } }), { status: 200 });
+      const term = u.searchParams.get("term") || "", m = /(\d{4}\/\d{2}\/\d{2})\[(crdt|dp|mhda|edat)\]:(\d{4}\/\d{2}\/\d{2})\[(?:crdt|dp|mhda|edat)\]/.exec(term);
+      // A date clause is optional (PMID-list membership checks have none); "12[uid] OR 34[uid]" limits to those PMIDs; options.matches(term, record) models the query itself.
+      const from = m ? m[1].replaceAll("/", "-") : "0000-00-00", to = m ? m[3].replaceAll("/", "-") : "9999-99-99", tag = m ? m[2] : "crdt", dateOf = r => (r.dates && tag in r.dates) ? r.dates[tag] : r.date;
+      if (m && fails.get(from) > 0) { fails.set(from, fails.get(from) - 1); return new Response("busy", { status: options.failStatus || 500 }); }
+      const listed = [...term.matchAll(/(?<![\d:])(\d+)\[uid\]/g)].map(x => x[1]), only = listed.length ? new Set(listed) : null, match = typeof options.matches === "function" ? options.matches : () => true;
+      const uid = /(\d+):(\d+)\[uid\]/.exec(term), ids = records.filter(r => (!m || (dateOf(r) && dateOf(r) >= from && dateOf(r) <= to)) && (!only || only.has(r.pmid)) && match(term, r) && (!uid || (Number(r.pmid) >= Number(uid[1]) && Number(r.pmid) <= Number(uid[2])))).map(r => r.pmid);
+      const extra = typeof options.answer === "function" ? options.answer(term) || {} : {};
+      return new Response(JSON.stringify({ esearchresult: { count: String(ids.length), idlist: u.searchParams.get("retmax") === "0" ? [] : ids.slice(0, Math.min(cap, Number(u.searchParams.get("retmax") || cap))), ...extra } }), { status: 200 });
     }
     if (op === "esummary.fcgi") {
       const result = { uids: [] };
@@ -44,7 +47,7 @@ export async function makeEnv(state = {}, extra = {}) {
   const dir = await mkdtemp(join(tmpdir(), "ls-p1-")), BUCKET = new FileBucket(dir + "/objects");
   const base = { profiles: [{ email: MANAGER, name: "Boss", role: "manager", active: true }, { email: SCREENER, name: "Asha", role: "reviewer", active: true, capacity: 99 }], watches: [], settings: { qcPotentialIcsr: true, countDefault: "publication", pullWeek: "off" }, runs: [], articles: {}, assignments: [], ...state };
   await BUCKET.put("bench.json", JSON.stringify(base));
-  const env = { BUCKET, RUN_TOKEN: "x".repeat(40), HOST_ACCOUNTS: true, IME_BUILTIN: "0", MISSED_CHECK: "off", INDICATION_AUTO: "0", REGULATORY_REFRESH: "off", EMA_GAP_MS: "0", RETRY_BASE_MS: 1, NCBI_GAP_MS: 0, AUDIT_ANCHOR_KEY: "k".repeat(32), ...extra };
+  const env = { BUCKET, RUN_TOKEN: "x".repeat(40), HOST_ACCOUNTS: true, IME_BUILTIN: "0", MISSED_CHECK: "off", INDICATION_AUTO: "0", REGULATORY_REFRESH: "off", EMA_GAP_MS: "0", RETRY_BASE_MS: 1, NCBI_GAP_MS: 0, NCBI_CIRCUIT: "off", AUDIT_ANCHOR_KEY: "k".repeat(32), ...extra };
   const call = async (who, path, body = {}, headers = {}) => { const r = await worker.fetch(new Request("http://localhost" + path, { method: "POST", headers: { "oai-authenticated-user-email": who, "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) }), env); return { status: r.status, body: await r.json().catch(() => ({})), response: r }; };
   const raw = (who, path, body = {}) => worker.fetch(new Request("http://localhost" + path, { method: "POST", headers: { "oai-authenticated-user-email": who, "Content-Type": "application/json" }, body: JSON.stringify(body) }), env);
   const get = async (who, path) => { const r = await worker.fetch(new Request("http://localhost" + path, { headers: { "oai-authenticated-user-email": who } }), env); return r; };
