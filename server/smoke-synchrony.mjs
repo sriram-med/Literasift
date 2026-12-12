@@ -6,6 +6,14 @@ import { synchronyTools } from "./synchrony-tools.mjs";
 const { DOCX_TEXT_FN, DOCLING_TEXT_FN, CITATION_MATCH_FN } = synchronyTools(process.env, stderr => console.error(stderr));
 const encode = new TextEncoder();
 const fixture = "Synthetic LiteraSift conversion check";
+async function checkPdf() {
+  const pdf = await worker.buildPdf(fixture, "Generated on the VPS for a conversion check.", []);
+  assert.ok((await DOCLING_TEXT_FN(Buffer.from(pdf))).includes(fixture));
+  console.log("Docling PDF conversion passed");
+}
+if (process.argv.includes("--pdf-only")) {
+  await checkPdf();
+} else {
 const docx = worker.zipFiles([
   ["[Content_Types].xml", '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'],
   ["_rels/.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>'],
@@ -28,6 +36,5 @@ const xml = await entrez("efetch", { ...params, id, retmode: "xml" }, 20_000);
 assert.ok(xml.includes("<PubmedArticle>") && xml.includes(">" + id + "</PMID>"));
 console.log("PubMed search, summary and XML fetch passed for PMID " + id);
 
-const pdf = await worker.buildPdf(fixture, "Generated on the VPS for a conversion check.", []);
-assert.ok((await DOCLING_TEXT_FN(Buffer.from(pdf))).includes(fixture));
-console.log("Docling PDF conversion passed");
+await checkPdf();
+}
