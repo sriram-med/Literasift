@@ -1398,3 +1398,9 @@ The Calcium alert lists 200 of 469 articles and is 3.5 MB; uploaded from a phone
 - The SQLite version history stores only the collections that changed in each save (byte-for-byte rebuild); the newest 2,000 versions are kept; older full copies are converted a few per save.
 - Settings → Backups → State versions: the last 20 saves and which collections each changed. Server commands: store-admin.mjs diff, compact-history, expand-history (see RUNBOOK).
 - PADER: an AI-drafted case narrative may only contain numbers from the case facts it was given.
+
+## Enterprise release E4 (December 2026)
+- Insights tab: time to onset, temporal relationship, route of administration (E2B codes), product combinations, drug × event and drug pairs, for articles or cases; click any bar or cell to filter; CSV of the list.
+- All Assignments and My Queue: route, time-to-onset and product filters, quick chips (Overdue, Unassigned, QC returned, Likely cases, IME), and route/onset/combination chips on each card.
+- Case workspace: Clinical context card (timeline per suspect drug and event with evidence, routes, roles) and the label interaction check on fixed-dose components.
+- Flag: clinical_insights (on by default).

@@ -197,11 +197,49 @@ Moving individual read paths to SQL queries is left for later releases, one at a
 - The application still reads the state as one document; SQL read paths come later.
 - Rollback to a version stays an administrator command, with no button in the app.
 
-## 7. Roadmap
+## 7. Release E4: clinical context and the Insights dashboard
+
+Asked for: easy filtering by temporal relationship, route of administration and product combinations or drug-drug interactions, applied to every workflow, with new interactive dashboards.
+
+**Accuracy rules:**
+- The extraction is deterministic. Each value cites the passage it was read from.
+- Timing is reported as support for or against a relationship, never as causality.
+- An unclear text gives "not known", never a guess.
+
+| Item | Detail |
+|---|---|
+| Route of administration | 31 ICH E2B(R2) route terms with their codes, most specific first: IV bolus before IV not otherwise specified. Plain IV, IM and SC match in capitals only, so "him" or "disc" never count. Body-site uses ("oral ulcers") are not routes. A tablet or capsule counts as oral only when no other route is named ("vaginal tablets" is vaginal). For articles, only sentences that name the watched molecule are read. |
+| Temporal relationship | Per suspect drug and event: time to onset from dates, therapy days or a reported time to onset. Coarse dates are handled: a month-only start against a day in that month is "order uncertain". Categories: during treatment, after start (stop date not recorded), after stop (with the gap), before exposure, uncertain, insufficient data. Support text: Against / Strong / Supportive / Compatible / Cannot be judged, from timing plus dechallenge and rechallenge. |
+| Article time to onset | When the case-facts extractor finds none, the drug sentence and the one after it are read. A match needs an onset verb ("after 2 days the patient developed", "appeared 3 weeks after starting"). It is ignored when measured from admission, surgery, stopping the drug and similar. |
+| Combinations and interactions | Fixed-dose products are split into components (`/`, `+`, "and"). Each case is classed: interaction reported, co-suspect drugs, fixed-dose combination, with co-medication, single drug. The case workspace label check (openFDA) now checks components, so amoxicillin/clavulanic acid is checked as two ingredients. |
+| Insights (new tab) | Articles in screening or cases. Filter row: search, client, molecule, route, timing, time to onset, combination, status, overdue. Six KPI tiles. Charts: time-to-onset histogram, temporal relationship, route, combinations, drug × event heatmap, drug pairs, by client, by status. Every bar and heatmap cell is a filter. Below the charts is the matching list with an Open button for each item and a CSV download. Visibility follows the normal rules: a screener sees only their own work. |
+| Queue (All Assignments, My Queue) | New filters for route, time to onset and products. Quick chips with counts: Overdue, Unassigned, QC returned, Likely cases first, IME. Each card shows its route, onset and combination. |
+| Case workspace | New Clinical context card: a timeline for each suspect drug and event with the evidence passages, routes with E2B codes, product roles, and the label interaction check on the components. |
+| Flag | `clinical_insights` (Settings → feature flags, on by default). When off, the tab, card and chips are hidden and both endpoints return 403. |
+
+**Changed files:**
+- `worker/modules/clinical-context.js` (new)
+- `worker/modules/insights.js` (new)
+- `worker/modules/flags.js`
+- `worker/index.js`: `/api/insights` and `/api/case-clinical`; article clinical context and backfill; Insights tab; queue filters and chips; case card
+- `test/enterprise-e4.test.mjs` (new, 11 tests)
+- `docs/ENTERPRISE_ASSESSMENT.md`
+- `docs/WORKBENCH.md`
+
+**Migration:** automatic. New detections store the context, and housekeeping fills in up to 500 existing articles per run (`clinicalV`). There is no schema change and no manual step.
+
+**Known limitations:**
+- Article-level values come from the title and abstract (and the case facts), so they are proposals to confirm.
+- Interaction checking is label text from openFDA, on cases only; it is not a pharmacology database.
+- Only routes that are stated are found. Products named only by brand are not linked to their ingredients here.
+- "Redesign the whole interface" is delivered for the screening queue, the case workspace and the new Insights tab. Other screens keep their current layout.
+
+## 8. Roadmap
 
 - **E2 (done):** surveillance completeness and indexing-delay report.
 - **E3 (done):** compact, traceable version history and concurrency tests. Moving individual read paths (runs, audit) to SQL queries follows one at a time.
-- **E4:**
+- **E4 (done):** clinical context (route, timing, combinations) across queue, case workspace and the Insights dashboard.
+- **E4b:**
   - Formal adjudication task: a third reviewer and field-level resolution recorded in the audit.
   - Signal assessment record and RMP concern mapping.
 - **E5:**
