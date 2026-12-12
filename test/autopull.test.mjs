@@ -326,7 +326,7 @@ test("a start date in the future is accepted, and nothing is pulled before it", 
 test("the automatic pull goes by publication date, and the daily late-arrival sweep picks up an article indexed after its publication day", async () => {
   const { makeEnv: mk, MANAGER: M, fakeNcbi: fk, withFetch: wf } = await import("./helpers.mjs");
   const ago = n => new Date(Date.now() + 5.5 * 3600000 - n * 864e5).toISOString().slice(0, 10);
-  const t = await mk({ watches: [{ portfolio: "P", molecule: "aspirin", query: "((aspirin))", names: [] }] });
+  const t = await mk({ settings: { qcPotentialIcsr: true, countDefault: "publication", pullWeek: "off" }, watches: [{ portfolio: "P", molecule: "aspirin", query: "((aspirin))", names: [] }] });   // a daily pull: this test is about single days
   // day 1: PubMed has one article published yesterday
   const recs = [{ pmid: "81", date: ago(1) }], ncbi = fk(recs);
   await wf(ncbi.handler, () => t.call(M, "/api/scheduled", { force: true }));

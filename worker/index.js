@@ -189,6 +189,21 @@ function workItems(state, viewer) {
   }
   return out.sort((a, b) => b.priority.score - a.priority.score || String(a.due).localeCompare(String(b.due)));
 }
+// The items behind a number on a workflow dashboard: the same open work the dashboard counts, narrowed by what was clicked
+// (a number, a client, a molecule, a person or a day). Read-only; at most 300 items, most urgent first.
+const DB_METRICS = { open:"Open", overdue:"Overdue", dueToday:"Due today", thisWeek:"Next 5 days", high:"High priority", unassigned:"Unassigned", serious:"Serious", icsr:"Likely case reports", returned:"Sent back by QC" };
+function dashboardItems(state, viewer, opts = {}) {
+  const wf = ["screening", "qc", "medical"].includes(opts.workflow) ? opts.workflow : "screening", metric = opts.metric in DB_METRICS ? opts.metric : "open";
+  const person = String(opts.person || ""), client = String(opts.client || ""), molecule = String(opts.molecule || ""), owner = opts.owner === undefined || opts.owner === null ? null : String(opts.owner), due = /^\d{4}-\d{2}-\d{2}$/.test(String(opts.due || "")) ? String(opts.due) : "";
+  const text = String(opts.text || "").trim().toLowerCase().slice(0, 100);
+  const keep = i => i.workflow === wf && (!person || i.owner === person) && (!client || (client === "none" ? !i.client : i.client === client)) && (!molecule || (i.molecule || i.portfolio) === molecule)
+    && (owner === null || i.owner === owner) && (!due || (due === day() ? i.due <= due : i.due === due))
+    && (metric === "open" || metric === "overdue" && i.overdue || metric === "dueToday" && !i.overdue && i.daysLeft <= 0 || metric === "thisWeek" && !i.overdue && i.daysLeft > 0 && i.daysLeft <= 5
+      || metric === "high" && i.priority.level === "high" || metric === "unassigned" && !i.owner || ["serious", "icsr", "returned"].includes(metric) && (i.flags || []).includes(metric))
+    && (!text || [i.ref, i.title, i.molecule, i.clientName, i.pmid].some(v => String(v || "").toLowerCase().includes(text)));
+  const items = workItems(state, viewer).filter(keep);
+  return { workflow:wf, metric, metricLabel:DB_METRICS[metric], total:items.length, items:items.slice(0, 300) };
+}
 // What the numbers on a dashboard mean: open work, what is due when, who holds it, and what was finished lately, for one workflow and optionally one person.
 // ---- Requests for a full text or a translation, raised from any of the three workflows (screening, QC, medical review) and counted on each dashboard. ----
 const DOC_KIND = { fulltext:"Full text", translation:"Translation" };
@@ -542,7 +557,7 @@ function summarizeRun(run) {
   const unresolved = ws.filter(w => !["reconciled", "zero_results"].includes(w.state));
   run.gaps = unresolved.map(w => ({ from:w.from, to:w.to, state:w.state, expected:w.expected ?? null, retrieved:w.retrieved ?? 0, error:w.error || "", missing:(w.missing || []).slice(0, 50) }));
   run.expected = ws.reduce((n, w) => n + (w.expected || 0), 0); run.retrieved = uniq(run.ids || []).length; run.unavailable = uniq(ws.flatMap(w => w.state === "reconciled" ? (w.unavailable || []) : []));
-  run.coverage = count("pending") || count("running") ? "running" : count("failed") === ws.length ? "failed" : unresolved.length ? "partial" : count("zero_results") === ws.length ? "zero_results" : "reconciled";
+  run.coverage = count("pending") || count("running") ? "running" : count("failed") === ws.length ? "failed" : (unresolved.length || !replayWindowPlanCovers(run)) ? "partial" : count("zero_results") === ws.length ? "zero_results" : "reconciled";
   run.status = run.coverage === "running" ? "Running" : run.coverage === "failed" && !(run.ids || []).length ? "Failed" : "Imported";
   run.count = (run.ids || []).length;
   return run;
@@ -722,27 +737,77 @@ const isLinked = (state, run, id) => state.assignments.some(a => a.pmid === id &
 // The reconciliation of a run, PMID by PMID: the set PubMed returns for the run's exact term (or, above 10,000, the union of its window searches), the set stored
 // on the run, the subset with a stored citation, the subset linked to the molecule, and the missing, unexpected and unavailable sets. Missing PMIDs are fetched and
 // linked; the sets are kept in storage (runs/<id>/recon.json) and their sizes on the run.
+// A count is not proof of completeness unless every returned identifier is valid and unique.
+function verifiedPmidSet(result) {
+  if (!result || !Array.isArray(result.idlist) || !/^\d+$/.test(String(result.count ?? ""))) return null;
+  const count = Number(result.count), ids = result.idlist.map(String);
+  if (!Number.isSafeInteger(count) || count < 0 || ids.length !== count || ids.some(id => !/^[1-9]\d*$/.test(id)) || new Set(ids).size !== ids.length) return null;
+  return ids;
+}
+
+// The saved window plan must actually span the requested dates, including both endpoints.
+function replayWindowPlanCovers(run) {
+  const dayNumber = value => {
+    if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return NaN;
+    const ms = Date.parse(value + "T00:00:00Z");
+    return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === value ? ms / 864e5 : NaN;
+  };
+  const from = dayNumber(run.from), to = dayNumber(run.to), windows = Array.isArray(run.windows) ? run.windows : [];
+  if (!Number.isFinite(from) || !Number.isFinite(to) || from > to || !windows.length) return false;
+  const ranges = windows.map(w => [dayNumber(w?.from), dayNumber(w?.to)]);
+  if (ranges.some(([a, b]) => !Number.isFinite(a) || !Number.isFinite(b) || a < from || b > to || a > b)) return false;
+  ranges.sort((a, b) => a[0] - b[0]);
+  let reached = from - 1;
+  for (const [a, b] of ranges) {
+    if (a > reached + 1) return false;
+    reached = Math.max(reached, b);
+  }
+  return reached === to;
+}
+
+// Re-query the saved exact terms, with a bounded request budget. Never call a cached union an independent check.
+async function independentPullSet(run, term, total, search, maxWindows = 24) {
+  const warnings = [];
+  if (term && (total == null || total <= 9999)) {
+    try { const ids = verifiedPmidSet(await search(term)); if (ids) return { ids, source:"PubMed search of the run's exact term", independent:true, warnings }; }
+    catch { warnings.push("Exact-term replay failed."); }
+  }
+  const windows = Array.isArray(run.windows) ? run.windows : [];
+  if (!replayWindowPlanCovers(run)) warnings.push("Saved windows do not cover the full requested date range.");
+  else if (windows.length <= maxWindows && windows.every(w => typeof w.term === "string" && w.term.trim())) {
+    const all = new Set(); let complete = true;
+    for (const w of windows) {
+      try { const ids = verifiedPmidSet(await search(w.term)); if (!ids) { complete = false; break; } for (const id of ids) all.add(id); }
+      catch { complete = false; break; }
+    }
+    if (complete) return { ids:[...all], source:"PubMed independent replay of saved window terms", independent:true, warnings };
+    warnings.push("At least one saved window could not be independently verified.");
+  } else warnings.push("Saved-window replay unavailable or exceeds the request budget.");
+  return { ids:uniq(windows.flatMap(w => w?.pmids || []).map(String)).filter(id => /^[1-9]\d*$/.test(id)), source:"union of the window searches (cached; not independently verified)", independent:false, warnings };
+}
 async function reconcileRun(env, runId, { term, total = null, fill = true } = {}) {
   let st = (await load(env)).state, run = st.runs.find(x => x.id === runId); if (!run) return null;
   term ||= run.snapshot?.term || "";
-  let expected = null, source = "";
-  if (term && total != null && total <= 10000) {
-    const { esearchresult: r } = await withRetry(env, () => pubmed(env, "esearch", { term, retmode:"json", retmax:String(Math.max(1, total)) }));
-    const listed = uniq(r?.idlist || []); if (Number(r?.count) <= listed.length) { expected = listed; source = "PubMed search of the run's exact term"; }
-  }
-  if (!expected) { expected = uniq((run.windows || []).flatMap(w => w.pmids || [])); source = total != null && total > 10000 ? "union of the window searches (more than 10,000: PubMed returns at most 10,000 per search)" : "union of the window searches"; }
+  const proof = await independentPullSet(run, term, total, async q => {
+    const { esearchresult:r } = await withRetry(env, () => pubmed(env, "esearch", { term:q, retmode:"json", retmax:"9999" }), { tries:3 });
+    return r;
+  });
+  const expected = proof.ids, source = proof.source;
   let filled = 0;
-  const gapOf = () => { const have = new Set([...(run.ids || []), ...(run.unavailable || [])]); return expected.filter(id => !have.has(id)); };
+  const gapOf = () => { const have = new Set([...(run.ids || []).filter(id => st.articles[id]), ...(run.unavailable || [])]); return expected.filter(id => !have.has(id)); };
   if (fill && gapOf().length) { const done = await storeAndLink(env, runId, gapOf(), term); filled = done.stored.length; }
   // links of PMIDs already stored are repaired too
   await write(env, data => { const r2 = data.runs.find(x => x.id === runId); if (r2) linkRun(data, r2); });
   st = (await load(env)).state; run = st.runs.find(x => x.id === runId);
   const stored = uniq(run.ids || []), exp = new Set(expected), unavailable = uniq(run.unavailable || []), withCitation = stored.filter(id => st.articles[id]);
-  const linked = withCitation.filter(id => isLinked(st, run, id)), missing = expected.filter(id => !stored.includes(id) && !unavailable.includes(id)), unexpected = source.startsWith("PubMed") ? stored.filter(id => !exp.has(id)) : [];
-  const sets = { runId, term, expectedSource:source, expected, stored, withCitation, linked, missing, unexpected, unavailable, checkedAt:new Date().toISOString() };
+  const linked = withCitation.filter(id => isLinked(st, run, id)), missing = expected.filter(id => !withCitation.includes(id) && !unavailable.includes(id)), unexpected = proof.independent ? stored.filter(id => !exp.has(id)) : [];
+  const sets = { runId, term, expectedSource:source, independent:proof.independent, warnings:proof.warnings, unlinked:withCitation.filter(id => !linked.includes(id)), expected, stored, withCitation, linked, missing, unexpected, unavailable, checkedAt:new Date().toISOString() };
   await env.BUCKET.put("runs/" + runId + "/recon.json", JSON.stringify(sets), { httpMetadata:{ contentType:"application/json" } }).catch(() => {});
-  const counts = { expected:expected.length, stored:stored.length, withCitation:withCitation.length, linked:linked.length, missing:missing.length, unexpected:unexpected.length, unavailable:unavailable.length, filled, expectedSource:source, checkedAt:sets.checkedAt };
-  await write(env, data => { const r2 = data.runs.find(x => x.id === runId); if (r2) r2.recon = counts; });
+  const counts = { expected:expected.length, stored:stored.length, withCitation:withCitation.length, linked:linked.length, missing:missing.length, unexpected:unexpected.length, unavailable:unavailable.length, unlinked:sets.unlinked.length, independent:proof.independent, warnings:proof.warnings, filled, expectedSource:source, checkedAt:sets.checkedAt };
+  await write(env, data => { const r2 = data.runs.find(x => x.id === runId); if (r2) {
+    r2.recon = counts;
+    if (!replayWindowPlanCovers(r2) && ["reconciled", "zero_results"].includes(r2.coverage)) r2.coverage = "partial";
+  } });
   return { ...counts, sets };
 }
 async function verifyIds(env, runId, term, total) {
@@ -5506,6 +5571,497 @@ function buildAuthorTopicQuery(authors, topics) {
   if (t.length) groups.push("(" + t.map(x => tag(x, "Title/Abstract")).join(" OR ") + ")");
   return groups.join(" AND ");
 }
+// ---- Search & Pull toolkit. Deterministic helpers to check, build and plan PubMed searches and to read what was pulled.
+// Nothing here changes a saved search, a pull or an article: every tool reads, computes and answers. Live tools only ask PubMed for counts and PMIDs.
+// Each tool is one entry of SP_TOOLS: its group, label, help, input fields and run(input, ctx). ctx = { state, viewer, manager, env }.
+const SP_SMART_QUOTES = /[“”„‟″]/g, SP_SMART_SINGLE = /[‘’‚‛]/g;
+// PubMed's field tags (long and short forms), lower case. ":noexp" and proximity (":~N") suffixes are read off before the check.
+const SP_TAGS = new Set(["ad", "affiliation", "all", "all fields", "aid", "article identifier", "au", "author", "auid", "author identifier", "book", "cois", "conflict of interest statements", "cn", "corporate author",
+  "crdt", "create date", "date - create", "dcom", "date - completion", "completion date", "dp", "date - publication", "publication date", "pdat", "ec/rn number", "rn", "ed", "editor", "edat", "date - entry", "entry date",
+  "fau", "full author name", "filter", "sb", "subset", "fir", "full investigator name", "gr", "grant number", "ir", "investigator", "ip", "issue", "is", "isbn", "jour", "journal", "ta", "la", "lang", "language",
+  "lastau", "last author", "1au", "first author", "lid", "location id", "lr", "date - modification", "mhda", "date - mesh", "majr", "mesh major topic", "mh", "mesh", "mesh terms", "mesh subheading", "sh", "subheading",
+  "nm", "supplementary concept", "ot", "other term", "own", "owner", "pg", "page number", "pa", "pharmacological action", "ps", "personal name as subject", "pmid", "uid", "pt", "publication type", "pl",
+  "place of publication", "pubn", "publisher", "si", "secondary source id", "tiab", "title/abstract", "ti", "title", "tt", "transliterated title", "tw", "text word", "text words", "vi", "volume", "epdt", "ppdt",
+  "date - electronic publication", "date - print publication", "pmc", "pmcid", "doi", "nlm unique id", "jid", "mesh terms:noexp", "word", "pubmed pmc local"]);
+const SP_DATE_TAGS = new Set(["dp", "pdat", "crdt", "edat", "mhda", "dcom", "lr", "epdt", "ppdt", "date - publication", "publication date", "date - create", "create date", "date - entry", "entry date", "date - mesh", "date - completion", "completion date", "date - modification"]);
+const spErr = message => Object.assign(new Error(message), { spUser:true });
+const spTagKey = f => String(f || "").toLowerCase().replace(/:(noexp|~\d+)$/, "").replace(/\s+/g, " ").trim();
+function spEdit(a, b) { const m = a.length, n = b.length, d = Array.from({ length:m + 1 }, (_, i) => [i, ...Array(n).fill(0)]); for (let j = 1; j <= n; j++) d[0][j] = j;
+  for (let i = 1; i <= m; i++) for (let j = 1; j <= n; j++) { d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)); if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1); } return d[m][n]; }
+const spNearestTag = f => { let best = "", score = 4; for (const t of SP_TAGS) { const s = spEdit(spTagKey(f), t); if (s < score) { score = s; best = t; } } return best; };
+// Tokens of a PubMed expression: parentheses, operators (AND, OR, NOT, in any case) and terms with their field tag, quotes and date ranges.
+function spTokens(q) {
+  const s = String(q || ""), out = []; let i = 0;
+  while (i < s.length) {
+    const c = s[i];
+    if (/\s/.test(c)) { i++; continue; }
+    if (c === "(" || c === ")") { out.push({ t:c === "(" ? "lp" : "rp", v:c, at:i }); i++; continue; }
+    const start = i; let text = "", quoted = false, openQuote = false, openTag = false, field = "", range = false;
+    const readWord = () => { const a = i; while (i < s.length && !/[\s()"“”„‟\[]/.test(s[i])) i++; return s.slice(a, i); };
+    const readQuoted = () => { const rest = s.slice(i + 1), close = rest.search(/["“”„‟]/); if (close < 0) { openQuote = true; i = s.length; return rest; } i += close + 2; return rest.slice(0, close); };
+    const readTag = () => { const e = s.indexOf("]", i); if (e < 0) { openTag = true; const f = s.slice(i + 1); i = s.length; return f; } const f = s.slice(i + 1, e); i = e + 1; return f; };
+    if (/["“”„‟]/.test(c)) { quoted = true; text = readQuoted(); } else text = readWord();
+    if (s[i] === "[") { field = readTag(); if (s[i] === ":" && /[\w"]/.test(s[i + 1] || "")) { i++; range = true; if (/["“”]/.test(s[i])) readQuoted(); else readWord(); if (s[i] === "[") readTag(); } }
+    const raw = s.slice(start, i);
+    if (!quoted && !field && /^(and|or|not)$/i.test(text)) { out.push({ t:"op", v:text.toUpperCase(), lower:text !== text.toUpperCase(), at:start }); continue; }
+    if (!text && !field && !quoted) { out.push({ t:"term", v:s[i], raw:s[i], field:"", at:i }); i++; continue; }
+    out.push({ t:"term", v:text, raw, field, quoted, range, openQuote, openTag, at:start });
+  }
+  return out;
+}
+const spRaw = t => t.t === "term" ? String(t.raw).replace(SP_SMART_QUOTES, '"').replace(SP_SMART_SINGLE, "'") : t.v;
+// The expression written back from tokens: operators in capitals, straight quotes, one space between parts. mapTerm may replace a term's text.
+function spJoin(tokens, mapTerm) {
+  let out = "", prev = null;
+  for (const t of tokens) { const v = t.t === "term" && mapTerm ? mapTerm(t) : spRaw(t); if (out && prev?.t !== "lp" && t.t !== "rp") out += " "; out += v; prev = t; }
+  return out;
+}
+// Parentheses as groups: for every "(" the index of its ")" (or -1 when unclosed).
+function spGroups(tokens) { const stack = [], pair = new Map(); tokens.forEach((t, i) => { if (t.t === "lp") stack.push(i); else if (t.t === "rp" && stack.length) pair.set(stack.pop(), i); }); stack.forEach(i => pair.set(i, -1)); return pair; }
+const spQuote = s => { const x = String(s || "").replace(/["“”]/g, "").replace(/\s+/g, " ").trim(); return /[\s\-\/&+',;:.()]/.test(x) ? '"' + x + '"' : x; };
+const spList = v => uniq((Array.isArray(v) ? v : String(v || "").split(/[\n;,]/)).map(x => String(x).replace(/\s+/g, " ").trim()).filter(Boolean)).slice(0, 200);
+const spUniqCi = list => { const seen = new Set(); return list.filter(x => { const k = x.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; }); };
+const spQueryIn = (input, required = true) => { const q = String(input?.query || "").trim(); if (required && !q) throw spErr("Type a PubMed query."); if (q.length > 8000) throw spErr("The query is longer than 8,000 characters."); return q; };
+
+// ---- Batch 1: the query checks. Each rule reads the tokens and reports findings with a level (error, warning, info) and where it is.
+const SP_RULES = [
+  ["parens", "Parentheses balance", toks => { const f = []; let depth = 0; for (const t of toks) { if (t.t === "lp") depth++; else if (t.t === "rp") { if (!depth) f.push(["error", 'A ")" closes a group that was never opened.', t.at]); else depth--; } }
+    if (depth) f.push(["error", depth + ' "(" ' + (depth === 1 ? "is" : "are") + " never closed.", null]); return f; }],
+  ["quotes", "Quotes and field brackets close", toks => toks.filter(t => t.openQuote || t.openTag).map(t => ["error", t.openQuote ? "A quote opened before " + JSON.stringify(t.v.slice(0, 30)) + " is never closed." : "The field tag [" + t.field.slice(0, 20) + " is missing its ].", t.at])],
+  ["lowercase", "Operators in capitals", toks => toks.filter(t => t.t === "op" && t.lower).map(t => ["warning", 'Write "' + t.v + '" in capitals: PubMed reads Boolean operators reliably only as AND, OR and NOT.', t.at])],
+  ["tags", "Known field tags", toks => toks.filter(t => t.t === "term" && t.field && !t.openTag && !SP_TAGS.has(spTagKey(t.field))).map(t => { const near = spNearestTag(t.field); return ["warning", "[" + t.field + "] is not a PubMed field tag" + (near ? '; did you mean [' + near + "]?" : "."), t.at]; })],
+  ["wildcard", "Wildcards have a long enough stem", toks => toks.filter(t => t.t === "term" && /\*/.test(t.v)).flatMap(t => { const stem = t.v.split("*")[0].trim().split(/\s+/).pop() || ""; return stem.length < 4 ? [["warning", '"' + t.v + '": PubMed needs at least four letters before *; a shorter stem is searched without truncation or fails.', t.at]] : []; })],
+  ["operators", "Operators have something on both sides", toks => { const f = [];
+    toks.forEach((t, i) => { if (t.t !== "op") return; const a = toks[i - 1], b = toks[i + 1];
+      if (!a || a.t === "lp") { if (t.v !== "NOT") f.push(["error", t.v + " has nothing before it.", t.at]); }
+      else if (a.t === "op") f.push(["error", a.v + " " + t.v + ": two operators in a row.", t.at]);
+      if (!b || b.t === "rp") f.push(["error", t.v + " has nothing after it.", t.at]); });
+    toks.forEach((t, i) => { if (t.t === "lp" && toks[i + 1]?.t === "rp") f.push(["error", "Empty parentheses ().", t.at]); }); return f; }],
+  ["implicit", "Groups are joined by an operator", toks => { const f = []; toks.forEach((t, i) => { const a = toks[i - 1]; if (!a) return;
+    if ((a.t === "rp" && (t.t === "term" || t.t === "lp")) || (a.t === "term" && t.t === "lp")) f.push(["info", "No operator before this group: PubMed joins the two sides with AND.", t.at]); }); return f; }],
+  ["smartquotes", "Straight quotes", (toks, q) => /[\u2018-\u201f\u2033]/.test(q) ? [["warning", "Curly quotes (pasted from Word or e-mail): use straight quotes. Normalise fixes them.", null]] : []],
+  ["precedence", "AND and OR are not mixed without parentheses", toks => { const f = [], stack = [{ ops:new Set(), at:0 }];
+    for (const t of toks) { if (t.t === "lp") stack.push({ ops:new Set(), at:t.at }); else if (t.t === "rp") { const g = stack.pop(); if (!stack.length) stack.push({ ops:new Set(), at:0 }); check(g); } else if (t.t === "op") stack[stack.length - 1].ops.add(t.v === "NOT" ? "AND" : t.v); }
+    stack.forEach(check); return f;
+    function check(g) { if (g && g.ops.has("AND") && g.ops.has("OR") && !g.done) { g.done = true; f.push(["warning", "AND and OR are mixed in one group. PubMed reads them left to right, so add parentheses to say which goes first.", g.at]); } } }],
+  ["dates", "No dates inside the search", toks => toks.filter(t => t.t === "term" && (SP_DATE_TAGS.has(spTagKey(t.field)) || t.range)).slice(0, 1).map(t => ["info", "The search has a date ([" + t.field + "]). Every pull adds its own dates, so this narrows each pull further.", t.at])],
+  ["short", "No very short loose words", toks => toks.filter(t => t.t === "term" && !t.field && !t.quoted && (t.v.length <= 2 || /^\d+$/.test(t.v))).map(t => ["warning", '"' + t.v + '" on its own matches many unrelated articles. Quote it with the words it belongs to, or give it a field.', t.at])],
+  ["duplicates", "No repeated terms", toks => { const seen = new Map(), f = []; for (const t of toks) { if (t.t !== "term") continue; const k = t.v.toLowerCase() + "|" + spTagKey(t.field); if (seen.has(k)) { if (seen.get(k) === 1) f.push(["info", '"' + t.v + '"' + (t.field ? "[" + t.field + "]" : "") + " appears more than once.", t.at]); seen.set(k, 2); } else seen.set(k, 1); } return f; }],
+  ["notfirst", "NOT has something to exclude from", toks => toks.filter((t, i) => t.t === "op" && t.v === "NOT" && (!toks[i - 1] || toks[i - 1].t === "lp")).map(t => ["error", "NOT at the start of a group excludes from nothing. Put the search first: (drug) NOT review[pt].", t.at])],
+  ["special", "Names with symbols are quoted", toks => toks.filter(t => t.t === "term" && !t.quoted && !t.range && /[A-Za-z]/.test(t.v) && /[-\/&+']/.test(t.v)).map(t => ["info", 'Quote "' + t.v + '" so PubMed searches it as written; unquoted, it may split it into separate words.', t.at])]
+];
+function spCheck(q) {
+  const toks = spTokens(q), findings = [];
+  for (const [id, label, fn] of SP_RULES) for (const [level, message, at] of fn(toks, q)) findings.push({ rule:id, label, level, message, at });
+  const order = { error:0, warning:1, info:2 }; findings.sort((a, b) => order[a.level] - order[b.level] || (a.at ?? -1) - (b.at ?? -1));
+  const n = l => findings.filter(f => f.level === l).length;
+  return { ok:!n("error"), errors:n("error"), warnings:n("warning"), infos:n("info"), findings, tokens:toks };
+}
+
+// ---- Batch 2: reading and building queries.
+function spFormat(q) {
+  const toks = spTokens(q), lines = []; let depth = 0, op = "";
+  const pad = () => "  ".repeat(Math.max(0, depth));
+  for (const t of toks) {
+    if (t.t === "op") { op = t.v + " "; continue; }
+    if (t.t === "lp") { lines.push(pad() + op + "("); op = ""; depth++; continue; }
+    if (t.t === "rp") { depth--; lines.push(pad() + ")"); continue; }
+    lines.push(pad() + op + spRaw(t)); op = "";
+  }
+  return lines.join("\n");
+}
+const spNormalize = q => spJoin(spTokens(q));
+const spCanonField = f => { const k = spTagKey(f); const map = { "title/abstract":"tiab", "mesh terms":"mh", mesh:"mh", "publication type":"pt", "all fields":"all", "text word":"tw", "author":"au", "journal":"ta", "language":"la", "lang":"la", "affiliation":"ad", "subheading":"sh", "mesh major topic":"majr", "title":"ti", "publication date":"dp", "date - publication":"dp", "create date":"crdt", "date - create":"crdt", "supplementary concept":"nm" }; return map[k] || k; };
+function spTermRows(q) {
+  const counts = new Map();
+  for (const t of spTokens(q)) if (t.t === "term") { const k = t.v.toLowerCase() + "|" + spCanonField(t.field); const x = counts.get(k) || { term:t.v, field:t.field ? spCanonField(t.field) : "", quoted:!!t.quoted, wildcard:/\*/.test(t.v), n:0 }; x.n++; counts.set(k, x); }
+  return [...counts.values()];
+}
+function spStats(q) {
+  const toks = spTokens(q), fields = {}; let depth = 0, maxDepth = 0;
+  for (const t of toks) { if (t.t === "lp") maxDepth = Math.max(maxDepth, ++depth); else if (t.t === "rp") depth--; else if (t.t === "term") { const f = t.field ? spCanonField(t.field) : "(no field: automatic mapping)"; fields[f] = (fields[f] || 0) + 1; } }
+  const ops = { AND:0, OR:0, NOT:0 }; toks.filter(t => t.t === "op").forEach(t => ops[t.v]++);
+  const terms = toks.filter(t => t.t === "term").length, score = terms + ops.AND + ops.OR + 2 * ops.NOT + 2 * maxDepth;
+  return { length:q.length, terms, ops, maxDepth, fields, score, level:score <= 10 ? "simple" : score <= 40 ? "moderate" : "complex" };
+}
+function spDiff(a, b) {
+  const key = r => r.term.toLowerCase() + "|" + r.field, A = new Map(spTermRows(a).map(r => [key(r), r])), B = new Map(spTermRows(b).map(r => [key(r), r]));
+  const added = [...B.keys()].filter(k => !A.has(k)).map(k => B.get(k)), removed = [...A.keys()].filter(k => !B.has(k)).map(k => A.get(k)), kept = [...A.keys()].filter(k => B.has(k)).length;
+  const sa = spStats(a), sb = spStats(b);
+  return { added, removed, kept, sameText:spNormalize(a) === spNormalize(b), opsChanged:["AND", "OR", "NOT"].filter(o => sa.ops[o] !== sb.ops[o]).map(o => o + " " + sa.ops[o] + " → " + sb.ops[o]) };
+}
+const spUnfielded = t => t.t === "term" && !t.field && !t.range && t.v && !/^[()]$/.test(t.v);
+const spWithField = (q, field) => spJoin(spTokens(q), t => spUnfielded(t) ? (t.quoted ? '"' + t.v + '"' : t.v) + "[" + field + "]" : spRaw(t));
+const spWithMesh = q => spJoin(spTokens(q), t => spUnfielded(t) && !/\*/.test(t.v) ? "(" + spQuote(t.v) + "[tiab] OR " + spQuote(t.v) + "[mh])" : spRaw(t));
+const SP_FIELD_CHOICES = { tiab:"Title/Abstract [tiab]", ti:"Title [ti]", mh:"MeSH [mh]", tw:"Text word [tw]", all:"All fields [all]", none:"No field (automatic mapping)" };
+const spFielded = (term, field) => spQuote(term) + (field && field !== "none" ? "[" + field + "]" : "");
+function spOrBlock(names, field = "tiab", variants = false) {
+  let list = spUniqCi(spList(names)); if (variants) list = spUniqCi(list.flatMap(n => [n, ...spellingVariants(n)]));
+  if (!list.length) return ""; return "(" + list.map(n => spFielded(n, field)).join(" OR ") + ")";
+}
+const SP_PUBTYPES = { "case reports":'"case reports"[pt]', letter:"letter[pt]", "clinical trial":'"clinical trial"[pt]', "randomized controlled trial":'"randomized controlled trial"[pt]', "observational study":'"observational study"[pt]',
+  review:"review[pt]", "systematic review":'"systematic review"[pt]', "meta-analysis":'"meta-analysis"[pt]', editorial:"editorial[pt]", comment:"comment[pt]", news:"news[pt]", "congress":"congress[pt]", preprint:"preprint[pt]", "published erratum":'"published erratum"[pt]', "retracted publication":'"retracted publication"[pt]' };
+const spWrap = (q, clause, op = "AND") => q ? "(" + q + ") " + op + " " + clause : clause;
+const SP_LANGS = ["english", "french", "german", "spanish", "italian", "portuguese", "chinese", "japanese", "russian", "dutch", "polish", "korean", "turkish", "arabic"];
+const SP_AGES = { newborn:'"infant, newborn"[mh]', infant:"infant[mh]", child:'(child[mh] OR "child, preschool"[mh])', adolescent:"adolescent[mh]", adult:'(adult[mh] OR "young adult"[mh])', "middle aged":'"middle aged"[mh]', aged:"aged[mh]", "80 and over":'"aged, 80 and over"[mh]' };
+const SP_HUMANS = "NOT (animals[mh] NOT humans[mh])";
+// PV special situations (GVP Module VI): each a block of MeSH and title/abstract words, to find articles that report one.
+const SP_SPECIAL = {
+  pregnancy:'(pregnancy[mh] OR pregnan*[tiab] OR "prenatal exposure delayed effects"[mh] OR "abnormalities, drug-induced"[mh] OR teratogen*[tiab])',
+  lactation:'(lactation[mh] OR "breast feeding"[mh] OR breastfe*[tiab] OR "breast milk"[tiab] OR lactat*[tiab])',
+  paediatric:'(child[mh] OR infant[mh] OR adolescent[mh] OR pediatric*[tiab] OR paediatric*[tiab] OR neonat*[tiab])',
+  elderly:'(aged[mh] OR elderly[tiab] OR "older adult*"[tiab] OR geriatric*[tiab])',
+  overdose:'("drug overdose"[mh] OR overdos*[tiab] OR poisoning[sh] OR intoxicat*[tiab])',
+  "medication error":'("medication errors"[mh] OR "medication error*"[tiab] OR "dosing error*"[tiab] OR "wrong drug"[tiab] OR "wrong dose"[tiab])',
+  "abuse and misuse":'("substance-related disorders"[mh] OR misuse[tiab] OR abuse[tiab] OR "drug misuse"[mh])',
+  "off-label use":'("off-label use"[mh] OR "off-label"[tiab] OR "off label"[tiab] OR unlicensed[tiab])',
+  "lack of efficacy":'("treatment failure"[mh] OR "lack of efficacy"[tiab] OR "drug resistance"[mh] OR ineffective*[tiab])',
+  "drug interaction":'("drug interactions"[mh] OR "drug interaction*"[tiab] OR "drug-drug interaction*"[tiab])',
+  "occupational exposure":'("occupational exposure"[mh] OR "occupational exposure"[tiab])',
+  "infectious agent transmission":'("drug contamination"[mh] OR "transmission of infectious agent*"[tiab] OR contaminat*[tiab])',
+  withdrawal:'("substance withdrawal syndrome"[mh] OR "withdrawal syndrome"[tiab] OR "withdrawal symptom*"[tiab])' };
+function spDateClause(from, to, basis = "crdt") {
+  if (!isDate(from) || !isDate(to) || from > to) throw spErr("Choose a start date on or before the end date.");
+  const d = x => x.replaceAll("-", "/"), r = tag => d(from) + "[" + tag + "]:" + d(to) + "[" + tag + "]";
+  if (basis === "any") return "((" + r("crdt") + ") OR (" + r("dp") + "))";
+  const tag = { crdt:"crdt", pdat:"dp", edat:"edat", mhda:"mhda" }[basis]; if (!tag) throw spErr("Unknown date basis.");
+  return "(" + r(tag) + ")";
+}
+const spPmids = (text, bare = true) => { const s = String(text || ""), out = [];
+  for (const m of s.matchAll(/(?:PMID[:\s#]*|pubmed\.ncbi\.nlm\.nih\.gov\/|ncbi\.nlm\.nih\.gov\/pubmed\/)(\d{1,9})/gi)) out.push([m.index, m[1]]);
+  if (bare) for (const m of s.matchAll(/(?<![\d./:-])(\d{6,9})(?![\d./-])/g)) out.push([m.index, m[1]]);
+  return uniq(out.sort((x, y) => x[0] - y[0]).map(x => String(Number(x[1])))).filter(x => x !== "0"); };
+const spIdQuery = ids => ids.length ? "(" + ids.map(id => id + "[uid]").join(" OR ") + ")" : "";
+// ---- What a person may see: the molecules of the clients they work on (all for a manager), and the articles they may open.
+const spWatches = ctx => { const mine = ctx.manager ? null : new Set(myPortfolios(ctx.state, ctx.viewer)); return (ctx.state.watches || []).filter(w => ctx.manager || mine.has(w.portfolio)); };
+const spWatchLabel = (state, w) => ((state.clients || []).find(c => c.id === w.client)?.name || w.portfolio) + " · " + (w.molecule || "(whole client)");
+function spWatch(ctx, id) { const w = spWatches(ctx).find(x => watchIdOf(x) === id); if (!w) throw spErr("Choose a molecule you work on."); return w; }
+const spRunsOf = (state, w) => (state.runs || []).filter(r => r.portfolio === w.portfolio && (r.molecule || "") === (w.molecule || ""));
+function spRows(ctx, { watch, client } = {}) {
+  const { state, viewer } = ctx, out = [];
+  for (const a of state.assignments || []) {
+    if (!mayAccess(state, viewer, a)) { const ro = rolesIn(state, viewer.email, a.portfolio); if (!ro.has("qc") && !ro.has("medical_reviewer")) continue; }
+    const art = state.articles[a.pmid]; if (!art) continue;
+    const molecule = (a.molecules || [])[0] || "", cid = clientIdFor(state, a);
+    if (watch && (a.portfolio !== watch.portfolio || (watch.molecule && !(a.molecules || []).includes(watch.molecule)))) continue;
+    if (client && client !== "all" && (client === "none" ? cid : cid !== client)) continue;
+    out.push({ a, art, pmid:a.pmid, portfolio:a.portfolio, molecule, client:cid });
+  }
+  return out;
+}
+const spClientIs = (w, c) => !c || c === "all" || (c === "none" ? !w.client : w.client === c);
+const spScope = (ctx, input) => ({ watch:input.watch ? spWatch(ctx, input.watch) : null, client:input.client || "all" });
+const spTally = (items, keyOf, top = 50) => { const m = new Map(); for (const it of items) for (const k of [].concat(keyOf(it)).filter(x => x !== undefined && x !== null && x !== "")) m.set(k, (m.get(k) || 0) + 1);
+  return [...m.entries()].sort((a, b) => b[1] - a[1] || String(a[0]).localeCompare(String(b[0]))).slice(0, top); };
+const spUniqPmids = rows => { const seen = new Map(); for (const r of rows) if (!seen.has(r.pmid)) seen.set(r.pmid, r); return [...seen.values()]; };
+const spYear = art => (/\b(1[89]\d\d|20\d\d)\b/.exec(String(art.date || "")) || [])[1] || "";
+const spNum = (v, def, lo, hi) => { const n = Math.round(Number(v)); return Number.isFinite(n) && v !== "" && v !== undefined ? Math.min(hi, Math.max(lo, n)) : def; };
+const spDates = (input, maxDays = 3700) => { const from = input.from, to = input.to; if (!isDate(from) || !isDate(to) || from > to) throw spErr("Choose a start date on or before the end date.");
+  if (daysBetween(from, to) + 1 > maxDays) throw spErr("Choose at most " + maxDays + " days."); return { from, to }; };
+const daysBetween = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 864e5);
+const spMedian = list => { const s = list.slice().sort((a, b) => a - b); if (!s.length) return 0; const m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+const spRanges = days => { const out = []; for (const d of days) { const last = out[out.length - 1]; if (last && addDays(last.to, 1) === d) { last.to = d; last.days++; } else out.push({ from:d, to:d, days:1 }); } return out; };
+const spIsoWeek = d => { const t = new Date(d + "T00:00:00Z"), wd = (t.getUTCDay() + 6) % 7; t.setUTCDate(t.getUTCDate() - wd + 3); const y = t.getUTCFullYear(), first = new Date(Date.UTC(y, 0, 4)); return y + "-W" + String(1 + Math.round(((t - first) / 864e5 - 3 + ((first.getUTCDay() + 6) % 7)) / 7)).padStart(2, "0"); };
+const spMonday = d => addDays(d, 1 - weekdayOf(d));
+const spCsv = (head, rows) => [head, ...rows].map(r => r.map(csvCell).join(",")).join("\r\n") + "\r\n";
+
+// ---- Batch 3: planning pulls and checking their health.
+function spWindowPlan(from, to, days) { const out = []; let a = from; while (a <= to && out.length < 1000) { const b = [addDays(a, days - 1), to].sort()[0]; out.push({ from:a, to:b, days:daysBetween(a, b) + 1 }); a = addDays(b, 1); } return out; }
+function spRequests(count, windows, key) {
+  const perWindowSearch = windows.map(w => 1 + Math.max(0, Math.ceil((w.expected ?? 0) / 10000) - 1)).reduce((a, b) => a + b, 0) || windows.length;
+  const batches = Math.ceil(count / 200), requests = perWindowSearch + 2 * batches, rate = key ? 10 : 3;
+  return { requests, rate, seconds:Math.ceil(requests / rate) };
+}
+function spHealth(ctx) {
+  const { state } = ctx, now = day(), out = [];
+  for (const w of spWatches(ctx).filter(x => x.molecule)) {
+    const runs = spRunsOf(state, w).filter(r => (r.source || "PubMed") === "PubMed").sort((a, b) => String(b.time || "").localeCompare(String(a.time || "")));
+    out.push({ w, runs, last:runs.find(r => r.status === "Imported")?.time?.slice(0, 10) || w.lastRunAt?.slice?.(0, 10) || "", now });
+  }
+  return out;
+}
+
+// ---- Batch 6 helper: ask PubMed (counts and PMIDs only). Every call goes through the shared throttle and retries.
+async function spSearch(env, term, retmax = 0) {
+  const { esearchresult:r } = await withRetry(env, () => pubmed(env, "esearch", { term, retmode:"json", retmax:String(retmax) }));
+  const count = pubmedCount(r); if (count === null) throw spErr("PubMed did not return a count. Try again in a moment.");
+  return { count, ids:uniq(r?.idlist || []).map(String), translation:String(r?.querytranslation || ""), warnings:warnList(r) };
+}
+const spLive = async (ctx, term) => spSearch(ctx.env, term);
+const spMaybeDates = (q, input) => input.from || input.to ? (spDates(input), searchTerm(q, input.from, input.to, ["crdt", "pdat", "any"].includes(input.basis) ? input.basis : "crdt")) : q;
+// The top-level OR group of a query (or its first parenthesised OR group): its parts, so each can be counted on its own or left out.
+function spOrParts(q) {
+  const toks = spTokens(q), pair = spGroups(toks);
+  const partsIn = (a, b) => { const parts = []; let i = a, cur = [], ops = new Set();
+    while (i < b) { const t = toks[i]; if (t.t === "op") { ops.add(t.v); parts.push(cur); cur = []; i++; continue; } if (t.t === "lp") { const e = pair.get(i); if (e < 0) return null; cur.push(...toks.slice(i, e + 1)); i = e + 1; continue; } cur.push(t); i++; }
+    parts.push(cur); return ops.size === 1 && ops.has("OR") && parts.every(p => p.length) ? parts : null; };
+  const top = partsIn(0, toks.length); if (top && top.length > 1) return { parts:top.map(p => spJoin(p)), rebuild:keep => keep.join(" OR ") };
+  for (const [a, b] of pair) { if (b < 0) continue; const inner = partsIn(a + 1, b); if (inner && inner.length > 1) {
+    const before = spJoin(toks.slice(0, a)), after = spJoin(toks.slice(b + 1));
+    return { parts:inner.map(p => spJoin(p)), rebuild:keep => [before, "(" + keep.join(" OR ") + ")", after].filter(Boolean).join(" ").replace(/\(\s+/g, "(").replace(/\s+\)/g, ")") }; } }
+  return null;
+}
+// ---- The tools. Fields: name, label, type (text, textarea, date, number, select, check, watch, client), options, value.
+const SPF = {
+  query:{ name:"query", label:"PubMed query", type:"textarea" },
+  queryB:{ name:"queryB", label:"Second query", type:"textarea" },
+  from:{ name:"from", label:"From", type:"date" }, to:{ name:"to", label:"Through", type:"date" },
+  basis:{ name:"basis", label:"Count by", type:"select", options:{ crdt:"Date added to PubMed [crdt]", pdat:"Publication date [dp]", any:"Either date" } },
+  watch:{ name:"watch", label:"Molecule", type:"watch" }, watchAny:{ name:"watch", label:"Molecule (optional)", type:"watch", optional:true },
+  client:{ name:"client", label:"Client", type:"client" }, text:{ name:"text", label:"Text", type:"textarea" },
+  field:{ name:"field", label:"Field", type:"select", options:SP_FIELD_CHOICES, value:"tiab" }
+};
+const spTable = (headers, rows, extra = {}) => ({ table:{ headers, rows }, ...extra });
+const spAuditFile = async (ctx, id, detail) => audit(ctx.env, { by:ctx.viewer.email, action:"export", target:"Search toolkit: " + id, detail });
+const SP_TOOLS = [
+  // Batch 1: checks (features 1-15). One tool runs every rule; the rules are the features.
+  { id:"check", group:"check", label:"Check a query", features:SP_RULES.map(r => r[1]).concat(["Check summary and verdict"]), help:"Finds mistakes PubMed would not report: unbalanced parentheses, operators, field tags, short wildcards, mixed AND/OR and more.",
+    fields:[SPF.query], run:i => { const r = spCheck(spQueryIn(i)); return spTable(["Level", "Check", "Finding", "At character"], r.findings.map(f => [f.level, f.label, f.message, f.at === null || f.at === undefined ? "" : f.at + 1]),
+      { summary:(r.ok ? "No errors." : r.errors + " error" + (r.errors === 1 ? "" : "s") + ".") + " " + r.warnings + " warning" + (r.warnings === 1 ? "" : "s") + ", " + r.infos + " note" + (r.infos === 1 ? "" : "s") + ".", verdict:r.ok ? "ok" : "error", rules:SP_RULES.length }); } },
+  // Batch 2: reading and building (features 16-35).
+  { id:"format", group:"build", label:"Format a query", features:["Indented layout of a query"], help:"Lays the query out one part per line, indented by its parentheses, so its structure is easy to read.", fields:[SPF.query], run:i => ({ text:spFormat(spQueryIn(i)) }) },
+  { id:"normalize", group:"build", label:"Normalise a query", features:["One-line normal form (capital operators, straight quotes, single spaces)"], help:"Writes the query on one line with operators in capitals, straight quotes and single spaces. Ready to paste into PubMed or a saved search.", fields:[SPF.query], run:i => ({ query:spNormalize(spQueryIn(i)) }) },
+  { id:"terms", group:"build", label:"List the terms", features:["Term list with fields and repeats"], help:"Every term of the query with its field tag, whether it is quoted or truncated, and how often it appears.", fields:[SPF.query],
+    run:i => { const rows = spTermRows(spQueryIn(i)); return spTable(["Term", "Field", "Quoted", "Wildcard", "Times"], rows.map(r => [r.term, r.field || "(automatic mapping)", r.quoted ? "yes" : "", r.wildcard ? "yes" : "", r.n]), { summary:rows.length + " distinct term" + (rows.length === 1 ? "" : "s") + "." }); } },
+  { id:"stats", group:"build", label:"Measure a query", features:["Field use and complexity score"], help:"How many terms, operators and nesting levels the query has, which fields it uses, and a simple complexity score.", fields:[SPF.query],
+    run:i => { const s = spStats(spQueryIn(i)); return spTable(["Measure", "Value"], [["Characters", s.length], ["Terms", s.terms], ["AND", s.ops.AND], ["OR", s.ops.OR], ["NOT", s.ops.NOT], ["Deepest nesting", s.maxDepth], ...Object.entries(s.fields).map(([f, n]) => ["Terms in " + f, n]), ["Complexity score", s.score + " (" + s.level + ")"]]); } },
+  { id:"diff", group:"build", label:"Compare two queries", features:["Term-by-term difference of two queries"], help:"Which terms the second query adds or drops compared with the first, and whether the operators changed. Use it before replacing a saved search.", fields:[{ ...SPF.query, label:"Current query" }, { ...SPF.queryB, label:"Proposed query" }],
+    run:i => { const a = spQueryIn(i), b = String(i.queryB || "").trim(); if (!b) throw spErr("Type the proposed query."); const d = spDiff(a, b);
+      return spTable(["Change", "Term", "Field"], [...d.added.map(r => ["added", r.term, r.field || "(automatic mapping)"]), ...d.removed.map(r => ["removed", r.term, r.field || "(automatic mapping)"])],
+        { summary:d.sameText ? "The two queries are the same once normalised." : d.added.length + " added, " + d.removed.length + " removed, " + d.kept + " kept." + (d.opsChanged.length ? " Operators: " + d.opsChanged.join(", ") + "." : "") }); } },
+  { id:"tagfield", group:"build", label:"Give loose terms a field", features:["Add a field tag to every untagged term"], help:"Adds the chosen field tag to every term that has none, so PubMed stops mapping them automatically.", fields:[SPF.query, SPF.field], run:i => ({ query:spWithField(spQueryIn(i), SP_FIELD_CHOICES[i.field] && i.field !== "none" ? i.field : "tiab") }) },
+  { id:"meshpair", group:"build", label:"Pair terms with MeSH", features:["Pair each loose term with its MeSH heading"], help:"Turns each untagged term into (term[tiab] OR term[mh]), to catch both indexed and not-yet-indexed articles.", fields:[SPF.query], run:i => ({ query:spWithMesh(spQueryIn(i)) }) },
+  { id:"orblock", group:"build", label:"Build a names block", features:["OR block of names, deduplicated, with optional UK/US spelling variants"], help:"One OR block from a list of names (generic, brands, salts), with duplicates removed and optional UK/US spelling variants.",
+    fields:[{ name:"names", label:"Names (one per line or separated by commas)", type:"textarea" }, SPF.field, { name:"variants", label:"Add spelling variants", type:"check" }],
+    run:i => { const q = spOrBlock(i.names, i.field in SP_FIELD_CHOICES ? i.field : "tiab", i.variants === true); if (!q) throw spErr("Type at least one name."); return { query:q }; } },
+  { id:"drugevent", group:"build", label:"Drug and event search", features:["Drug AND event query from two lists"], help:"(drug names) AND (event terms): the usual shape of a targeted safety search.",
+    fields:[{ name:"drugs", label:"Drug names", type:"textarea" }, { name:"events", label:"Events or outcomes", type:"textarea" }, SPF.field],
+    run:i => { const f = i.field in SP_FIELD_CHOICES ? i.field : "tiab", d = spOrBlock(i.drugs, f), e = spOrBlock(i.events, f); if (!d || !e) throw spErr("Type at least one drug and one event."); return { query:d + " AND " + e }; } },
+  { id:"safety", group:"build", label:"Safety filter on or off", features:["Add or remove the app's safety filter"], help:"Adds the app's safety filter (adverse effects, toxicity, side effects) to a query, or takes it out again.",
+    fields:[SPF.query, { name:"action", label:"Action", type:"select", options:{ add:"Add the safety filter", remove:"Remove the safety filter" } }],
+    run:i => { const q = spQueryIn(i); if (i.action === "remove") { if (!q.includes(safetyFilter)) return { query:q, summary:"The query has no safety filter." }; let out = q.replace(" AND " + safetyFilter, "").replace(safetyFilter, "").trim(); if (/^\(.*\)$/.test(out) && spCheck(out.slice(1, -1)).ok) out = out.slice(1, -1); return { query:out }; }
+      return q.includes(safetyFilter) ? { query:q, summary:"The query already has the safety filter." } : { query:spWrap(q, safetyFilter) }; } },
+  { id:"pubtypes", group:"build", label:"Publication types", features:["Keep or exclude publication types"], help:"Keeps only, or leaves out, publication types such as case reports, letters, reviews, editorials, errata.",
+    fields:[SPF.query, { name:"types", label:"Types", type:"multi", options:Object.fromEntries(Object.keys(SP_PUBTYPES).map(k => [k, k])) }, { name:"mode", label:"Action", type:"select", options:{ include:"Keep only these", exclude:"Leave these out" } }],
+    run:i => { const q = spQueryIn(i), t = spList(i.types).filter(x => SP_PUBTYPES[x]).map(x => SP_PUBTYPES[x]); if (!t.length) throw spErr("Choose at least one publication type."); const block = t.length > 1 ? "(" + t.join(" OR ") + ")" : t[0]; return { query:spWrap(q, block, i.mode === "exclude" ? "NOT" : "AND") }; } },
+  { id:"population", group:"build", label:"Language, species, age and sex", features:["Language filter", "Humans-only filter (keeps unindexed records)", "Age group filter (MeSH)", "Sex filter"], help:"Adds the filters you choose. The humans filter leaves out animal-only studies but keeps articles not yet indexed.",
+    fields:[SPF.query, { name:"languages", label:"Languages", type:"multi", options:Object.fromEntries(SP_LANGS.map(l => [l, l])) }, { name:"humans", label:"Humans only", type:"check" }, { name:"ages", label:"Age groups", type:"multi", options:Object.fromEntries(Object.keys(SP_AGES).map(k => [k, k])) }, { name:"sex", label:"Sex", type:"select", options:{ "":"Any", female:"Female", male:"Male" } }],
+    run:i => { let q = spQueryIn(i); const langs = spList(i.languages).filter(l => SP_LANGS.includes(l)), ages = spList(i.ages).filter(a => SP_AGES[a]);
+      if (!langs.length && !ages.length && !i.humans && !i.sex) throw spErr("Choose at least one filter.");
+      if (langs.length) q = spWrap(q, langs.length > 1 ? "(" + langs.map(l => l + "[la]").join(" OR ") + ")" : langs[0] + "[la]");
+      if (ages.length) q = spWrap(q, ages.length > 1 ? "(" + ages.map(a => SP_AGES[a]).join(" OR ") + ")" : SP_AGES[ages[0]]);
+      if (i.sex === "female" || i.sex === "male") q = spWrap(q, i.sex + "[mh]");
+      if (i.humans === true) q = "(" + q + ") " + SP_HUMANS; return { query:q }; } },
+  { id:"journals", group:"build", label:"Journals and affiliations", features:["Limit to journals [ta] or to author affiliations and countries [ad]"], help:"Limits a query to given journals, or to authors affiliated with given places or countries.",
+    fields:[SPF.query, { name:"journals", label:"Journal abbreviations (one per line)", type:"textarea" }, { name:"places", label:"Affiliation words or countries", type:"textarea" }],
+    run:i => { let q = spQueryIn(i); const j = spList(i.journals), p = spList(i.places); if (!j.length && !p.length) throw spErr("Type a journal or a place.");
+      if (j.length) q = spWrap(q, "(" + j.map(x => spQuote(x) + "[ta]").join(" OR ") + ")"); if (p.length) q = spWrap(q, "(" + uniq(p.flatMap(x => COUNTRY_ALIASES[x.toLowerCase()] || [x])).map(x => spQuote(x) + "[ad]").join(" OR ") + ")"); return { query:q }; } },
+  { id:"dateclause", group:"build", label:"Add dates to a query", features:["Date clause for any date basis (added, published, either, entry, MeSH)"], help:"Writes the PubMed date range for a date basis, and adds it to the query if you give one.",
+    fields:[{ ...SPF.query, label:"PubMed query (optional)" }, SPF.from, SPF.to, { name:"basis", label:"Date", type:"select", options:{ crdt:"Added to PubMed [crdt]", pdat:"Published [dp]", any:"Added or published", edat:"Entrez date [edat]", mhda:"MeSH date [mhda]" } }],
+    run:i => { const c = spDateClause(i.from, i.to, i.basis || "crdt"), q = spQueryIn(i, false); return { query:q ? "(" + q + ") AND " + c : c }; } },
+  { id:"pmidquery", group:"build", label:"PMIDs to a query", features:["Search from a list of PMIDs"], help:"Turns a list of PMIDs (pasted from anywhere) into a PubMed search for exactly those records.", fields:[{ ...SPF.text, label:"PMIDs (any text that contains them)" }],
+    run:i => { const ids = spPmids(i.text).slice(0, 500); if (!ids.length) throw spErr("No PMIDs found in the text."); return { query:spIdQuery(ids), summary:ids.length + " PMID" + (ids.length === 1 ? "" : "s") + "." }; } },
+  { id:"notpulled", group:"build", label:"Leave out what was already pulled", features:["Exclude PMIDs already pulled for a molecule"], help:"Adds NOT (PMIDs already in the app for this molecule) to a query, so a one-off search shows only what is new.", fields:[SPF.query, SPF.watch],
+    run:(i, ctx) => { const q = spQueryIn(i), w = spWatch(ctx, i.watch), ids = uniq(spRunsOf(ctx.state, w).flatMap(r => r.ids || [])).filter(id => /^\d+$/.test(id)).slice(0, 2000);
+      return ids.length ? { query:"(" + q + ") NOT " + spIdQuery(ids), summary:ids.length + " PMID" + (ids.length === 1 ? "" : "s") + " left out." } : { query:q, summary:"Nothing has been pulled for this molecule yet." }; } },
+  { id:"special", group:"build", label:"Special situations block", features:["PV special situations (pregnancy, lactation, children, elderly, overdose, errors, abuse, off-label, lack of efficacy, interactions, occupational, infection, withdrawal)"],
+    help:"MeSH and title/abstract blocks for the special situations of GVP Module VI, joined by OR and added to the query if you give one.",
+    fields:[{ ...SPF.query, label:"Drug query (optional)" }, { name:"situations", label:"Situations", type:"multi", options:Object.fromEntries(Object.keys(SP_SPECIAL).map(k => [k, k])) }],
+    run:i => { const s = spList(i.situations).filter(k => SP_SPECIAL[k]); if (!s.length) throw spErr("Choose at least one situation."); const block = s.length > 1 ? "(" + s.map(k => SP_SPECIAL[k]).join(" OR ") + ")" : SP_SPECIAL[s[0]]; const q = spQueryIn(i, false); return { query:q ? "(" + q + ") AND " + block : block }; } },
+  // Batch 3: planning and health (features 36-50).
+  { id:"windows", group:"plan", label:"Split dates into windows", features:["Fixed-size date windows"], help:"Cuts a date range into windows of a fixed number of days, the way a large pull is run.", fields:[SPF.from, SPF.to, { name:"days", label:"Days per window", type:"number", value:7 }],
+    run:i => { const { from, to } = spDates(i), w = spWindowPlan(from, to, spNum(i.days, 7, 1, 366)); return spTable(["Window", "From", "Through", "Days"], w.map((x, n) => [n + 1, x.from, x.to, x.days]), { summary:w.length + " window" + (w.length === 1 ? "" : "s") + "." }); } },
+  { id:"adaptive", group:"plan", label:"Window size for a large pull", features:["Window size from the expected count"], help:"Given how many articles PubMed counts for the dates, the window size that keeps each search well under PubMed's 10,000 limit.",
+    fields:[SPF.from, SPF.to, { name:"count", label:"Articles PubMed counts", type:"number" }, { name:"cap", label:"Most articles per window", type:"number", value:5000 }],
+    run:i => { const { from, to } = spDates(i), total = daysBetween(from, to) + 1, count = spNum(i.count, -1, 0, 1e8); if (count < 0) throw spErr("Type the count PubMed gives.");
+      const cap = spNum(i.cap, 5000, 50, 9999), size = count ? Math.max(1, Math.min(total, Math.floor(total * cap / count))) : total, w = spWindowPlan(from, to, size), per = count / total;
+      return spTable(["Window", "From", "Through", "Expected"], w.slice(0, 200).map((x, n) => [n + 1, x.from, x.to, Math.round(per * x.days)]), { summary:"About " + Math.round(per * 10) / 10 + " articles a day: windows of " + size + " day" + (size === 1 ? "" : "s") + ", " + w.length + " in all." }); } },
+  { id:"weeks", group:"plan", label:"Monday-to-Sunday weeks", features:["Pull weeks with ISO week numbers"], help:"The Monday-to-Sunday pull weeks in a date range, with their ISO week numbers; the first and last may be part weeks.", fields:[SPF.from, SPF.to],
+    run:i => { const { from, to } = spDates(i), w = weekPieces(from, to); return spTable(["ISO week", "From", "Through", "Days", "Complete"], w.map(x => [spIsoWeek(x.from), x.from, x.to, daysBetween(x.from, x.to) + 1, daysBetween(x.from, x.to) === 6 ? "yes" : "part"])); } },
+  { id:"coverage", group:"plan", label:"Coverage of a molecule", features:["Days covered by a molecule's pulls"], help:"For a molecule and dates, which days its pulls have covered completely and which are still open.", fields:[SPF.watch, SPF.from, SPF.to],
+    run:(i, ctx) => { const w = spWatch(ctx, i.watch), { from, to } = spDates(i, 800), led = ledgerFor(ctx.state, w, fieldFor(ctx.state, w)), all = daysIn(from, to), open = all.filter(d => !led.get(d)?.covered);
+      return spTable(["Open from", "Through", "Days", "Last state"], spRanges(open).map(r => [r.from, r.to, r.days, led.get(r.from)?.state || "never pulled"]), { summary:(all.length - open.length) + " of " + all.length + " days covered." }); } },
+  { id:"gaps", group:"plan", label:"Gaps across molecules", features:["Missed days of every molecule"], help:"Every molecule you work on with days its automatic pulls have not covered yet, up to the last complete pull day.", fields:[SPF.client],
+    run:(i, ctx) => { const thr = pullThrough(ctx.state), rows = spWatches(ctx).filter(w => w.molecule && spClientIs(w, i.client)).flatMap(w => missedWindows(ctx.state, w, thr, fieldFor(ctx.state, w)).map(m => [spWatchLabel(ctx.state, w), m.from, m.to, m.days, m.state, m.attempts]));
+      return spTable(["Molecule", "From", "Through", "Days", "State", "Attempts"], rows.slice(0, 500), { summary:rows.length ? rows.length + " gap" + (rows.length === 1 ? "" : "s") + " through " + thr + "." : "No gaps through " + thr + "." }); } },
+  { id:"overlaps", group:"plan", label:"Pulls that overlap", features:["Runs that searched the same days twice"], help:"Pulls of the same molecule, by the same date basis, whose dates overlap. The articles are not duplicated, but the work was.", fields:[SPF.client],
+    run:(i, ctx) => { const rows = []; for (const w of spWatches(ctx).filter(x => x.molecule && spClientIs(x, i.client))) {
+        const runs = spRunsOf(ctx.state, w).filter(r => r.status === "Imported" && isDate(r.from) && isDate(r.to)).sort((a, b) => a.from.localeCompare(b.from));
+        for (let a = 0; a < runs.length; a++) for (let b = a + 1; b < runs.length && runs[b].from <= runs[a].to; b++) if ((runs[a].dateField || "") === (runs[b].dateField || "")) rows.push([spWatchLabel(ctx.state, w), runs[a].from + " to " + runs[a].to, runs[b].from + " to " + runs[b].to, [runs[b].to, runs[a].to].sort()[0] > runs[b].from ? daysBetween(runs[b].from, [runs[b].to, runs[a].to].sort()[0]) + 1 : 1]); }
+      return spTable(["Molecule", "First pull", "Second pull", "Days in both"], rows.slice(0, 500), { summary:rows.length + " overlapping pair" + (rows.length === 1 ? "" : "s") + "." }); } },
+  { id:"nextpull", group:"plan", label:"Next scheduled pulls", features:["Last and next automatic pull per client"], help:"When each client's automatic pull last ran by its schedule and when it runs next (India time).", fields:[],
+    run:(i, ctx) => { const ws = spWatches(ctx), cs = uniq(ws.map(w => w.client || "")); return spTable(["Client", "Schedule", "Last slot", "Next slot", "Molecules"], cs.map(cid => { const s = scheduleSlots(groupSchedule(ctx.state, cid || ""));
+      return [(ctx.state.clients || []).find(c => c.id === cid)?.name || "No client", s.schedule.every === "weekly" ? "Weekly, " + ["", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][s.schedule.weekday] + " " + s.schedule.time : "Daily " + s.schedule.time, s.last, s.next, ws.filter(w => (w.client || "") === cid && w.molecule).length]; })); } },
+  { id:"estimate", group:"plan", label:"How long a pull takes", features:["Request and time estimate for a pull"], help:"How many PubMed requests a pull of this size needs and roughly how long it takes, with and without an NCBI API key.",
+    fields:[{ name:"count", label:"Articles PubMed counts", type:"number" }, { name:"windows", label:"Date windows", type:"number", value:1 }],
+    run:(i, ctx) => { const count = spNum(i.count, -1, 0, 1e7); if (count < 0) throw spErr("Type the count PubMed gives."); const n = spNum(i.windows, 1, 1, 1000), wins = Array.from({ length:n }, () => ({ expected:Math.ceil(count / n) }));
+      const key = Boolean(ctx.env.NCBI_API_KEY || ctx.state.settings?.ncbiApiKey), a = spRequests(count, wins, false), b = spRequests(count, wins, true);
+      return spTable(["NCBI access", "Requests", "About"], [["Without a key (3 a second)", a.requests, a.seconds + " s"], ["With a key (10 a second)", b.requests, b.seconds + " s"]], { summary:"This app " + (key ? "has" : "has no") + " NCBI API key. Full texts and snapshots are fetched later and are not counted." }); } },
+  { id:"stale", group:"plan", label:"Molecules not pulled lately", features:["Molecules with no recent successful pull"], help:"Molecules whose last successful pull is older than the number of days you choose, or that were never pulled.", fields:[{ name:"days", label:"Older than (days)", type:"number", value:8 }],
+    run:(i, ctx) => { const n = spNum(i.days, 8, 1, 3650), cut = addDays(day(), -n), rows = spHealth(ctx).filter(h => h.w.auto !== false && (!h.last || h.last < cut)).map(h => [spWatchLabel(ctx.state, h.w), h.last || "never", h.last ? daysBetween(h.last, day()) : ""]);
+      return spTable(["Molecule", "Last successful pull", "Days ago"], rows, { summary:rows.length + " molecule" + (rows.length === 1 ? "" : "s") + "." }); } },
+  { id:"zeros", group:"plan", label:"Searches that keep finding nothing", features:["Zero-result streaks"], help:"Molecules whose last few pulls all found nothing. A search that stopped finding anything may be broken (a misspelled name or a dropped synonym).", fields:[{ name:"runs", label:"Pulls in a row", type:"number", value:4 }],
+    run:(i, ctx) => { const k = spNum(i.runs, 4, 2, 50), rows = spHealth(ctx).filter(h => { const done = h.runs.filter(r => r.status === "Imported").slice(0, k); return done.length >= k && done.every(r => !Number(r.count)); }).map(h => [spWatchLabel(ctx.state, h.w), k, h.runs.filter(r => r.status === "Imported" && Number(r.count)).map(r => r.time?.slice(0, 10)).shift() || "never"]);
+      return spTable(["Molecule", "Empty pulls in a row", "Last pull that found something"], rows, { summary:rows.length + " molecule" + (rows.length === 1 ? "" : "s") + "." }); } },
+  { id:"spikes", group:"plan", label:"Unusual pull sizes", features:["Count spikes and drops against the molecule's usual size"], help:"The latest pull of each molecule compared with the median of its previous ones: much bigger (a search gone loose) or empty when it usually finds several.", fields:[],
+    run:(i, ctx) => { const rows = []; for (const h of spHealth(ctx)) { const done = h.runs.filter(r => r.status === "Imported"); if (done.length < 4) continue; const last = Number(done[0].count) || 0, med = spMedian(done.slice(1, 9).map(r => Number(r.count) || 0));
+        if (last > Math.max(3 * med, med + 10)) rows.push([spWatchLabel(ctx.state, h.w), done[0].time?.slice(0, 10), last, med, "much bigger"]); else if (!last && med >= 5) rows.push([spWatchLabel(ctx.state, h.w), done[0].time?.slice(0, 10), last, med, "empty"]); }
+      return spTable(["Molecule", "Latest pull", "Found", "Usual (median)", "Signal"], rows, { summary:rows.length + " unusual pull" + (rows.length === 1 ? "" : "s") + "." }); } },
+  { id:"basismix", group:"plan", label:"Date basis per client", features:["Clients pulled by more than one date basis"], help:"For each client, which date bases its pulls used in the last days you choose. Two bases mean counts that do not add up.", fields:[{ name:"days", label:"Last days", type:"number", value:90 }],
+    run:(i, ctx) => { const cut = addDays(day(), -spNum(i.days, 90, 1, 3650)), by = new Map(); for (const w of spWatches(ctx).filter(x => x.molecule)) for (const r of spRunsOf(ctx.state, w)) { if (String(r.time || "").slice(0, 10) < cut || (r.source && r.source !== "PubMed")) continue; const k = w.client || ""; const m = by.get(k) || new Map(); const f = r.dateFieldLabel || DATE_FIELDS[r.dateField]?.label || r.dateField || "unknown"; m.set(f, (m.get(f) || 0) + 1); by.set(k, m); }
+      return spTable(["Client", "Date bases used", "Mixed"], [...by.entries()].map(([k, m]) => [(ctx.state.clients || []).find(c => c.id === k)?.name || "No client", [...m.entries()].map(([f, n]) => f + " (" + n + ")").join("; "), m.size > 1 ? "yes" : ""])); } },
+  { id:"dupsearch", group:"plan", label:"Same search saved twice", features:["Molecules with the same saved search"], help:"Molecules whose saved searches are the same once field tags, quotes and case are set aside. One of them may be filed twice.", fields:[],
+    run:(i, ctx) => { const g = new Map(); for (const w of spWatches(ctx).filter(x => x.molecule)) { let q = ""; try { q = normQuery(searchSpec(ctx.state, w).query); } catch { q = ""; } if (!q) continue; const e = g.get(q) || { query:searchSpec(ctx.state, w).query, list:[] }; e.list.push(spWatchLabel(ctx.state, w)); g.set(q, e); }
+      const rows = [...g.values()].filter(e => e.list.length > 1).map(e => [e.list.join("; "), e.list.length, e.query.slice(0, 300)]); return spTable(["Molecules", "How many", "Search"], rows, { summary:rows.length + " shared search" + (rows.length === 1 ? "" : "es") + "." }); } },
+  { id:"emptysearch", group:"plan", label:"Molecules with no search", features:["Molecules whose saved search is empty"], help:"Molecules that have no names and no saved query, so a pull of them searches nothing.", fields:[],
+    run:(i, ctx) => { const rows = spWatches(ctx).filter(w => w.molecule).filter(w => { try { return !searchSpec(ctx.state, w).query.trim(); } catch { return true; } }).map(w => [spWatchLabel(ctx.state, w), (w.names || []).length]);
+      return spTable(["Molecule", "Names"], rows, { summary:rows.length + " molecule" + (rows.length === 1 ? "" : "s") + " without a search." }); } },
+  { id:"failures", group:"plan", label:"Pulls that failed", features:["Failed and partial pulls with their errors"], help:"Pulls in the last days you choose that failed or found only part of what PubMed counted, with the error PubMed gave.", fields:[{ name:"days", label:"Last days", type:"number", value:30 }],
+    run:(i, ctx) => { const cut = addDays(day(), -spNum(i.days, 30, 1, 3650)), rows = []; for (const w of spWatches(ctx)) for (const r of spRunsOf(ctx.state, w)) { if (String(r.time || "").slice(0, 10) < cut) continue;
+        const bad = (r.windows || []).filter(x => ["failed", "partial"].includes(x.state)); if (r.status !== "Imported" || bad.length) rows.push([spWatchLabel(ctx.state, w), String(r.time || "").slice(0, 16).replace("T", " "), (r.from || "") + " to " + (r.to || ""), r.status || "", bad.length ? bad.map(x => x.from + ": " + x.state + (x.error ? " (" + x.error + ")" : "")).join("; ").slice(0, 300) : String(r.error || "").slice(0, 300)]); }
+      return spTable(["Molecule", "Ran", "Dates", "Status", "Problem"], rows.slice(0, 500), { summary:rows.length + " pull" + (rows.length === 1 ? "" : "s") + " with a problem." }); } },
+  // Batch 4: what was pulled (features 51-65). Only articles this person may open.
+  { id:"bymolecule", group:"pulled", label:"Articles per molecule", features:["Pulled articles per molecule"], help:"How many distinct articles were pulled for each molecule you can see.", fields:[SPF.client],
+    run:(i, ctx) => { const rows = spRows(ctx, spScope(ctx, i)), m = new Map(); for (const r of rows) { const k = r.portfolio + " · " + (r.molecule || "(no molecule)"); (m.get(k) || m.set(k, new Set()).get(k)).add(r.pmid); }
+      return spTable(["Molecule", "Articles"], [...m.entries()].sort((a, b) => b[1].size - a[1].size).map(([k, s]) => [k, s.size]), { summary:spUniqPmids(rows).length + " distinct articles." }); } },
+  { id:"byjournal", group:"pulled", label:"Top journals", features:["Pulled articles per journal"], help:"The journals that published the most pulled articles.", fields:[SPF.watchAny, SPF.client],
+    run:(i, ctx) => spTable(["Journal", "Articles"], spTally(spUniqPmids(spRows(ctx, spScope(ctx, i))), r => r.art.journal || "(no journal)", 50)) },
+  { id:"byyear", group:"pulled", label:"Articles per year", features:["Pulled articles per publication year"], help:"Pulled articles by the year they were published.", fields:[SPF.watchAny, SPF.client],
+    run:(i, ctx) => spTable(["Year", "Articles"], spTally(spUniqPmids(spRows(ctx, spScope(ctx, i))), r => spYear(r.art) || "(no year)", 200).sort((a, b) => String(b[0]).localeCompare(String(a[0])))) },
+  { id:"bytype", group:"pulled", label:"Publication types", features:["Pulled articles per publication type"], help:"Pulled articles by PubMed publication type (an article can have several).", fields:[SPF.watchAny, SPF.client],
+    run:(i, ctx) => spTable(["Publication type", "Articles"], spTally(spUniqPmids(spRows(ctx, spScope(ctx, i))), r => (r.art.pubTypes || []).length ? r.art.pubTypes : ["(not recorded yet)"], 50)) },
+  { id:"bycountry", group:"pulled", label:"Journal countries", features:["Pulled articles per journal country"], help:"Pulled articles by the country of the journal (from the PubMed record).", fields:[SPF.watchAny, SPF.client],
+    run:(i, ctx) => spTable(["Country", "Articles"], spTally(spUniqPmids(spRows(ctx, spScope(ctx, i))), r => r.art.journalCountry || "(not recorded yet)", 80)) },
+  { id:"multimol", group:"pulled", label:"Articles in several molecules", features:["Articles pulled for more than one molecule"], help:"Articles pulled for more than one molecule or client: worth screening with both in mind.", fields:[SPF.client],
+    run:(i, ctx) => { const m = new Map(); for (const r of spRows(ctx, spScope(ctx, i))) { const s = m.get(r.pmid) || { art:r.art, k:new Set() }; s.k.add(r.portfolio + " · " + (r.molecule || "(no molecule)")); m.set(r.pmid, s); }
+      const rows = [...m.entries()].filter(([, s]) => s.k.size > 1).map(([id, s]) => [id, String(s.art.title || "").slice(0, 160), [...s.k].join("; ")]); return spTable(["PMID", "Title", "Molecules"], rows.slice(0, 500), { summary:rows.length + " article" + (rows.length === 1 ? "" : "s") + "." }); } },
+  { id:"neardup", group:"pulled", label:"Same title, different PMID", features:["Near-duplicate titles"], help:"Articles whose titles are the same once case, punctuation and spacing are set aside: often a duplicate record, an erratum or a republication.", fields:[SPF.watchAny, SPF.client],
+    run:(i, ctx) => { const g = new Map(); for (const r of spUniqPmids(spRows(ctx, spScope(ctx, i)))) { const k = String(r.art.title || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim(); if (k.length < 20) continue; g.set(k, [...(g.get(k) || []), r]); }
+      const rows = [...g.values()].filter(l => l.length > 1).map(l => [l.map(r => r.pmid).join(", "), String(l[0].art.title || "").slice(0, 160), l.map(r => r.art.journal || "").join("; ")]); return spTable(["PMIDs", "Title", "Journals"], rows, { summary:rows.length + " group" + (rows.length === 1 ? "" : "s") + "." }); } },
+  { id:"sharedoi", group:"pulled", label:"Same DOI, different PMID", features:["Shared DOIs"], help:"Different PMIDs that carry the same DOI.", fields:[SPF.watchAny, SPF.client],
+    run:(i, ctx) => { const g = new Map(); for (const r of spUniqPmids(spRows(ctx, spScope(ctx, i)))) { const k = String(r.art.doi || "").toLowerCase().trim(); if (k) g.set(k, [...(g.get(k) || []), r.pmid]); }
+      const rows = [...g.entries()].filter(([, l]) => l.length > 1).map(([d, l]) => [d, l.join(", ")]); return spTable(["DOI", "PMIDs"], rows, { summary:rows.length + " shared DOI" + (rows.length === 1 ? "" : "s") + "." }); } },
+  { id:"noabstract", group:"pulled", label:"Articles without an abstract", features:["Articles with no abstract"], help:"Pulled articles with no abstract. Screening them needs the full text.", fields:[SPF.watchAny, SPF.client],
+    run:(i, ctx) => { const rows = spUniqPmids(spRows(ctx, spScope(ctx, i))).filter(r => !String(r.art.abstract || "").trim()).map(r => [r.pmid, String(r.art.title || "").slice(0, 160), r.art.fullTextStatus || ""]); return spTable(["PMID", "Title", "Full text"], rows.slice(0, 1000), { summary:rows.length + " article" + (rows.length === 1 ? "" : "s") + "." }); } },
+  { id:"nodoi", group:"pulled", label:"Articles without a DOI", features:["Articles with no DOI"], help:"Pulled articles with no DOI, which open-access and publisher look-ups cannot find.", fields:[SPF.watchAny, SPF.client],
+    run:(i, ctx) => { const rows = spUniqPmids(spRows(ctx, spScope(ctx, i))).filter(r => !String(r.art.doi || "").trim()).map(r => [r.pmid, String(r.art.title || "").slice(0, 160), r.art.journal || ""]); return spTable(["PMID", "Title", "Journal"], rows.slice(0, 1000), { summary:rows.length + " article" + (rows.length === 1 ? "" : "s") + "." }); } },
+  { id:"notices", group:"pulled", label:"Retractions and corrections", features:["Retracted, erratum and expression-of-concern records"], help:"Pulled records that are retracted, are retraction notices or errata, or carry an expression of concern.", fields:[SPF.watchAny, SPF.client],
+    run:(i, ctx) => { const rx = /retract|erratum|expression of concern|correct/i, rows = spUniqPmids(spRows(ctx, spScope(ctx, i))).filter(r => r.art.pubmedRetracted || (r.art.pubTypes || []).some(t => rx.test(t)) || /retracted/i.test(r.art.retractionStatus || "")).map(r => [r.pmid, String(r.art.title || "").slice(0, 160), uniq([...(r.art.pubTypes || []).filter(t => rx.test(t)), r.art.pubmedRetracted ? "Retracted Publication" : "", /retracted/i.test(r.art.retractionStatus || "") ? r.art.retractionStatus : ""].filter(Boolean)).join("; ")]);
+      return spTable(["PMID", "Title", "Notice"], rows, { summary:rows.length + " record" + (rows.length === 1 ? "" : "s") + "." }); } },
+  { id:"preprints", group:"pulled", label:"Preprints", features:["Preprints among pulled articles"], help:"Pulled records that are preprints (not peer reviewed): medRxiv, bioRxiv, Research Square, SSRN, arXiv or typed Preprint.", fields:[SPF.watchAny, SPF.client],
+    run:(i, ctx) => { const rows = spUniqPmids(spRows(ctx, spScope(ctx, i))).filter(r => (r.art.pubTypes || []).some(t => /preprint/i.test(t)) || /medrxiv|biorxiv|research square|ssrn|arxiv|preprints/i.test(r.art.journal || "")).map(r => [r.pmid, String(r.art.title || "").slice(0, 160), r.art.journal || ""]);
+      return spTable(["PMID", "Title", "Server or journal"], rows, { summary:rows.length + " preprint" + (rows.length === 1 ? "" : "s") + "." }); } },
+  { id:"newperrun", group:"pulled", label:"New articles per pull", features:["New versus already-known articles per pull"], help:"For each recent pull: how many articles it found and how many were new to the app.", fields:[SPF.watchAny, { name:"limit", label:"Pulls", type:"number", value:30 }],
+    run:(i, ctx) => { const ws = i.watch ? [spWatch(ctx, i.watch)] : spWatches(ctx), runs = ws.flatMap(w => spRunsOf(ctx.state, w).map(r => ({ r, w }))).filter(x => x.r.status === "Imported").sort((a, b) => String(b.r.time || "").localeCompare(String(a.r.time || ""))).slice(0, spNum(i.limit, 30, 1, 500));
+      return spTable(["Ran", "Molecule", "Dates", "Found", "New to the app"], runs.map(({ r, w }) => { const ids = r.ids || []; return [String(r.time || "").slice(0, 10), spWatchLabel(ctx.state, w), (r.from || "") + " to " + (r.to || ""), ids.length, ids.filter(id => ctx.state.articles[id]?.firstRunId === r.id).length]; })); } },
+  { id:"precision", group:"pulled", label:"How precise each search is", features:["Share of potential ICSRs per molecule"], help:"Per molecule: articles pulled, screened, and selected as potential ICSRs. A very low share means a loose search and a lot of screening.", fields:[SPF.client],
+    run:(i, ctx) => { const m = new Map(); for (const r of spRows(ctx, spScope(ctx, i))) { const k = r.portfolio + " · " + (r.molecule || "(no molecule)"), s = m.get(k) || { n:0, done:0, icsr:0 }; s.n++; if (r.a.disposition?.value) s.done++; if (r.a.disposition?.value === "potential_icsr") s.icsr++; m.set(k, s); }
+      return spTable(["Molecule", "Pulled", "Screened", "Potential ICSRs", "Share of screened"], [...m.entries()].sort((a, b) => b[1].n - a[1].n).map(([k, s]) => [k, s.n, s.done, s.icsr, s.done ? Math.round(1000 * s.icsr / s.done) / 10 + "%" : ""])); } },
+  { id:"timeline", group:"pulled", label:"Articles per week", features:["Pulled articles per week"], help:"How many articles arrived each week (Monday to Sunday, by the day they were received), for the last weeks you choose.", fields:[SPF.watchAny, SPF.client, { name:"weeks", label:"Weeks", type:"number", value:12 }],
+    run:(i, ctx) => { const n = spNum(i.weeks, 12, 1, 104), start = addDays(spMonday(day()), -7 * (n - 1)), counts = new Map(); for (const r of spUniqPmids(spRows(ctx, spScope(ctx, i)))) { const d = irdOf(ctx.state, r.a); if (d >= start) counts.set(spMonday(d), (counts.get(spMonday(d)) || 0) + 1); }
+      return spTable(["Week starting", "ISO week", "Articles"], Array.from({ length:n }, (_, k) => addDays(start, 7 * k)).reverse().map(w => [w, spIsoWeek(w), counts.get(w) || 0])); } },
+  // Batch 5: lists, exports and reports (features 66-80).
+  { id:"extractpmids", group:"lists", label:"Find PMIDs in text", features:["PMID extraction from any text"], help:"Every PMID in a pasted text (e-mails, reference lists, links), once each, with a PubMed search for them.", fields:[{ ...SPF.text, label:"Text" }, { name:"bare", label:"Also take plain 6- to 9-digit numbers", type:"check", value:true }],
+    run:i => { const ids = spPmids(i.text, i.bare !== false); return { text:ids.join("\n"), query:ids.length ? spIdQuery(ids.slice(0, 500)) : "", summary:ids.length + " PMID" + (ids.length === 1 ? "" : "s") + "." }; } },
+  { id:"extractdois", group:"lists", label:"Find DOIs in text", features:["DOI extraction from any text"], help:"Every DOI in a pasted text, once each, without trailing punctuation.", fields:[{ ...SPF.text, label:"Text" }],
+    run:i => { const ids = spUniqCi([...String(i.text || "").matchAll(/\b10\.\d{4,9}\/[^\s"<>]+/g)].map(m => m[0].replace(/[.,;:)\]}>]+$/, ""))); return { text:ids.join("\n"), summary:ids.length + " DOI" + (ids.length === 1 ? "" : "s") + "." }; } },
+  { id:"trialids", group:"lists", label:"Find trial registrations", features:["Trial registration IDs (NCT, EudraCT, CTRI, ISRCTN, ACTRN, ChiCTR, CTIS) in text or pulled abstracts"], help:"Clinical trial registration numbers in a pasted text, or in the abstracts pulled for a molecule.", fields:[{ ...SPF.text, label:"Text (or leave empty and choose a molecule)" }, SPF.watchAny],
+    run:(i, ctx) => { const RX = /\b(NCT\d{8}|\d{4}-\d{6}-\d{2}|CTRI\/\d{4}\/\d{2,3}\/\d{6}|ISRCTN\d{8}|ACTRN\d{14}|ChiCTR[-\w]{6,20}|\d{4}-5\d{5}-\d{2}-\d{2})\b/g;
+      const src = String(i.text || "").trim() ? [{ id:"", t:String(i.text) }] : i.watch ? spUniqPmids(spRows(ctx, { watch:spWatch(ctx, i.watch) })).map(r => ({ id:r.pmid, t:(r.art.title || "") + " " + (r.art.abstract || "") })) : null;
+      if (!src) throw spErr("Paste a text or choose a molecule."); const rows = []; for (const s of src) for (const m of uniq([...s.t.matchAll(RX)].map(x => x[1]))) rows.push([m, /^NCT/.test(m) ? "ClinicalTrials.gov" : /^CTRI/.test(m) ? "CTRI (India)" : /^ISRCTN/.test(m) ? "ISRCTN" : /^ACTRN/.test(m) ? "ANZCTR" : /^ChiCTR/.test(m) ? "ChiCTR" : /-5\d{5}-/.test(m) ? "CTIS (EU)" : "EudraCT", s.id]);
+      return spTable(["Registration", "Registry", "PMID"], rows, { summary:rows.length + " registration" + (rows.length === 1 ? "" : "s") + "." }); } },
+  { id:"comparelists", group:"lists", label:"Compare two PMID lists", features:["Two-list comparison (only first, only second, both)"], help:"Paste two lists (for example an alert e-mail and a pull): which PMIDs are only in the first, only in the second, and in both.", fields:[{ name:"a", label:"First list", type:"textarea" }, { name:"b", label:"Second list", type:"textarea" }],
+    run:i => { const A = spPmids(i.a), B = spPmids(i.b), sb = new Set(B), sa = new Set(A), onlyA = A.filter(x => !sb.has(x)), onlyB = B.filter(x => !sa.has(x)), both = A.filter(x => sb.has(x));
+      return spTable(["PMID", "In"], [...onlyA.map(x => [x, "first only"]), ...onlyB.map(x => [x, "second only"]), ...both.map(x => [x, "both"])], { summary:onlyA.length + " only in the first, " + onlyB.length + " only in the second, " + both.length + " in both." }); } },
+  { id:"inapp", group:"lists", label:"Which PMIDs are in the app", features:["PMID lookup against the app (pulled, by which molecule, decision)"], help:"For a list of PMIDs: whether each is in the app, for which molecules, and where its screening stands.", fields:[{ ...SPF.text, label:"PMIDs" }],
+    run:(i, ctx) => { const ids = spPmids(i.text).slice(0, 1000); if (!ids.length) throw spErr("No PMIDs found in the text."); const rows = spRows(ctx), by = new Map(); for (const r of rows) by.set(r.pmid, [...(by.get(r.pmid) || []), r]);
+      return spTable(["PMID", "In the app", "Molecules", "Decision"], ids.map(id => { const l = by.get(id) || []; return [id, l.length ? "yes" : ctx.state.articles[id] ? "yes, not in your work" : "no", l.map(r => r.portfolio + " · " + (r.molecule || "-")).join("; "), uniq(l.map(r => r.a.disposition?.value || "open")).join("; ")]; }), { summary:ids.filter(id => by.has(id)).length + " of " + ids.length + " in your work." }); } },
+  { id:"searchlog", group:"lists", label:"Search log", features:["Search log of every pull (CSV)"], help:"Every pull you can see, with its exact search, dates, date basis, count and status: the search record an audit or a PRISMA appendix asks for.", fields:[SPF.from, SPF.to],
+    run:async (i, ctx) => { const { from, to } = spDates(i), rows = []; for (const w of spWatches(ctx)) for (const r of spRunsOf(ctx.state, w)) { const d = String(r.time || "").slice(0, 10); if (d < from || d > to) continue;
+        rows.push([String(r.time || "").replace("T", " ").slice(0, 19), (ctx.state.clients || []).find(c => c.id === w.client)?.name || w.portfolio, w.molecule || "", r.source || "PubMed", r.query || (r.windows || [])[0]?.query || "", r.from || "", r.to || "", r.dateFieldLabel || r.dateField || "", (r.windows || []).length, r.count ?? (r.ids || []).length, r.status || ""]); }
+      rows.sort((a, b) => a[0].localeCompare(b[0])); await spAuditFile(ctx, "searchlog", { from, to, rows:rows.length });
+      return { summary:rows.length + " pull" + (rows.length === 1 ? "" : "s") + ".", file:{ name:"literasift-search-log-" + from + "-to-" + to + ".csv", type:"text/csv", content:spCsv(["Ran", "Client", "Molecule", "Source", "Search", "From", "Through", "Date basis", "Windows", "Articles", "Status"], rows) } }; } },
+  { id:"prisma", group:"lists", label:"PRISMA-style counts", features:["Identification and screening counts for a period"], help:"For a molecule or client and the days articles were received: records found, duplicates, screened, excluded and selected as potential ICSRs.", fields:[SPF.watchAny, SPF.client, SPF.from, SPF.to],
+    run:(i, ctx) => { const { from, to } = spDates(i), rows = spRows(ctx, spScope(ctx, i)).filter(r => { const d = irdOf(ctx.state, r.a); return d >= from && d <= to; }), uniqRows = spUniqPmids(rows);
+      const done = rows.filter(r => r.a.disposition?.value), icsr = rows.filter(r => r.a.disposition?.value === "potential_icsr");
+      return spTable(["Stage", "Records"], [["Records identified (one per molecule)", rows.length], ["Duplicates across molecules", rows.length - uniqRows.length], ["Distinct records", uniqRows.length], ["Screened", done.length], ["Excluded", done.length - icsr.length], ["Potential ICSRs", icsr.length], ["Still open", rows.length - done.length]]); } },
+  { id:"digest", group:"lists", label:"Weekly pull summary", features:["Plain-text weekly summary per molecule"], help:"A short plain-text summary of one Monday-to-Sunday week: per molecule, articles received, potential ICSRs and failed pulls. Ready to paste into an e-mail.", fields:[{ name:"week", label:"Any day in the week", type:"date" }, SPF.client],
+    run:(i, ctx) => { if (!isDate(i.week)) throw spErr("Choose a day in the week."); const a = spMonday(i.week), b = addDays(a, 6), m = new Map();
+      for (const r of spRows(ctx, { client:i.client || "all" })) { const d = irdOf(ctx.state, r.a); if (d < a || d > b) continue; const k = r.portfolio + " · " + (r.molecule || "-"), s = m.get(k) || { n:0, icsr:0 }; s.n++; if (r.a.disposition?.value === "potential_icsr") s.icsr++; m.set(k, s); }
+      const fails = spWatches(ctx).flatMap(w => spRunsOf(ctx.state, w).filter(r => { const d = String(r.time || "").slice(0, 10); return d >= a && d <= addDays(b, 1) && r.status !== "Imported"; }).map(() => spWatchLabel(ctx.state, w)));
+      const lines = ["LiteraSift pulls, week " + spIsoWeek(a) + " (" + a + " to " + b + ")", "", ...(m.size ? [...m.entries()].sort().map(([k, s]) => "- " + k + ": " + s.n + " article" + (s.n === 1 ? "" : "s") + " received" + (s.icsr ? ", " + s.icsr + " potential ICSR" + (s.icsr === 1 ? "" : "s") : "")) : ["No articles received."]), "", fails.length ? "Pulls with a problem: " + uniq(fails).join("; ") + "." : "Every pull completed."];
+      return { text:lines.join("\n") }; } },
+  { id:"strategyexport", group:"lists", label:"Export saved searches", features:["Saved searches as a JSON strategy file"], help:"Every saved search you can see (names, mode, filters, countries, the exact query) as one JSON file, to keep, compare or share with a client for sign-off.", fields:[SPF.client],
+    run:async (i, ctx) => { const items = spWatches(ctx).filter(w => w.molecule && spClientIs(w, i.client)).map(w => { const s = searchSpec(ctx.state, w); return { client:(ctx.state.clients || []).find(c => c.id === w.client)?.name || "", portfolio:w.portfolio, molecule:w.molecule, mode:s.mode, names:s.names, filters:s.filters, countries:s.countries, version:s.queryVersion, query:s.query }; });
+      await spAuditFile(ctx, "strategyexport", { searches:items.length }); return { summary:items.length + " saved search" + (items.length === 1 ? "" : "es") + ".", file:{ name:"literasift-saved-searches-" + day() + ".json", type:"application/json", content:JSON.stringify({ exportedAt:new Date().toISOString(), app:"LiteraSift", searches:items }, null, 2) } }; } },
+  { id:"strategycheck", group:"lists", label:"Check a strategy file", features:["Check an imported strategy file against the saved searches"], help:"Reads a strategy file (from Export saved searches) and tells, molecule by molecule, whether its query is new, the same or different from what is saved now, and whether it passes the query check. Nothing is changed.", fields:[{ ...SPF.text, label:"Strategy file (JSON)" }],
+    run:(i, ctx) => { let doc; try { doc = JSON.parse(String(i.text || "")); } catch { throw spErr("This is not valid JSON."); } const list = Array.isArray(doc) ? doc : doc?.searches; if (!Array.isArray(list)) throw spErr("The file has no list of searches.");
+      return spTable(["Molecule", "Compared with now", "Query check"], list.slice(0, 500).map(x => { const w = spWatches(ctx).find(v => v.portfolio === x?.portfolio && (v.molecule || "") === (x?.molecule || "")), q = String(x?.query || ""), c = q ? spCheck(q) : null;
+        let now = "not in the app"; if (w) { const s = searchSpec(ctx.state, w).query; now = spNormalize(s) === spNormalize(q) ? "same" : "different"; }
+        return [(x?.portfolio || "?") + " · " + (x?.molecule || "?"), q ? now : "no query", c ? (c.ok ? "ok" : c.errors + " error(s)") + (c.warnings ? ", " + c.warnings + " warning(s)" : "") : ""]; })); } },
+  { id:"history", group:"lists", label:"Saved search history", features:["Versions of a molecule's saved search"], help:"Every version of a molecule's saved search with the day it took effect.", fields:[SPF.watch],
+    run:(i, ctx) => { const w = spWatch(ctx, i.watch), v = (w.versions || []).slice().sort((a, b) => String(a.effectiveFrom).localeCompare(String(b.effectiveFrom)));
+      return spTable(["Version", "In effect from", "By", "Query"], (v.length ? v : [{ version:1, effectiveFrom:"from the start", query:w.query }]).map(x => [x.version ?? "", x.effectiveFrom, x.by || x.changedBy || "", x.query || ""])); } },
+  { id:"coveragecsv", group:"lists", label:"Coverage calendar", features:["Day-by-day coverage file (CSV)"], help:"A CSV with one line per day for a molecule: covered or not, the pull state and the counts PubMed gave.", fields:[SPF.watch, SPF.from, SPF.to],
+    run:async (i, ctx) => { const w = spWatch(ctx, i.watch), { from, to } = spDates(i, 800), led = ledgerFor(ctx.state, w, fieldFor(ctx.state, w)), rows = daysIn(from, to).map(d => { const e = led.get(d); return [d, e?.covered ? "yes" : "no", e?.state || "never pulled", e?.expected ?? "", e?.retrieved ?? "", e?.manual ? "manual" : e ? "automatic" : ""]; });
+      await spAuditFile(ctx, "coveragecsv", { molecule:w.molecule, from, to }); return { summary:rows.filter(r => r[1] === "yes").length + " of " + rows.length + " days covered.", file:{ name:"literasift-coverage-" + (w.molecule || "client").replace(/[^\w-]+/g, "_") + "-" + from + "-to-" + to + ".csv", type:"text/csv", content:spCsv(["Day", "Covered", "State", "PubMed count", "Retrieved", "Pull"], rows) } }; } },
+  { id:"searchcard", group:"lists", label:"Saved search card", features:["One-page description of a saved search"], help:"A plain-text card for one molecule's saved search: names, mode, filters, countries, date basis and the exact query, for a client's sign-off or the audit file.", fields:[SPF.watch],
+    run:(i, ctx) => { const w = spWatch(ctx, i.watch), s = searchSpec(ctx.state, w), c = (ctx.state.clients || []).find(x => x.id === w.client), f = Object.entries(s.filters).filter(([, v]) => v).map(([k]) => k);
+      return { text:["Saved search: " + spWatchLabel(ctx.state, w), "Version " + s.queryVersion + ", printed " + day(), "", "Names: " + (s.names.join("; ") || "(none)"), "Search mode: " + s.modeLabel, "Filters: " + (f.join(", ") || "none"), "Countries: " + (s.countries.join(", ") || "all"), "Date basis: " + (DATE_FIELDS[fieldFor(ctx.state, w)]?.label || ""), "Client: " + (c?.name || "none"), "", "Query:", s.query].join("\n"), query:s.query }; } },
+  { id:"clientsheet", group:"lists", label:"Client search sheet", features:["Every saved search of a client in one table (CSV)"], help:"One table with every molecule of a client and its exact saved search, to send to the client for sign-off.", fields:[SPF.client],
+    run:async (i, ctx) => { if (!i.client || i.client === "all") throw spErr("Choose a client."); const ws = spWatches(ctx).filter(w => w.molecule && spClientIs(w, i.client)), rows = ws.map(w => { const s = searchSpec(ctx.state, w); return [w.molecule, s.modeLabel, Object.entries(s.filters).filter(([, v]) => v).map(([k]) => k).join(", "), s.countries.join(", "), s.query]; });
+      await spAuditFile(ctx, "clientsheet", { client:i.client, rows:rows.length }); return spTable(["Molecule", "Mode", "Filters", "Countries", "Query"], rows, { file:{ name:"literasift-searches-" + ((ctx.state.clients || []).find(c => c.id === i.client)?.name || "no-client").replace(/[^\w-]+/g, "_") + ".csv", type:"text/csv", content:spCsv(["Molecule", "Mode", "Filters", "Countries", "Query"], rows) } }); } },
+  { id:"pubmedlink", group:"lists", label:"Open in PubMed", features:["PubMed website link for a query and dates"], help:"A link that opens the query (with the dates, if you give them) on the PubMed website, to look at the results there.", fields:[SPF.query, { ...SPF.from, label:"From (optional)" }, { ...SPF.to, label:"Through (optional)" }, SPF.basis],
+    run:i => { const term = spMaybeDates(spQueryIn(i), i); return { link:"https://pubmed.ncbi.nlm.nih.gov/?term=" + encodeURIComponent(term), query:term }; } },
+  // Batch 6: live PubMed checks (features 81-90). Counts and PMIDs only; nothing is pulled.
+  { id:"count", group:"live", label:"Count in PubMed", live:true, features:["Live PubMed count"], help:"How many records PubMed finds for the query (and dates, if given) right now.", fields:[SPF.query, { ...SPF.from, label:"From (optional)" }, { ...SPF.to, label:"Through (optional)" }, SPF.basis],
+    run:async (i, ctx) => { const r = await spLive(ctx, spMaybeDates(spQueryIn(i), i)); return { summary:r.count.toLocaleString("en-US") + " record" + (r.count === 1 ? "" : "s") + " in PubMed now.", count:r.count }; } },
+  { id:"translate", group:"live", label:"How PubMed reads it", live:true, features:["PubMed's translation and warnings"], help:"PubMed's own translation of the query (what automatic term mapping turned it into) and the words it ignored or could not find.", fields:[SPF.query],
+    run:async (i, ctx) => { const r = await spLive(ctx, spQueryIn(i)); return spTable(["PubMed says", ""], [["Records", r.count], ["Translation", r.translation || "(none given)"], ...r.warnings.map(w => ["Warning", w])], { summary:r.warnings.length ? r.warnings.length + " warning" + (r.warnings.length === 1 ? "" : "s") + " from PubMed." : "PubMed read every part of the query." }); } },
+  { id:"termcounts", group:"live", label:"Count each term", live:true, features:["Live count of each term on its own"], help:"Counts each term of the query on its own (up to 25), to see which names or words bring in most records.", fields:[SPF.query, { ...SPF.from, label:"From (optional)" }, { ...SPF.to, label:"Through (optional)" }, SPF.basis],
+    run:async (i, ctx) => { const terms = spTokens(spQueryIn(i)).filter(t => t.t === "term" && !t.range).map(spRaw); const list = uniq(terms).slice(0, 25), rows = [];
+      for (const t of list) rows.push([t, (await spLive(ctx, spMaybeDates(t, i))).count]); rows.sort((a, b) => b[1] - a[1]); return spTable(["Term", "Records"], rows, { summary:list.length < uniq(terms).length ? "The first 25 terms were counted." : "" }); } },
+  { id:"contribution", group:"live", label:"What each name adds", live:true, features:["Live unique contribution of each OR part"], help:"For the query's OR group (the names block): how many records each part adds that no other part finds. A part that adds nothing can go; one that adds thousands may be too loose.", fields:[SPF.query, { ...SPF.from, label:"From (optional)" }, { ...SPF.to, label:"Through (optional)" }, SPF.basis],
+    run:async (i, ctx) => { const q = spQueryIn(i), g = spOrParts(q); if (!g) throw spErr("The query has no OR group of two or more parts."); const parts = g.parts.slice(0, 20), full = (await spLive(ctx, spMaybeDates(q, i))).count, rows = [];
+      for (let k = 0; k < parts.length; k++) { const without = parts.filter((_, n) => n !== k).concat(g.parts.slice(20)); rows.push([parts[k], full - (await spLive(ctx, spMaybeDates(g.rebuild(without), i))).count]); }
+      return spTable(["Part", "Records only it finds"], rows.sort((a, b) => b[1] - a[1]), { summary:"The whole query finds " + full + " record" + (full === 1 ? "" : "s") + "." }); } },
+  { id:"overlap", group:"live", label:"Overlap of two queries", live:true, features:["Live overlap of two queries"], help:"How many records only the first query finds, only the second, and both. Use it before replacing a saved search.", fields:[SPF.query, SPF.queryB, { ...SPF.from, label:"From (optional)" }, { ...SPF.to, label:"Through (optional)" }, SPF.basis],
+    run:async (i, ctx) => { const a = spQueryIn(i), b = String(i.queryB || "").trim(); if (!b) throw spErr("Type the second query."); const A = (await spLive(ctx, spMaybeDates(a, i))).count, B = (await spLive(ctx, spMaybeDates(b, i))).count, both = (await spLive(ctx, spMaybeDates("(" + a + ") AND (" + b + ")", i))).count;
+      return spTable(["Set", "Records"], [["First query", A], ["Second query", B], ["Both", both], ["Only the first", A - both], ["Only the second", B - both]]); } },
+  { id:"monthly", group:"live", label:"Records per month", live:true, features:["Live count per month"], help:"How many records PubMed has for the query in each month of a period (up to 36 months): to choose window sizes and see trends.", fields:[SPF.query, SPF.from, SPF.to, SPF.basis],
+    run:async (i, ctx) => { const q = spQueryIn(i), { from, to } = spDates(i), rows = []; let a = from.slice(0, 7) + "-01";
+      while (a <= to && rows.length < 36) { const end = [addDays(new Date(Date.UTC(+a.slice(0, 4), +a.slice(5, 7), 1)).toISOString().slice(0, 10), -1), to].sort()[0], s = [a, from].sort().pop(); rows.push([a.slice(0, 7), (await spLive(ctx, searchTerm(q, s, end, ["crdt", "pdat", "any"].includes(i.basis) ? i.basis : "crdt"))).count]); a = addDays(end, 1); }
+      return spTable(["Month", "Records"], rows); } },
+  { id:"findpmid", group:"live", label:"Which saved searches find a PMID", live:true, features:["Which saved searches find a given PMID"], help:"For one PMID: the molecules that already pulled it, and which saved searches (up to 40) find it in PubMed now. Use it when a client reports an article the app missed.", fields:[{ name:"pmid", label:"PMID", type:"text" }, SPF.client],
+    run:async (i, ctx) => { const id = spPmids(i.pmid)[0]; if (!id) throw spErr("Type a PMID."); const ws = spWatches(ctx).filter(w => w.molecule && spClientIs(w, i.client)).slice(0, 40), rows = [];
+      for (const w of ws) { const s = searchSpec(ctx.state, w); if (!s.query) continue; const pulled = spRunsOf(ctx.state, w).some(r => (r.ids || []).includes(id)), n = (await spLive(ctx, "(" + s.query + ") AND " + id + "[uid]")).count; if (n || pulled) rows.push([spWatchLabel(ctx.state, w), n ? "yes" : "no", pulled ? "yes" : "no"]); }
+      return spTable(["Molecule", "Search finds it now", "Already pulled"], rows, { summary:rows.length ? "" : "No saved search you work on finds PMID " + id + "." }); } },
+  { id:"filterimpact", group:"live", label:"What each filter removes", live:true, features:["Live effect of each filter (safety, humans, case reports, English, no reviews)"], help:"The query's count without filters and with each filter on its own, so you can see what a filter costs.", fields:[SPF.query, { ...SPF.from, label:"From (optional)" }, { ...SPF.to, label:"Through (optional)" }, SPF.basis],
+    run:async (i, ctx) => { const q = spQueryIn(i), base = (await spLive(ctx, spMaybeDates(q, i))).count, F = [["Safety filter", spWrap(q, safetyFilter)], ["Humans", spWrap(q, "humans[mh]")], ["Case reports", spWrap(q, '"case reports"[pt]')], ["English", spWrap(q, "english[lang]")], ["No reviews", spWrap(q, "review[pt]", "NOT")]], rows = [["No filter", base, ""]];
+      for (const [label, fq] of F) { const n = (await spLive(ctx, spMaybeDates(fq, i))).count; rows.push([label, n, base ? Math.round(1000 * (base - n) / base) / 10 + "% fewer" : ""]); } return spTable(["Filter", "Records", "Change"], rows); } },
+  { id:"preview", group:"live", label:"Preview a pull", live:true, features:["Live preview of the PMIDs a pull would bring, new versus known"], help:"The PMIDs PubMed returns for the query and dates (up to 200), and which of them are not in the app yet. Nothing is pulled.", fields:[SPF.query, SPF.from, SPF.to, SPF.basis],
+    run:async (i, ctx) => { const q = spQueryIn(i); spDates(i); const r = await spSearch(ctx.env, spMaybeDates(q, i), 200), fresh = r.ids.filter(id => !ctx.state.articles[id]);
+      const mols = new Map(); for (const x of spRows(ctx)) mols.set(x.pmid, uniq([...(mols.get(x.pmid) || []), ...(x.a.molecules || [])]));
+      return spTable(["PMID", "In the app", "Molecules"], r.ids.map(id => [id, ctx.state.articles[id] ? "yes" : "new", (mols.get(id) || []).join(", ")]), { summary:r.count + " record" + (r.count === 1 ? "" : "s") + " in PubMed" + (r.count > 200 ? " (first 200 listed)" : "") + "; " + fresh.length + " of the listed are new to the app." }); } },
+  { id:"sensitivity", group:"live", label:"Does the search find known articles", live:true, features:["Live sensitivity test with known relevant PMIDs"], help:"Paste PMIDs you know are relevant (from a client, an alert e-mail or a reference list): which of them the query finds and which it misses.", fields:[SPF.query, { ...SPF.text, label:"Known relevant PMIDs" }],
+    run:async (i, ctx) => { const q = spQueryIn(i), ids = spPmids(i.text).slice(0, 200); if (!ids.length) throw spErr("Paste at least one PMID."); const r = await spSearch(ctx.env, "(" + q + ") AND " + spIdQuery(ids), ids.length), found = new Set(r.ids);
+      return spTable(["PMID", "Found by the query"], ids.map(id => [id, found.has(id) ? "yes" : "missed"]), { summary:found.size + " of " + ids.length + " found (" + Math.round(100 * found.size / ids.length) + "% sensitivity).", verdict:found.size === ids.length ? "ok" : "error" }); } }
+];
+const SP_GROUPS = { check:"Check a query", build:"Build and edit queries", plan:"Plan pulls and check their health", pulled:"What was pulled", lists:"Lists, exports and reports", live:"Live PubMed checks" };
+const spCatalog = () => SP_TOOLS.flatMap(t => t.features.map(f => ({ group:t.group, tool:t.id, feature:f })));
+// The tool list for the page: each tool's fields, with the molecules and clients this person may choose.
+function spToolList(ctx) {
+  const ws = spWatches(ctx).filter(w => w.molecule).map(w => ({ id:watchIdOf(w), label:spWatchLabel(ctx.state, w) })).sort((a, b) => a.label.localeCompare(b.label));
+  const cs = uniq(spWatches(ctx).map(w => w.client || "")).map(id => ({ id:id || "none", label:(ctx.state.clients || []).find(c => c.id === id)?.name || "No client" })).sort((a, b) => a.label.localeCompare(b.label));
+  return { groups:SP_GROUPS, features:spCatalog().length, watches:ws, clients:cs, tools:SP_TOOLS.map(t => ({ id:t.id, group:t.group, label:t.label, help:t.help, live:!!t.live, features:t.features, fields:t.fields })) };
+}
+async function spRun(ctx, id, input) {
+  const tool = SP_TOOLS.find(t => t.id === id); if (!tool) throw spErr("Unknown tool.");
+  const clean = {}; for (const f of tool.fields) { const v = input?.[f.name]; clean[f.name] = f.type === "check" ? (v === undefined ? f.value === true : v === true) : f.type === "multi" ? (Array.isArray(v) ? v.map(String) : spList(v)) : v === undefined || v === null ? "" : String(v).slice(0, 60000); }
+  const out = await tool.run(clean, ctx);
+  if (out?.table) out.table.rows = out.table.rows.slice(0, 2000).map(r => r.map(c => typeof c === "number" ? c : String(c ?? "")));
+  return { tool:id, label:tool.label, ...out };
+}
 // A minimal Excel workbook (Office Open XML): one sheet, inline strings, no dependencies.
 function xlsxFile(sheetName, header, rows) {
   const x = v => String(v ?? "").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "").slice(0, 32000).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -5554,7 +6110,14 @@ async function clockEscalate(env) {
 }
 // ---- Notifications. Each scheduled tick compares what is waiting for each person with what they were last told about; anything new becomes one notice for that person (and one email, when mail is set up).
 // Working from the data, not from each button, means every hand-off path is covered: allocation, routing, QC, reassignment. The first tick for a person only records what they already hold.
-function pushNote(d, to, note, at) { if (!to) return; const list = (d.notifications ||= []); list.push({ id:crypto.randomUUID(), to, at:at || new Date().toISOString(), read:false, emailed:false, ...note }); if (list.length > 3000) { const keep = list.filter(x => !x.read || Date.now() - Date.parse(x.at) < 30 * 864e5); d.notifications = keep.slice(-3000); } }
+// A notice is not repeated: while the same notice for the same person and item is still unread and less than a day old, a repeat moves it to the top with
+// its newest time and a count of how often it came, instead of adding another (and another email). The item is the note's key, or else its kind, title, text and tab.
+const NOTE_REPEAT_MS = 24 * 3600000;
+const noteKey = n => n.key || [n.kind, n.title, n.text, n.tab].map(x => String(x ?? "")).join("|");
+function pushNote(d, to, note, at) { if (!to) return; const list = (d.notifications ||= []), when = at || new Date().toISOString(), key = noteKey(note);
+  const i = list.findIndex(x => x.to === to && !x.read && noteKey(x) === key && Math.abs(Date.parse(when) - Date.parse(x.firstAt || x.at)) < NOTE_REPEAT_MS);
+  if (i >= 0) { const x = list.splice(i, 1)[0]; x.firstAt ||= x.at; x.at = when; x.repeats = (x.repeats || 1) + 1; list.push(x); return; }
+  list.push({ id:crypto.randomUUID(), to, at:when, read:false, emailed:false, ...note }); if (list.length > 3000) { const keep = list.filter(x => !x.read || Date.now() - Date.parse(x.at) < 30 * 864e5); d.notifications = keep.slice(-3000); } }
 function pendingFor(state) {
   const m = new Map(), add = (email, key, kind) => { if (email) (m.get(email) || m.set(email, []).get(email)).push({ key, kind }); };
   for (const a of state.assignments || []) { if (a.archived) continue; const st = stageOf(a);
@@ -5571,7 +6134,7 @@ async function notifyTick(env) {
   const changed = fresh.length || JSON.stringify(next) !== JSON.stringify(ledger); if (!changed) return 0;
   await write(env, d => { d.notifyLedger = next; for (const f of fresh) { const by = {}; f.nw.forEach(x => { by[x.kind] = (by[x.kind] || 0) + 1; });
     const lines = Object.entries(by).map(([k, n]) => n + " " + (NOTE_WORDS[k] || ["item", k])[0] + (n === 1 ? "" : "s") + " " + (NOTE_WORDS[k] || ["", k])[1]), total = f.nw.length;
-    pushNote(d, f.to, { kind:"work", title:total + " new item" + (total === 1 ? "" : "s") + " for you", text:lines.join("\n"), tab:"My Desk" }); } });
+    pushNote(d, f.to, { kind:"work", key:"work:" + f.nw.map(x => x.key).sort().join(","), title:total + " new item" + (total === 1 ? "" : "s") + " for you", text:lines.join("\n"), tab:"My Desk" }); } });
   return fresh.length;
 }
 // One email per person with everything new since the last one. Needs the host to provide SEND_MAIL (SMTP settings); without it the in-app notices still work.
@@ -6105,10 +6668,12 @@ const hasTerm = (text, term) => (termPatterns.get(term) || termPatterns.set(term
 const termHitsIn = (text, terms) => { const hits = terms.filter(t => hasTerm(text, t)); return hits.filter(t => !hits.some(o => o !== t && o.startsWith(t))); };
 // Indexing may be missing on new citations. A case-report label, age, sex, or the word
 // "patient" alone can describe a veterinary case, so none of them establishes human evidence.
+const SPECIES_RX = /\b(rats?|mice|mouse|murine|rodents?|zebrafish|rabbits?|canine|feline|porcine|bovine|ovine|sheep|cattle|cows?|pigs?|dogs?|cats?|horses?|equine|macaques?|monkeys?)\b/;
+const LAB_RX = /\b(in vitro|cell lines?|cultured cells)\b/;
 function screeningPopulation(article, text, title) {
   const mesh = (article.meshTerms || []).map(term => String(term).toLowerCase().trim());
-  const species = /\b(rats?|mice|mouse|murine|rodents?|zebrafish|rabbits?|canine|feline|porcine|bovine|ovine|sheep|cattle|cows?|pigs?|dogs?|cats?|horses?|equine|macaques?|monkeys?)\b/;
-  const lab = /\b(in vitro|cell lines?|cultured cells)\b/.test(text);
+  const species = SPECIES_RX;
+  const lab = LAB_RX.test(text);
   const veterinary = /\b(veterinary (case|patient|medicine|clinical)|animal (patient|model))\b/.test(text);
   const human = mesh.includes("humans") ||
     /\b(humans?|women|woman|men|man|girls?|boys?|children|child|infants?|neonates?|adolescents?|pregnant (patient|person)|healthy volunteers?)\b/.test(text) ||
@@ -6125,14 +6690,19 @@ function screeningPopulation(article, text, title) {
 }
 // A suggested screening decision from the title, abstract and publication type. It is only a suggestion: the DE decides, and a decision taken
 // from a suggestion records that it was suggested.
-function suggestDecision(article, molecules) {
+const SINGLE_PATIENT_RX = /\b(a|an)\s+\d{1,3}[- ](year|month|week|day)[- ]old\b|\bwe (report|describe|present) (a|an|the) (case|patient)\b|\bcase (report|of a|of an)\b/;
+// What the title, abstract and publication type say, shared by the suggested decision and the manual-review label.
+function screeningSignals(article, molecules) {
   const a = article || {}, title = String(a.title || ""), abs = String(a.abstract || ""), text = (title + " " + abs).toLowerCase(), types = (a.pubTypes || []).join(" ").toLowerCase();
-  if (!title) return null;
   const names = (molecules || []).map(m => String(m).toLowerCase()).filter(Boolean);
   const detected = (a.events || []).map(e => e.term || e.name || e.pt || e.verbatim || "").filter(Boolean).map(String);
   const safety = [...detected, ...termHitsIn(text.replace(/\b(no|not|without|denied|absence of|negative for|free of|never)\b[^.;,]{0,40}/g, " "), [...safetyTerms, "lactic acidosis"])];
-  const singlePatient = /case report/.test(types) || /\b(a|an)\s+\d{1,3}[- ](year|month|week|day)[- ]old\b/.test(text) || /\bwe (report|describe|present) (a|an|the) (case|patient)\b/.test(text) || /\bcase (report|of a|of an)\b/.test(text);
-  const population = screeningPopulation(a, text, title);
+  const singlePatient = /case report/.test(types) || SINGLE_PATIENT_RX.test(text);
+  return { a, title, abs, text, types, names, detected, safety, singlePatient, population:title ? screeningPopulation(a, text, title) : "unknown" };
+}
+function suggestDecision(article, molecules) {
+  if (!String(article?.title || "")) return null;
+  const { a, title, abs, text, types, names, detected, safety, singlePatient, population } = screeningSignals(article, molecules);
   if (population === "nonhuman") return { value:"excluded", reason:"No individual patient (aggregate or study data only)", why:"Animal or laboratory study", sure:"high" };
   if (population === "mixed" || (population === "unknown" && singlePatient)) return null;
   if (names.length && abs && !names.some(n => text.includes(n))) return { value:"excluded", reason:"No suspect product", why:"The drug is not named in the title or abstract", sure:"medium" };
@@ -6143,6 +6713,22 @@ function suggestDecision(article, molecules) {
   if (/systematic review|meta-analysis|review/.test(types) && !singlePatient) return safety.length ? { value:"aggregate_safety", reason:"", why:"A review that reports " + safety.slice(0, 2).map(termLabel).join(", "), sure:"medium" } : { value:"excluded", reason:"Not a drug safety report (review, background, or editorial)", why:"A review without safety findings", sure:"high" };
   if (safety.length) return { value:"aggregate_safety", reason:"", why:"Safety findings in a study: " + safety.slice(0, 3).map(x => detected.includes(x) ? x : termLabel(x)).join(", "), sure:"medium" };
   if (abs) return { value:"excluded", reason:"No adverse event", why:"No adverse event terms in the title or abstract", sure:"medium" };
+  return null;
+}
+// When no decision is suggested because it is not clear whether the evidence is about people, the article is labelled for manual review, with the
+// reason and the sentence that makes it unclear (roadmap 2.3). The label is never a decision: it has no value to accept and bulk actions ignore it.
+// Pass the suggestion when it is already known, so it is not worked out twice.
+function evidenceSentence(title, abstract, rx) {
+  const sentences = [title, ...String(abstract || "").split(/(?<=[.!?])\s+(?=[A-Z0-9(])/)].map(x => String(x || "").replace(/\s+/g, " ").trim()).filter(Boolean);
+  const hit = sentences.find(x => rx.test(x)) || sentences[0] || "";
+  return hit.length > 300 ? hit.slice(0, 297) + "…" : hit;
+}
+function manualReview(article, molecules, suggested) {
+  if (!String(article?.title || "") || (suggested === undefined ? suggestDecision(article, molecules) : suggested)) return null;
+  const s = screeningSignals(article, molecules), ci = rx => new RegExp(rx.source, "i");
+  if (s.population === "mixed") return { why:"Human and animal or laboratory evidence: check which one the findings come from", sentence:evidenceSentence(s.title, s.abs, new RegExp(SPECIES_RX.source + "|" + LAB_RX.source, "i")) };
+  if (s.population === "unknown" && s.singlePatient) return { why:"A single case, but the text does not say the patient is a person", sentence:evidenceSentence(s.title, s.abs, ci(SINGLE_PATIENT_RX)) };
+  if (s.population === "unknown" && s.safety.length) return { why:"Safety findings, but the text does not say they were seen in people", sentence:evidenceSentence(s.title, s.abs, new RegExp("\\b" + s.safety[0].replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i")) };
   return null;
 }
 // Automatic listedness: each detected event of a suspected valid case is looked up in the product label (FDA SPL through openFDA, cached 30 days; a stand-in for the EU SmPC section 4.8, which a reviewer still confirms).
@@ -7391,7 +7977,7 @@ async function apiCore(request, env, path) {
     const missedAlerts = (state.missedAlerts || []).filter(x => manager || state.watches.some(w => w.client === x.client && myPf.includes(w.portfolio))).map(x => ({ ...x, clientName:(state.clients || []).find(c => c.id === x.client)?.name || "" }));
     const visibleCases = (state.cases || []).filter(c => caseVisible(state, viewer, c));
     const byPmid = new Map(); for (const x of state.assignments) { if (!byPmid.has(x.pmid)) byPmid.set(x.pmid, []); byPmid.get(x.pmid).push(x); }
-    const assignments = state.assignments.filter(a => !a.archived && mayAccess(state, viewer, a)).map(a => ({ ...((byPmid.get(a.pmid) || []).length > 1 ? { others:sameArticleElsewhere(state, a, byPmid) } : {}), ...a, ird:irdOf(state, a), wdLeft:a.dueAt ? workingDaysBetween(day(), a.dueAt, timelines(state)) : null, ...(a.synchrony ? { synchrony:{ status:a.synchrony.status, mode:a.synchrony.mode, at:a.synchrony.at, issues:a.synchrony.issues, patients:a.synchrony.patients, created:a.synchrony.created, ai:a.synchrony.ai, shadowCount:a.synchrony.shadowCount, error:a.synchrony.error } } : {}), ...scoreArticle(state.articles[a.pmid], a.molecules), ...(!a.disposition ? { suggest:suggestDecision(state.articles[a.pmid], a.molecules), tag:screenTag(state.articles[a.pmid]) } : {}), client:clientIdFor(state, a), ...((a.molecules || []).length > 1 ? { countedUnder:primaryMolecule(a.molecules), overlap:overlapOf(state, clientIdFor(state, a)) } : {}) }));
+    const assignments = state.assignments.filter(a => !a.archived && mayAccess(state, viewer, a)).map(a => ({ ...((byPmid.get(a.pmid) || []).length > 1 ? { others:sameArticleElsewhere(state, a, byPmid) } : {}), ...a, ird:irdOf(state, a), wdLeft:a.dueAt ? workingDaysBetween(day(), a.dueAt, timelines(state)) : null, ...(a.synchrony ? { synchrony:{ status:a.synchrony.status, mode:a.synchrony.mode, at:a.synchrony.at, issues:a.synchrony.issues, patients:a.synchrony.patients, created:a.synchrony.created, ai:a.synchrony.ai, shadowCount:a.synchrony.shadowCount, error:a.synchrony.error } } : {}), ...scoreArticle(state.articles[a.pmid], a.molecules), ...(!a.disposition ? (sg => ({ suggest:sg, ...(sg ? {} : { manual:manualReview(state.articles[a.pmid], a.molecules, sg) || undefined }), tag:screenTag(state.articles[a.pmid]) }))(suggestDecision(state.articles[a.pmid], a.molecules)) : {}), client:clientIdFor(state, a), ...((a.molecules || []).length > 1 ? { countedUnder:primaryMolecule(a.molecules), overlap:overlapOf(state, clientIdFor(state, a)) } : {}) }));
     return json({ viewer, clients:(state.clients || []).map(c => ({ ...c, portal:c.portal ? { createdAt:c.portal.createdAt, expires:c.portal.expires, views:c.portal.views || 0, lastView:c.portal.lastView || "" } : undefined, molecules:state.watches.filter(w => w.client === c.id).map(w => ({ portfolio:w.portfolio, molecule:w.molecule || "", ...(w.overlap ? { overlap:w.overlap } : {}) })) })), library:manager ? libraryLayout(state) : (() => { const ok = new Set(state.assignments.filter(a => mayAccess(state, viewer, a)).map(a => a.pmid)); return libraryLayout(state).filter(e => ok.has(e.pmid)); })(),
       cases:await Promise.all(visibleCases.map(async c => { const a = localAssessment(c.data); return { ...c, evidenceReviewPending:caseEvidenceDelta(state, c).changes.length>0, canEdit:canEditCase(state, viewer, c), signature_intact:await signatureIntact("case", c, state.articles[c.pmid]), assessment:{ valid:a.validity.valid_icsr, missing:a.validity.missing, score:a.qc.score, ready:a.qc.ready_for_medical_review } }; })),
       routing, archivedArticles, missedAlerts, missedCheck:state.missedCheck || null, dictionaries:manager ? (state.dictionaries || {}) : {}, memberships:manager ? (state.memberships || []) : [], meddraInfo:state.meddra || null, stages:STAGE_LABEL, caseMeta:Object.fromEntries(visibleCases.map(c => [c.id, { timeline:caseTimeline(state, c), clinical:clinicalSummary(c), triage:triageFor(state, c), ird:caseIrd(state, c), stageDue:caseStageDue(state, c), wdLeft:(() => { const d = caseStageDue(state, c); return d ? workingDaysBetween(day(), d, timelines(state)) : null; })(), client:watchFor(state, c.portfolio, c.molecule || "")?.client || "" }])), assignmentStages:Object.fromEntries(state.assignments.filter(a => mayAccess(state, viewer, a)).map(a => [a.id, stageOf(a)])), caseFolders:state.caseFolders || [], standardTags:STANDARD_TAGS, archiveReasons:ARCHIVE_REASONS, deletedCases:manager ? (state.deletedCases || []).slice(-200) : [], viewerRoles:[...new Set([...(state.memberships || []).filter(m => m.email === viewer?.email).map(m => m.role), ...(state.profiles.find(p => p.email === viewer?.email && p.role === "reviewer" && !p.roles && legacyScreens(state, p)) ? ["screener"] : [])])],
@@ -8395,6 +8981,10 @@ async function apiCore(request, env, path) {
     await audit(env, { by:email, action:"work.reassigned", target:todo.length + " item" + (todo.length === 1 ? "" : "s"), detail:{ from:from || "", to, role:role || "all", client:onlyClient || "all", reason:reason.slice(0, 300), skipped:skipped.length } });
     return json({ ok:true, moved:todo.length, skipped:skipped.slice(0, 50) });
   }
+  if (path === "/api/dashboard-items" && viewer) {
+    const mgr = viewer.role === "manager";
+    return json(dashboardItems(state, viewer, { ...body, person:mgr ? String(body.person || "") : email }));
+  }
   if (path === "/api/dashboard" && viewer) {
     const wf = ["screening", "qc", "medical"].includes(body.workflow) ? body.workflow : "screening", mgr = viewer.role === "manager";
     const docRows = docRequestRows(state, viewer, { workflow:wf });
@@ -8776,10 +9366,16 @@ async function apiCore(request, env, path) {
       run = (await load(env)).state.runs.find(x => x.id === run.id) || run;
       if (!isMgr) await write(env, d => { for (const a of d.assignments) if (a.portfolio === portfolio && (run.ids || []).includes(a.pmid) && !before.has(a.pmid)) { a.reviewer = email; a.pulledBy = email; } });
       progress[0].stage = "finishing"; await settleEvidence(env, run.ids);
+      // A query names no molecule, so each article is matched to the client's molecules by its title, abstract, keywords and MeSH terms (the rule PMID lists use).
+      // New articles keep the pull's label first and gain the molecules found; the answer counts articles per molecule so the result can show them.
+      const byMolecule = {}; let noMolecule = 0; const ran = new Set(run.ids || []);
+      await write(env, d => { const seen = new Set(); for (const a of d.assignments) { if (a.portfolio !== portfolio || !ran.has(a.pmid) || seen.has(a.pmid)) continue; seen.add(a.pmid);
+        const found = moleculesFor(d, portfolio, d.articles?.[a.pmid]); if (!found.length) noMolecule++; for (const m of found) byMolecule[m] = (byMolecule[m] || 0) + 1;
+        if (!before.has(a.pmid) && found.length) a.molecules = uniq([...(a.molecules || []), ...found]); } });
       await audit(env, { by:email, action:"pull.query", target:portfolio + " · " + label, detail:{ term:term.slice(0, 500), count:info.count, stored:(run.ids || []).length } });
       const got = uniq(run.ids || []).length, r = check.recon;
       return { molecule:label, portfolio, runId:run.id, mode:"custom", modeLabel:SEARCH_MODES.custom, dateBasis:basis, dateBasisLabel:DATE_BASIS_LABEL[basis], from:allDates ? "" : body.from, to:allDates ? "" : body.to, translation:info.translation, warnings:info.warnings,
-        names:0, count:run.count ?? 0, added:(run.ids || []).filter(id => !before.has(id)).length, expected:info.count, retrieved:got, coverage:run.coverage, idCheck:check.checked, filledByCheck:check.filled || 0,
+        names:0, byMolecule, noMolecule, count:run.count ?? 0, added:(run.ids || []).filter(id => !before.has(id)).length, expected:info.count, retrieved:got, coverage:run.coverage, idCheck:check.checked, filledByCheck:check.filled || 0,
         unavailable:(run.unavailable || []).length, notStored:r ? r.missing : Math.max(0, info.count - got - (run.unavailable || []).length), missingSample:(r?.sets?.missing || []).slice(0, 6), unexpected:r ? r.unexpected : 0, unexpectedSample:(r?.sets?.unexpected || []).slice(0, 6),
         linked:r ? r.linked : null, withCitation:r ? r.withCitation : null, expectedSource:r?.expectedSource || "", storedIds:got <= 5000 ? uniq(run.ids || []) : null, term, pubmedUrl:"https://pubmed.ncbi.nlm.nih.gov/?term=" + encodeURIComponent(term),
         complete:["reconciled", "zero_results"].includes(run.coverage) && got + (run.unavailable || []).length >= info.count && !(r && r.missing) };
@@ -8808,6 +9404,13 @@ async function apiCore(request, env, path) {
     const book = xlsxFile("PubMed results", ["PMID", "Citation", "Abstract", "Authors", "Journal", "Keywords", "Affiliations", "Country", "Molecule", "Client", "Publication date"], rows);
     await audit(env, { by:email, action:"export.xlsx", target:runs.length + " pull" + (runs.length === 1 ? "" : "s"), detail:{ articles:rows.length } });
     return new Response(book, { headers:{ "Content-Type":"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "Content-Disposition":'attachment; filename="literasift-pubmed-results-' + day() + '.xlsx"' } });
+  }
+  if ((path === "/api/sp-tools" || path === "/api/sp-tool") && viewer) {
+    // The Search & Pull toolkit: every tool reads and computes; none changes a saved search, a pull or an article. Live tools only ask PubMed for counts and PMIDs.
+    const ctx = { state, viewer, manager, env:withSettings(env, state) };
+    if (path === "/api/sp-tools") return json(spToolList(ctx));
+    try { return json(await spRun(ctx, String(body.tool || ""), body.input && typeof body.input === "object" ? body.input : {})); }
+    catch (error) { if (error?.spUser) return json({ error:error.message }, 400); return json({ error:"PubMed did not answer: " + String(error?.message || error).slice(0, 160) + ". Try again in a moment." }, 502); }
   }
   if (path === "/api/build-query" && viewer) {
     const query = buildAuthorTopicQuery(body.authors, body.topics); if (!query) return json({ error:"Type at least one author or topic." }, 400);
@@ -11706,7 +12309,11 @@ html[data-look=new] .wlmain>.tablewrap{max-height:clamp(280px,56vh,720px);overfl
 html[data-look=new] .wltbl th{position:sticky;top:0;z-index:2}
 html[data-look=new] .cw-top,html[data-look=new] .cw-nav{background:var(--surface-raised)}
 html[data-look=new] .cw-tabs{border-color:var(--border)}
-.work-modes{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:0 0 16px}
+.work-modes{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px;margin:0 0 16px}
+.tkpick{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.4fr);gap:10px;align-items:end;margin-bottom:12px}.tkpick .sub{grid-column:1/-1;margin:0}
+.tktool h3{margin:4px 0}.tkfeat{margin:6px 0 10px;font-size:13px}.tkfeat ul{margin:6px 0 0 18px}.tkcheck{display:flex;gap:8px;align-items:center}.tkmulti{border:1px solid var(--border);border-radius:var(--radius);padding:8px 10px;display:flex;flex-wrap:wrap;gap:6px 14px}.tkmulti label{display:flex;gap:6px;align-items:center;font-weight:400}
+.cc-row.click{cursor:pointer;border-radius:6px}.cc-row.click:hover,.cc-row.click:focus-visible{background:var(--accent)}.dbdrill{border-color:var(--brand)}
+.tksum{margin:12px 0 8px}.tkbtns{margin:6px 0 12px}.tktext{white-space:pre-wrap;background:var(--accent);border:1px solid var(--border);border-radius:var(--radius);padding:10px;font-size:13px;max-height:420px;overflow:auto}
 .work-mode{display:grid;grid-template-columns:auto minmax(0,1fr);gap:10px;align-items:start;text-align:left;padding:12px;background:var(--card);border:1px solid var(--border);border-radius:var(--radius);cursor:pointer;color:var(--fg);min-height:60px}
 .work-mode:hover{border-color:var(--ring);background:var(--accent)}
 .work-mode[aria-pressed=true]{background:var(--brand-soft);border-color:var(--brand)}
@@ -11715,7 +12322,8 @@ html[data-look=new] .cw-tabs{border-color:var(--border)}
 .work-mode b{font-size:14px;line-height:1.35;margin-bottom:2px}
 .work-mode .sub{font-size:12px}
 @media(max-width:1200px){html[data-look=new] .hdrclock{display:none}}
-@media(max-width:1040px){.work-modes{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:1320px){.work-modes{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:1040px){.work-modes{grid-template-columns:repeat(2,minmax(0,1fr))}.tkpick{grid-template-columns:1fr}}
 @media(max-width:860px){
   html[data-look=new] .top{padding:10px 14px}
   html[data-look=new] .top .icon-btn,html[data-look=new] #cmdkbtn{min-width:44px;min-height:44px}
@@ -11776,7 +12384,10 @@ html[data-density=compact] .card{padding:12px 14px}
 .fcside{position:sticky;top:0;display:grid;align-content:start;align-self:start;height:auto;gap:8px;background:var(--accent);border-radius:14px;padding:14px}
 .fcside select,.fcside input{width:100%;max-width:none}.fcacts{display:grid;gap:6px;margin-top:4px}.fcacts .btn{justify-content:space-between;display:flex}
 .fcside label{margin:4px 0 -4px;display:block;line-height:1.2}.fcside select,.fcside input{padding:6px 10px;height:auto;min-height:32px;margin:0}.fcside .fcacts .btn{padding:7px 12px}.fcside .fcsg{margin:0;background:var(--card)}.fcside .fcnav{margin-top:4px}
-@media(max-width:860px){.fcgrid{grid-template-columns:1fr}.fcside{position:static}}
+.sdec{display:grid;gap:8px}.sdh{display:flex;gap:8px;align-items:center;margin-top:4px}.sdn{display:inline-grid;place-items:center;width:22px;height:22px;border-radius:50%;background:var(--brand);color:var(--primary-fg);font-size:12px;font-weight:700;flex:none}.sdrow{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.sdcard{display:grid;gap:2px;text-align:left;padding:9px 11px;border:1px solid var(--border);border-radius:10px;background:var(--card);color:var(--fg);cursor:pointer;font:inherit}.sdcard:hover{border-color:var(--ring)}.sdcard.on{border-color:var(--brand);background:var(--brand-soft);box-shadow:inset 0 0 0 1px var(--brand)}.sdcard.warn .sub{color:var(--amber)}.sdcard.quiet{background:transparent}.sdct{display:flex;justify-content:space-between;gap:6px;align-items:center}
+.sdcrit{display:grid;gap:4px;background:var(--card);border:1px solid var(--border);border-radius:10px;padding:8px 10px}.sdcrit label{display:flex;gap:8px;align-items:flex-start;margin:0;font-weight:400}.sdcrit input{width:auto;min-height:0;margin-top:3px}.sdgo{justify-content:space-between;display:flex}.sdkeys{font-size:11px}
+@media(max-width:860px){.fcgrid{grid-template-columns:1fr}.fcside{position:static}}@media(max-width:520px){.sdrow{grid-template-columns:1fr}}
 html,body{max-width:100%;overflow-x:clip}main{min-width:0}
 @media(prefers-reduced-transparency:reduce){*{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}}
 @media(prefers-contrast:more){:root{--border:#59655e;--muted:#3d4741}[data-theme=dark]{--border:#93a199;--muted:#c3cdc7}.btn.outline,.card,input,select,textarea{border-width:2px}}
@@ -12118,7 +12729,7 @@ function weekLabel(due,today){
 }
 function queueCard(i,today){
   const ageDays=Math.max(0,Math.round((Date.parse(today)-Date.parse(i.ird))/864e5)),act=i.kind==="case"?'<button type="button" class="btn sm" data-opencase="'+esc(i.id)+'">Open</button>':'<button type="button" class="btn sm" data-review="'+esc(i.id)+'">Open</button>';
-  const asg0=i.kind==="article"&&mqState.wf==="screening"?(data.assignments||[]).find(x=>x.id===i.id):null,sgHtml=(asg0&&asg0.tag?" "+tagHtml(asg0.tag,asg0.suggest):"")+(asg0&&asg0.suggest?" "+sgBadge(asg0.suggest):"")+(asg0&&asg0.others?" "+othersHtml(asg0.others):"");
+  const asg0=i.kind==="article"&&mqState.wf==="screening"?(data.assignments||[]).find(x=>x.id===i.id):null,sgHtml=(asg0&&asg0.tag?" "+tagHtml(asg0.tag,asg0.suggest):"")+(asg0&&asg0.suggest?" "+sgBadge(asg0.suggest):"")+(asg0&&asg0.manual?" "+mrBadge(asg0.manual):"")+(asg0&&asg0.others?" "+othersHtml(asg0.others):"");
   const fullArticle=i.workflow==="screening"||i.workflow==="qc"?fullArticleActions(data.articles?.[i.pmid],i.pmid):"";
   const pick=mqPickOn&&i.kind==="article"?'<input type="checkbox" class="mqpick" data-mqpick="'+esc(i.id)+'"'+(mqSel.has(i.id)?" checked":"")+' aria-label="Select">':"";
   return '<article class="acard mq'+(i.overdue?" r-red":i.daysLeft!==null&&i.daysLeft<=NEAR_DAYS?" r-amber":"")+(pick?" haspick":"")+'">'+pick+'<div class="ac-main"><div class="ac-meta" style="margin:0 0 6px">'+prioBadge(i.priority)+' <span class="agechip" title="Weeks since the IRD">In queue week '+(Math.floor(ageDays/7)+1)+'</span>'+sgHtml+' '+(i.also&&i.also.length?'<span class="badge blue" title="Also found by these searches. Screened once.">also '+esc(i.also.join(", "))+'</span> ':"")+(i.flags||[]).map(f=>'<span class="badge '+(f==="serious"||f==="returned"?"red":"blue")+'">'+({icsr:"Likely ICSR",serious:"Serious",returned:"Returned"})[f]+'</span>').join(" ")+'</div><div class="ac-title" style="-webkit-line-clamp:2">'+esc(i.title)+'</div><div class="ac-meta">'+esc(i.ref)+(i.clientName?' · '+esc(i.clientName):"")+(i.molecule?' · '+esc(i.molecule):"")+'</div>'+irdLine(i.ird,i.due,i.daysLeft,WF_NAME[i.workflow]+" due")+(i.override?'<div class="sub">Date set by a manager'+(i.override.reason?': '+esc(i.override.reason):"")+'</div>':"")+'</div><div class="ac-side"><div class="sub">'+dueText(i)+'</div>'+fullArticle+act+'</div></article>';
@@ -12135,6 +12746,8 @@ function tagHtml(t,sg,full){if(!t)return "";let h="";
   else if(sg&&sg.value==="potential_icsr")h+=' <span class="badge" title="The label check runs automatically in the background">SmPC check queued</span>';
   return h;}
 const sgBadge=sg=>sg?'<span class="badge '+(sg.value==="excluded"?"":sg.value==="potential_icsr"?"red":"amber")+' sgb" title="'+esc(sg.why)+' (suggestion: you decide)">Suggests: '+esc(SG_LABEL[sg.value]||sg.value)+(sg.reason?" · "+esc(sg.reason.split(" (")[0]):"")+'</span>':"";
+// Manual review: no suggestion, because it is unclear whether the evidence is about people. The reason and the sentence come with it; nothing to accept.
+const mrBadge=m=>m?'<span class="badge amber sgb" title="'+esc(m.why)+(m.sentence?' · '+esc(m.sentence):'')+'">Manual review</span>':"";
 // One-by-one screening with the keyboard. R reject, I potential ICSR, S safety (aggregate), F full text needed, A accept the suggestion,
 // arrows or J/K to move, O to open PubMed, Esc to close. Keys are ignored while typing in the comment box.
 // Abstracts are not in the page data (they are long). absOf returns the cached text; absLoad fetches the missing ones for the given PMIDs.
@@ -12170,6 +12783,30 @@ function fcItems(){const me=data.viewer.email,mgr=data.viewer.role==="manager",a
 function fcOpen(){fcState.list=fcItems();fcState.i=0;if(!fcState.list.length){message("Nothing left to screen in your queue.");return;}fcState.open=true;
   let d=$("fcdlg");if(!d){d=document.createElement("dialog");d.id="fcdlg";d.className="fcdlg";document.body.appendChild(d);d.addEventListener("close",()=>{fcState.open=false;refresh();});d.addEventListener("click",fcClick);document.addEventListener("keydown",ev=>{if(fcState.open)fcKey(ev);});}
   fcDraw();d.showModal();}
+// The screener's safety decision, as guided steps: is there safety information; if so, do the four minimum criteria make it one reportable case.
+// The criteria start from what was read from the article (a proposal) and the screener ticks what is really there. Keys I, S, R, F and A still decide at once.
+const FC_CRIT=[["patient","Identifiable patient","Age, sex, initials or 'a patient'"],["reporter","Identifiable reporter","The authors count"],["drug","Suspect drug","The client's molecule is suspected"],["event","Adverse event","A reaction or outcome"]];
+function fcStepFor(a,sg){if(fcState.stepFor===a.id)return fcState.step;fcState.stepFor=a.id;fcState.step=sg?(sg.value==="excluded"?"reject":sg.value==="full_text_needed"?"":"safety"):"";return fcState.step;}
+function fcCritFor(a,art){const k=a.id;fcState.crit=fcState.crit||{};if(!fcState.crit[k]){const m=((art&&art.caseFacts)||{}).minimum||{};fcState.crit[k]={patient:!!m.patient,reporter:!!m.reporter,drug:!!m.drug,event:!!m.event,read:!!(art&&art.caseFacts)};}return fcState.crit[k];}
+function fcDecisionHtml(a,art,sg,reason){
+  const step=fcStepFor(a,sg),crit=fcCritFor(a,art),n=FC_CRIT.filter(c=>crit[c[0]]).length,ser=a.tag&&a.tag.ser;
+  const card=(attr,title,sub,on,key,tone)=>'<button type="button" class="sdcard'+(on?" on":"")+(tone?" "+tone:"")+'" '+attr+'><span class="sdct"><b>'+title+'</b>'+(key?'<kbd>'+key+'</kbd>':"")+'</span><span class="sub">'+sub+'</span></button>';
+  let h='<div class="sdec" role="group" aria-label="Safety decision"><div class="sdh"><span class="sdn">1</span><b>Does the article give safety information for '+esc((a.molecules||[])[0]||"this molecule")+'?</b></div>'+
+    '<div class="sdrow">'+card('data-fcstep="safety"',"Yes, safety present","Adverse event, reaction, overdose, misuse or another special situation",step==="safety","","")+card('data-fcstep="reject"',"No, reject","No safety information for the molecule",step==="reject","","")+'</div>'+
+    card('data-fcact="full_text_needed"',"Cannot tell from the abstract","Full text needed",false,"F","quiet");
+  if(step==="safety"){
+    h+='<div class="sdh"><span class="sdn">2</span><b>Is it one reportable case?</b><span class="sub" style="margin-left:auto">'+n+' of 4</span></div>'+
+      '<div class="sdcrit">'+FC_CRIT.map(c=>'<label><input type="checkbox" data-fccrit="'+c[0]+'"'+(crit[c[0]]?" checked":"")+'> <span><b>'+c[1]+'</b><span class="sub"> '+c[2]+'</span></span></label>').join("")+'</div>'+
+      '<div class="sub">'+(crit.read?"Ticks start from what was read in the article: check them.":"Nothing was read from the article yet: tick what you find.")+(ser==="serious"?' <span class="badge red">Serious</span>':ser==="non_serious"?' <span class="badge green">Non-serious</span>':"")+'</div>'+
+      '<div class="sdrow">'+card('data-fcact="potential_icsr"',"Potential ICSR",n===4?"All four criteria are there":"Only "+n+" of 4 criteria ticked",n===4,"I",n===4?"":"warn")+card('data-fcact="aggregate_safety"',"Safety (aggregate)","Safety information, but not one reportable patient",n<4,"S","")+'</div>';
+  }
+  h+='<div'+(step==="reject"?"":" hidden")+'><div class="sdh"><span class="sdn">2</span><b>Why reject?</b></div><label class="sub" for="fcreason">Reason</label><select id="fcreason">'+reasonsFor(a.client).map(r=>'<option value="'+esc(r)+'"'+(r===reason?" selected":"")+'>'+esc(reasonLabel(a.client,r))+'</option>').join("")+'</select></div>';
+  h+='<label class="sub" for="fcnote">Comment</label><input type="text" id="fcnote" placeholder="Topic, e.g. postoperative mortality after sugammadex versus neostigmine (exported as: The article discusses … Hence, the article is rejected)">';
+  if(step==="reject")h+='<button type="button" class="btn sdgo" data-fcact="excluded">Reject <kbd>R</kbd></button>';
+  return h+'<div class="sub sdkeys">Keys: I Potential ICSR · S Safety (aggregate) · R Reject · F Full text needed'+(sg?" · A accept the suggestion":"")+'</div></div>';
+}
+// Redraw after a step or a tick without losing the comment, the reading position or the focus.
+function fcRedraw(focusSel){const note=($("fcnote")||{}).value||"",abs=$("fcabs"),side=document.querySelector(".fcside"),at=abs?abs.scrollTop:0,st=side?side.scrollTop:0;fcDraw();const nn=$("fcnote");if(nn)nn.value=note;const a2=$("fcabs"),s2=document.querySelector(".fcside");if(a2)a2.scrollTop=at;if(s2)s2.scrollTop=st;const f=focusSel&&document.querySelector(".fcside "+focusSel);if(f)f.focus();}
 function fcDraw(){const d=$("fcdlg");if(!d)return;const L=fcState.list,a=L[fcState.i];if(!a){d.innerHTML='<div class="fcdone"><b>Done: nothing left in this list.</b><button type="button" class="btn" data-fcclose="1">Close</button></div>';return;}
   const art=data.articles[a.pmid]||{},sg=a.suggest;if(absMissing([a.pmid]).length||ftMissing([a.pmid]).length){const at=a.pmid;Promise.all([absLoad([at].concat(L.slice(fcState.i+1,fcState.i+4).map(x=>x.pmid))),ftLoad([at])]).then(()=>{if(fcState.open&&(fcState.list[fcState.i]||{}).pmid===at)fcDraw();});}else{absLoad(L.slice(fcState.i+1,fcState.i+4).map(x=>x.pmid));ftLoad(L.slice(fcState.i+1,fcState.i+3).map(x=>x.pmid));}
   const cl=((data.clients||[]).find(c=>c.id===a.client)||{}).name||a.portfolio,names=(a.molecules||[]).map(m=>String(m).toLowerCase());
@@ -12191,11 +12828,10 @@ function fcDraw(){const d=$("fcdlg");if(!d)return;const L=fcState.list,a=L[fcSta
     '<div class="fcgrid"><div class="fcread">'+jump+'<div class="fcabs" id="fcabs">'+body+'</div></div>'+
     '<aside class="fcside" aria-label="Decision">'+
     (sg?'<div class="fcsg">'+sgBadge(sg)+' <span class="sub">'+esc(sg.why)+'</span> <button type="button" class="btn sm" data-fcact="accept">Accept suggestion <kbd>A</kbd></button></div>':"")+
+    (!sg&&a.manual?'<div class="fcsg" style="display:grid;gap:4px">'+mrBadge(a.manual)+'<span class="sub">'+esc(a.manual.why)+'</span>'+(a.manual.sentence?'<span class="sub">“'+esc(a.manual.sentence)+'”</span>':'')+'</div>':"")+
     (art.smpc&&art.smpc.checks&&art.smpc.checks.length?'<div class="fcsg" style="display:grid"><span style=\"font-weight:700;color:var(--fg)\">Label check (SmPC)</span>'+art.smpc.checks.slice(0,5).map(c=>'<span class="sub"><b>'+esc(c.term)+'</b>: '+esc(c.listedness==='listed'?'listed':c.listedness==='similar'?'similar wording':'not found')+(c.section?' · '+esc(c.section):'')+'</span>').join('')+'<span class="sub">'+esc(art.smpc.note||'')+'</span></div>':'')+
     (a.others&&a.others.length?'<div class="fcsg" style="background:color-mix(in srgb,var(--blue) 10%,var(--card))"><b>Same article for other clients:</b> '+a.others.map(x=>esc(x.client)+": <b>"+esc(x.decision)+"</b>"+(x.reason?" ("+esc(x.reason.split(" (")[0])+")":"")).join(" · ")+'</div>':"")+
-    '<label class="sub" for="fcreason">Reason, if rejecting</label><select id="fcreason">'+reasonsFor(a.client).map(r=>'<option value="'+esc(r)+'"'+(r===reason?" selected":"")+'>'+esc(reasonLabel(a.client,r))+'</option>').join("")+'</select>'+
-    '<label class="sub" for="fcnote">Comment</label><input type="text" id="fcnote" placeholder="Topic, e.g. postoperative mortality after sugammadex versus neostigmine (exported as: The article discusses … Hence, the article is rejected)">'+
-    '<div class="fcacts"><button type="button" class="btn" data-fcact="potential_icsr">Potential ICSR <kbd>I</kbd></button><button type="button" class="btn outline" data-fcact="aggregate_safety">Safety (aggregate) <kbd>S</kbd></button><button type="button" class="btn outline" data-fcact="full_text_needed">Full text needed <kbd>F</kbd></button><button type="button" class="btn outline" data-fcact="excluded">Reject <kbd>R</kbd></button></div>'+'<div class="sub">Ask for a document</div><div class="fcdoc"><button type="button" class="btn outline sm" data-docnew="fulltext" data-aid="'+esc(a.id)+'">Request full text</button><button type="button" class="btn outline sm" data-docnew="translation" data-aid="'+esc(a.id)+'">Request translation</button></div>'+
+    fcDecisionHtml(a,art,sg,reason)+'<div class="sub">Ask for a document</div><div class="fcdoc"><button type="button" class="btn outline sm" data-docnew="fulltext" data-aid="'+esc(a.id)+'">Request full text</button><button type="button" class="btn outline sm" data-docnew="translation" data-aid="'+esc(a.id)+'">Request translation</button></div>'+
     '<div class="fcnav sub"><button type="button" class="linkbtn" data-fcmove="-1">&larr; Previous <kbd>K</kbd></button><button type="button" class="linkbtn" data-fcmove="1">Next <kbd>J</kbd> &rarr;</button></div><div class="sub">O open PubMed · Esc close</div></aside></div>';
 }
 const docState={kind:"",workflow:""};
@@ -12230,7 +12866,9 @@ function fcKey(ev){if(ev.ctrlKey||ev.metaKey||ev.altKey)return;if(ev.target&&(ev
   else if(k==="j"||k==="arrowright"){ev.preventDefault();fcState.i=Math.min(fcState.list.length-1,fcState.i+1);fcDraw();}
   else if(k==="k"||k==="arrowleft"){ev.preventDefault();fcState.i=Math.max(0,fcState.i-1);fcDraw();}
   else if(k==="o"&&a){ev.preventDefault();window.open("https://pubmed.ncbi.nlm.nih.gov/"+a.pmid+"/","_blank","noopener");}}
-function fcClick(ev){const t=ev.target.closest("[data-fcact],[data-fcmove],[data-fcclose]");if(!t)return;
+function fcClick(ev){const t=ev.target.closest("[data-fcact],[data-fcmove],[data-fcclose],[data-fcstep],[data-fccrit],[data-fcjump],[data-fcfetch]");if(!t)return;
+  if(t.dataset.fcstep){fcState.step=fcState.step===t.dataset.fcstep?"":t.dataset.fcstep;fcRedraw();return;}
+  if(t.dataset.fccrit){const a=fcState.list[fcState.i];if(!a||!fcState.crit||!fcState.crit[a.id])return;fcState.crit[a.id][t.dataset.fccrit]=t.checked;fcRedraw("[data-fccrit="+t.dataset.fccrit+"]");return;}
   if(t.dataset.fcclose){$("fcdlg").close();return;}
   if(t.dataset.fcjump!==undefined){const hs=document.querySelectorAll("#fcabs .ftsh"),h=hs[Number(t.dataset.fcjump)];if(h)h.scrollIntoView({block:"start",behavior:"smooth"});return;}
   if(t.dataset.fcfetch){const at=(fcState.list[fcState.i]||{}).pmid;if(!at||fcState.fetching)return;fcState.fetching=true;fcDraw();api("article-evidence",{pmid:at}).then(r=>{const x=(data.articles||{})[at];if(x){if(r.fullText)x.fullTextKey=x.fullTextKey||"stored";x.fullTextStatus=r.fullTextStatus;x.fullTextOrigin=r.fullTextOrigin;if(r.screenshot)x.screenshotKey=x.screenshotKey||"stored";}delete ftCache[at];fcState.ev={pmid:at,note:r.fullText?"Full text captured.":(r.fullTextStatus||"No open full text was found.")};}).catch(e=>{fcState.ev={pmid:at,note:e.message||"Could not fetch."};}).finally(()=>{fcState.fetching=false;ftLoad([at]).then(()=>fcDraw());});return;}
@@ -13359,22 +13997,68 @@ function dbCountsWire(){const f=$("dbcfrom"),t=$("dbcto");if(!f)return;const cs=
   const tb=$("dbcteam");if(tb)tb.onclick=async e=>{const b=e.currentTarget;b.disabled=true;try{const r=await api("team-counts",{from:dbcState.from,to:dbcState.to});if(!(r.teams||[]).length)message("No teams yet: a manager adds them on the Allocation tab. The image lists everyone under Not in a team.");alcTeamImage(r,{from:dbcState.from,to:dbcState.to});}catch(err){message(err.message,true);}b.disabled=false;};
   if(dbcState.open)dbCountsShow();}
 async function dbCountsShow(){const o=$("dbcout");if(!o)return;o.innerHTML='<div class="sub">Counting…</div>';try{const r=await api("pulled-articles",{from:dbcState.from,to:dbcState.to,client:dbcState.client});o.innerHTML=paCountsTable(r)||'<div class="sub">No articles in these dates.</div>';}catch(e){o.innerHTML='<div class="sub">'+esc(e.message)+'</div>';}}
+// Interactive dashboards: every number, client, molecule, person and day on a workflow dashboard opens the items behind it, right on the dashboard.
+const DBM_CHIPS=[["open","All open"],["overdue","Overdue"],["dueToday","Due today"],["thisWeek","Next 5 days"],["high","High priority"],["serious","Serious"],["icsr","Likely case reports"],["returned","Sent back by QC"],["unassigned","Unassigned"]];
+let dbDrillState=null;
+function dbDrillFacets(d){const out=[];if(d.clientName)out.push(d.clientName);if(d.molecule)out.push(d.molecule);if(d.ownerName)out.push(d.ownerName);if(d.due)out.push("due "+d.due);return out;}
+function dbDrill(opts){dbDrillState={metric:"open",text:"",shown:50,sort:"priority",...(dbDrillState&&opts.keep?dbDrillState:{}),...opts};delete dbDrillState.keep;dbDrillLoad(true);}
+async function dbDrillLoad(scroll){
+  const box=$("dbdrill");if(!box||!dbDrillState)return;const d=dbDrillState;
+  box.innerHTML='<section><div class="body"><div class="sub">Loading…</div></div></section>';
+  try{
+    const r=await api("dashboard-items",{workflow:dbState.wf,person:dbState.person||undefined,client:d.client!==undefined?d.client:dbState.client,molecule:d.molecule||undefined,owner:d.owner,due:d.due||undefined,metric:d.metric,text:d.text||undefined});
+    if(!$("dbdrill")||dbDrillState!==d)return;d.last=r;dbDrillPaint();
+    if(scroll){const s=$("dbdrill");if(s&&s.scrollIntoView)s.scrollIntoView({block:"start",behavior:"smooth"});}
+  }catch(e){box.innerHTML='<section><div class="body"><div class="sub">'+esc(e.message)+'</div></div></section>';}
+}
+function dbDrillSorted(items){const d=dbDrillState,l=items.slice();if(d.sort==="due")l.sort((a,b)=>String(a.due||"9").localeCompare(String(b.due||"9")));else if(d.sort==="ird")l.sort((a,b)=>String(a.ird||"").localeCompare(String(b.ird||"")));return l;}
+function dbDrillPaint(){
+  const box=$("dbdrill"),d=dbDrillState;if(!box||!d||!d.last)return;const r=d.last,mgr=data.viewer.role==="manager",facets=dbDrillFacets(d);
+  const chips='<div class="fbar">'+DBM_CHIPS.map(c=>'<button type="button" class="fchip'+(d.metric===c[0]?" on":"")+'" data-dbdm="'+c[0]+'">'+c[1]+'</button>').join("")+'</div>';
+  const tools='<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:end;margin:8px 0"><label class="fl"><span class="sub">Find</span><input type="search" id="dbdtext" value="'+esc(d.text)+'" placeholder="PMID, title, molecule" autocomplete="off"></label><label class="fl"><span class="sub">Order</span><select id="dbdsort"><option value="priority"'+(d.sort==="priority"?" selected":"")+'>Most urgent first</option><option value="due"'+(d.sort==="due"?" selected":"")+'>Due date</option><option value="ird"'+(d.sort==="ird"?" selected":"")+'>Oldest IRD</option></select></label><button type="button" class="btn outline sm" data-dbdcsv="1"'+(r.items.length?"":" disabled")+'>Download CSV</button><button type="button" class="btn outline sm" data-dbdplan="1">Open in Planner</button><button type="button" class="btn outline sm" data-dbdclose="1" style="margin-left:auto">Close</button></div>';
+  const list=dbDrillSorted(r.items),shown=list.slice(0,d.shown);
+  const head='<div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap"><h3 style="margin:0">'+esc(r.metricLabel)+(facets.length?' · '+facets.map(esc).join(" · "):"")+'</h3><span class="sub">'+r.total+' item'+(r.total===1?"":"s")+(r.total>r.items.length?", first "+r.items.length+" listed":"")+'</span>'+(facets.length?'<button type="button" class="linkbtn" data-dbdall="1">Show all of '+esc(WF_NAME[dbState.wf]||"this workflow")+'</button>':"")+'</div>';
+  box.innerHTML='<section class="dbdrill"><div class="body">'+head+chips+tools+(shown.length?'<div class="plist">'+shown.map(i=>planItem(i,mgr,(d.people||[]))).join("")+'</div>':'<div class="empty">Nothing here.</div>')+(list.length>shown.length?'<div style="margin-top:8px"><button type="button" class="btn outline sm" data-dbdmore="1">Show '+Math.min(50,list.length-shown.length)+' more</button></div>':"")+'</div></section>';
+}
+function dbDrillCsv(){const d=dbDrillState;if(!d||!d.last)return;const nl=String.fromCharCode(13,10),q=v=>{const s=String(v==null?"":v);return /[",;]/.test(s)||s.includes(String.fromCharCode(10))||/^[=+@]/.test(s)?'"'+(/^[=+@]/.test(s)?"'":"")+s.split('"').join('""')+'"':s;};
+  const rows=[["Reference","Title","Client","Molecule","Workflow","Owner","IRD","Due","Working days left","Overdue","Priority"]].concat(dbDrillSorted(d.last.items).map(i=>[i.ref,i.title,i.clientName||"",i.molecule||"",WF_NAME[i.workflow]||i.workflow,i.owner||"",i.ird||"",i.due||"",i.daysLeft==null?"":i.daysLeft,i.overdue?"yes":"",(i.priority&&i.priority.level)||""]));
+  const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([rows.map(r=>r.map(q).join(",")).join(nl)],{type:"text/csv;charset=utf-8"}));a.download="literasift-"+dbState.wf+"-"+d.metric+"-"+istDay()+".csv";document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove();},500);}
+function dbDrillWire(people){
+  const box=$("dbbox");if(!box)return;if(dbDrillState){dbDrillState.people=people;dbDrillLoad(false);}
+  if(box.dataset.drillWired)return;box.dataset.drillWired="1";
+  box.addEventListener("click",ev=>{const t=ev.target.closest("[data-dbm],[data-dbcl],[data-dbmol],[data-dbowner],[data-dbdm],[data-dbdmore],[data-dbdclose],[data-dbdall],[data-dbdcsv],[data-dbdplan]");if(!t||t.closest(".plitem"))return;
+    if(t.dataset.dbm){dbDrill({metric:t.dataset.dbm,people});return;}
+    if(t.dataset.dbcl!==undefined){dbDrill({client:t.dataset.dbcl,clientName:t.dataset.dbname||"",molecule:"",people});return;}
+    if(t.dataset.dbmol!==undefined){dbDrill({client:t.dataset.dbmolcl||"",clientName:t.dataset.dbname||"",molecule:t.dataset.dbmol,people});return;}
+    if(t.dataset.dbowner!==undefined){dbDrill({owner:t.dataset.dbowner,ownerName:t.dataset.dbname||"Unassigned",people});return;}
+    const d=dbDrillState;if(!d)return;
+    if(t.dataset.dbdm){d.metric=t.dataset.dbdm;d.shown=50;dbDrillLoad(false);return;}
+    if(t.dataset.dbdmore){d.shown+=50;dbDrillPaint();return;}
+    if(t.dataset.dbdall){dbDrill({metric:d.metric,people});return;}
+    if(t.dataset.dbdcsv){dbDrillCsv();return;}
+    if(t.dataset.dbdplan){plState.wf=dbState.wf;plState.sel=d.metric==="overdue"?"overdue":(d.due||"");tab="Planner";render();return;}
+    if(t.dataset.dbdclose){dbDrillState=null;$("dbdrill").innerHTML="";return;}
+  });
+  let tm=null;box.addEventListener("input",ev=>{if(ev.target.id!=="dbdtext"||!dbDrillState)return;clearTimeout(tm);const v=ev.target.value;tm=setTimeout(()=>{dbDrillState.text=v;dbDrillLoad(false).then(()=>{const f=$("dbdtext");if(f){f.focus();try{f.setSelectionRange(v.length,v.length);}catch(e){}}});},300);});
+  box.addEventListener("keydown",ev=>{const t=ev.target;if((ev.key==="Enter"||ev.key===" ")&&t&&t.dataset&&t.dataset.dbmol!==undefined){ev.preventDefault();t.click();}});
+  box.addEventListener("change",ev=>{if(ev.target.id==="dbdsort"&&dbDrillState){dbDrillState.sort=ev.target.value;dbDrillPaint();}});
+}
 async function loadDashboard(){
   const box=$("dbbox");if(!box)return;const mgr=data.viewer.role==="manager",allowed=wfAllowed();if(!allowed.includes(dbState.wf))dbState.wf=allowed[0];
   try{
     const r=await api("dashboard",{workflow:dbState.wf,person:mgr?dbState.person:undefined,client:dbState.client});if(!$("dbbox"))return;
-    const k=r.kpi,tile=(l,n,t,go)=>'<div class="qstat'+(go?" click":"")+'"'+(go?' data-plgo="'+go+'"':"")+'><span class="sub">'+l+'</span><b'+(t&&n?' style="color:var(--'+t+')"':"")+'>'+n+'</b></div>';
+    const k=r.kpi,tile=(l,n,t,m)=>(m?'<button type="button" class="qstat click" data-dbm="'+m+'" title="Show these items">':'<div class="qstat">')+'<span class="sub">'+l+'</span><b'+(t&&n?' style="color:var(--'+t+')"':"")+'>'+n+'</b>'+(m?'</button>':'</div>');
     const tabs='<div class="steptiles">'+allowed.map(w=>'<button type="button" class="steptile'+(w===dbState.wf?" on":"")+'" data-dbwf="'+w+'"><span class="st-n">'+({screening:"1",qc:"2",medical:"3"})[w]+'</span><span class="st-t"><b>'+WF_NAME[w]+'</b><span class="sub">'+({screening:"Screen and route to QC",qc:"Check and route on",medical:"Review, sign, release"})[w]+'</span></span></button>').join("")+'</div>';
     const who=mgr?'<label class="fl" style="max-width:260px;margin:6px 0 12px"><span class="sub">Show</span><select id="dbperson"><option value="">Everyone</option>'+r.people.filter(p=>p.email).map(p=>'<option value="'+esc(p.email)+'"'+(dbState.person===p.email?" selected":"")+'>'+esc(p.name)+'</option>').join("")+'</select></label>':"";
     const dtile=(l,n,kind)=>'<button type="button" class="qstat click" data-docreq="'+kind+'" title="Show who asked, the IRD and why"><span class="sub">'+l+'</span><b'+(n?' style="color:var(--amber)"':'')+'>'+n+'</b></button>';
-    const strip='<div class="qstrip">'+tile("Open",k.open,"")+tile("Overdue",k.overdue,"red","overdue")+tile("Due today",k.dueToday,"amber")+tile("Next 5 days",k.thisWeek,"")+tile("High priority",k.high,"red")+tile("Done in 7 days",r.completed7d,"green")+(r.onTimeRate!==null?tile("On time",r.onTimeRate+"%",r.onTimeRate>=90?"green":"amber"):"")+'</div>';
+    const strip='<div class="qstrip">'+tile("Open",k.open,"","open")+tile("Overdue",k.overdue,"red","overdue")+tile("Due today",k.dueToday,"amber","dueToday")+tile("Next 5 days",k.thisWeek,"","thisWeek")+tile("High priority",k.high,"red","high")+tile("Done in 7 days",r.completed7d,"green")+(r.onTimeRate!==null?tile("On time",r.onTimeRate+"%",r.onTimeRate>=90?"green":"amber"):"")+'</div>';
     const bars=workloadInfographic(r.days);
     const cl=Object.entries(r.byClient).map(([c,ms])=>{const tot=Object.values(ms).reduce((n,m)=>n+m.open,0);return '<div class="row" style="align-items:flex-start"><span><b>'+esc(c)+'</b><div class="sub">'+Object.entries(ms).map(([m,v])=>esc(m)+' '+v.open+(v.overdue?' <span style="color:var(--red)">('+v.overdue+' late)</span>':"")).join(" · ")+'</span></span><b style="margin-left:auto;padding-left:14px">'+tot+'</b></div>';}).join("");
-    const maxOpen=Math.max(1,...(r.clientCards||[]).map(c=>c.open)),card=c=>'<div class="ccard'+(c.overdue?" late":"")+'"><div class="cc-top"><b>'+esc(c.client)+'</b><span class="sub">'+(c.nextDue?"next due "+esc(c.nextDue):"")+'</span></div><div class="cc-bar"><i style="width:'+Math.round(c.open/maxOpen*100)+'%"></i></div><div class="cc-nums"><span><b>'+c.open+'</b> open</span><span'+(c.overdue?' style="color:var(--red)"':"")+'><b>'+c.overdue+'</b> overdue</span><span><b>'+c.high+'</b> high</span><span><b>'+c.serious+'</b> serious</span></div><div class="cc-nums"><span><b>'+(c.articles||0)+'</b> articles pulled</span><span><b>'+(c.pulledWeek||0)+'</b> in the last 7 days</span></div>'+c.molecules.map(m=>'<div class="cc-row"><span>'+esc(m.molecule)+'</span><span class="sub">'+m.open+(m.overdue?' · <b style="color:var(--red)">'+m.overdue+' late</b>':"")+(m.serious?' · '+m.serious+' serious':"")+(m.nextDue?' · due '+esc(m.nextDue):"")+'</span></div>').join("")+'</div>';
+    const maxOpen=Math.max(1,...(r.clientCards||[]).map(c=>c.open)),card=c=>'<div class="ccard'+(c.overdue?" late":"")+'"><div class="cc-top"><button type="button" class="linkbtn" data-dbcl="'+esc(c.id||"none")+'" data-dbname="'+esc(c.client)+'" title="Show the open items for this client"><b>'+esc(c.client)+'</b></button><span class="sub">'+(c.nextDue?"next due "+esc(c.nextDue):"")+'</span></div><div class="cc-bar"><i style="width:'+Math.round(c.open/maxOpen*100)+'%"></i></div><div class="cc-nums"><span><b>'+c.open+'</b> open</span><span'+(c.overdue?' style="color:var(--red)"':"")+'><b>'+c.overdue+'</b> overdue</span><span><b>'+c.high+'</b> high</span><span><b>'+c.serious+'</b> serious</span></div><div class="cc-nums"><span><b>'+(c.articles||0)+'</b> articles pulled</span><span><b>'+(c.pulledWeek||0)+'</b> in the last 7 days</span></div>'+c.molecules.map(m=>'<div class="cc-row click" role="button" tabindex="0" data-dbmol="'+esc(m.molecule)+'" data-dbmolcl="'+esc(c.id||"none")+'" data-dbname="'+esc(c.client)+'" title="Show the open items for this molecule"><span>'+esc(m.molecule)+'</span><span class="sub">'+m.open+(m.overdue?' · <b style="color:var(--red)">'+m.overdue+' late</b>':"")+(m.serious?' · '+m.serious+' serious':"")+(m.nextDue?' · due '+esc(m.nextDue):"")+'</span></div>').join("")+'</div>';
     const clSec='<section style="grid-column:1/-1"><div class="body"><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 10px"><h3 style="margin:0">Clients and molecules</h3>'+((r.clients||[]).length?'<select id="dbclient" aria-label="Client"><option value="">All clients</option>'+r.clients.map(c=>'<option value="'+esc(c.id)+'"'+(dbState.client===c.id?" selected":"")+'>'+esc(c.name)+'</option>').join("")+'</select>':"")+(data.clientAdmin?'<button type="button" class="btn outline sm" data-go-clients="1" style="margin-left:auto">Manage in Clients</button>':"")+'</div>'+((r.clientCards||[]).length?'<div class="ccgrid">'+r.clientCards.map(card).join("")+'</div>':'<div class="empty">Nothing open.</div>')+'</div></section>';
-    const ppl=mgr?'<section><div class="body"><h3 style="margin:0 0 6px">People</h3>'+table(["Person","Open","Overdue","High","Done 7d","Capacity"],r.people.map(p=>['<b>'+esc(p.name)+'</b>',String(p.open),p.overdue?'<b style="color:var(--red)">'+p.overdue+'</b>':"0",String(p.high),String(p.completed7d),p.capacity?String(p.capacity):"-"]),"No one has work here.")+'</div></section>':"";
+    const ppl=mgr?'<section><div class="body"><h3 style="margin:0 0 6px">People</h3>'+table(["Person","Open","Overdue","High","Done 7d","Capacity"],r.people.map(p=>['<button type="button" class="linkbtn" data-dbowner="'+esc(p.email)+'" data-dbname="'+esc(p.name)+'"><b>'+esc(p.name)+'</b></button>',String(p.open),p.overdue?'<b style="color:var(--red)">'+p.overdue+'</b>':"0",String(p.high),String(p.completed7d),p.capacity?String(p.capacity):"-"]),"No one has work here.")+'</div></section>':"";
     const nx='<h3 class="cg-title">Next up</h3>'+(r.next.length?'<div class="plist">'+r.next.map(i=>planItem(i,mgr,[])).join("")+'</div>':'<div class="empty">Nothing waiting.</div>');
-    box.innerHTML=dbCountsHtml()+tabs+who+strip+'<div class="qstrip" style="margin-top:8px">'+dtile("Full texts required",(r.docReq||{}).fulltext||0,"fulltext")+dtile("Translations required",(r.docReq||{}).translation||0,"translation")+'</div>'+'<p class="sub" style="margin:0 0 12px">'+esc(r.label)+': '+r.timeline.days+' working days from the IRD'+(r.workflow==="screening"?" to screen and route to QC":"")+'. Managers can change the days per molecule on the Clients page.</p>'+'<div id="dbcaseactivity"></div>'+casesMixHtml(r)+'<div class="dgrid">'+bars+clSec+'</div>'+ppl+nx;dbCountsWire();dashboardCaseActivityWire(r.caseActivity||[]);
+    box.innerHTML=dbCountsHtml()+tabs+who+strip+'<div class="qstrip" style="margin-top:8px">'+dtile("Full texts required",(r.docReq||{}).fulltext||0,"fulltext")+dtile("Translations required",(r.docReq||{}).translation||0,"translation")+'</div>'+'<div id="dbdrill"></div>'+'<p class="sub" style="margin:0 0 12px">'+esc(r.label)+': '+r.timeline.days+' working days from the IRD'+(r.workflow==="screening"?" to screen and route to QC":"")+'. Managers can change the days per molecule on the Clients page.</p>'+'<div id="dbcaseactivity"></div>'+casesMixHtml(r)+'<div class="dgrid">'+bars+clSec+'</div>'+ppl+nx;dbCountsWire();dbDrillWire(r.people||[]);dashboardCaseActivityWire(r.caseActivity||[]);
   }catch(e){box.innerHTML='<div class="sub">'+esc(e.message)+'</div>';}
 }
 // Screened: Rejected and Safety present articles by client, with the DE comment highlighted, and a minimal QC re-check (Agree / Send back with a comment).
@@ -15053,14 +15737,92 @@ function spTabsHtml(mgr){
   const groups=[["saved","Saved searches","One search per molecule, by client",[["client","Saved searches"]]],
     ["oneoff","One-off search","Look something up and pull it",[["molecule","One molecule"],["query","PubMed query"]].concat(mgr?[["pmids","PMID list"]]:[])],
     ["alerts","Alerts and reconciliation","What is new this week"+(missed?" · "+missed+" missed":"")+", and the pulled articles",[["alerts","PubMed alerts"],["pulled","Pulled articles"]]],
-    ["other","Other sources","Europe PMC, OpenAlex, trials, regulators",[["world","Other sources"]].concat(mgr?[["posts","Patient posts"]]:[])]];
+    ["other","Other sources","Europe PMC, OpenAlex, trials, regulators",[["world","Other sources"]].concat(mgr?[["posts","Patient posts"]]:[])],
+    ["tools","Search toolkit","Check, build and plan searches; read what was pulled",[["tools","Toolkit"]]]];
   const cur=groups.find(g=>g[3].some(x=>x[0]===spState.tab))||groups[0];
-  const icons={saved:"Watchlists",oneoff:"Search",alerts:"Batches",other:"Discover"};
+  const icons={saved:"Watchlists",oneoff:"Search",alerts:"Batches",other:"Discover",tools:"Settings"};
   const tiles='<div class="work-modes" role="group" aria-label="Search and pull mode">'+groups.map(g=>
     '<button type="button" class="work-mode" aria-pressed="'+(g===cur)+'" data-sptab="'+g[3][0][0]+'">'+ic(icons[g[0]])+
     '<span><b>'+g[1]+'</b><span class="sub">'+g[2]+'</span></span></button>').join("")+'</div>';
   const sub=cur[3].length>1?'<div class="basisseg" role="radiogroup" aria-label="'+esc(cur[1])+'" style="margin:0 0 12px;width:fit-content">'+cur[3].map(x=>'<label><input type="radio" name="spsub" value="'+x[0]+'"'+(spState.tab===x[0]?" checked":"")+'><span><b>'+x[1]+'</b></span></label>').join("")+'</div>':"";
   return tiles+sub;
+}
+// The search toolkit: 90 features as small tools, each a form that the server runs (POST /api/sp-tool).
+let tkState={tool:"check",find:"",list:null,inputs:{},out:null,busy:false};
+const TK_NL=String.fromCharCode(10);
+function tkField(f,list){
+  const id="tkf-"+f.name,v=(tkState.inputs[tkState.tool]||{})[f.name],val=v===undefined?(f.value===undefined?"":f.value):v;
+  const lab=esc(f.label)+(f.optional?' <span class="sub">(optional)</span>':"");
+  if(f.type==="textarea")return '<label class="wide">'+lab+'<textarea id="'+id+'" data-tkf="'+esc(f.name)+'" rows="4"'+(f.placeholder?' placeholder="'+esc(f.placeholder)+'"':"")+'>'+esc(val)+'</textarea></label>';
+  if(f.type==="check")return '<label class="tkcheck"><input type="checkbox" id="'+id+'" data-tkf="'+esc(f.name)+'"'+(val===true?" checked":"")+'> '+esc(f.label)+'</label>';
+  if(f.type==="multi"){const on=Array.isArray(val)?val:[];return '<fieldset class="wide tkmulti"><legend>'+lab+'</legend>'+Object.entries(f.options||{}).map(([k,t])=>'<label><input type="checkbox" data-tkm="'+esc(f.name)+'" value="'+esc(k)+'"'+(on.includes(k)?" checked":"")+'> '+esc(t)+'</label>').join("")+'</fieldset>';}
+  let opts=null;
+  if(f.type==="select")opts=Object.entries(f.options||{});
+  if(f.type==="watch")opts=(f.optional?[["","Any molecule"]]:[]).concat(list.watches.map(w=>[w.id,w.label]));
+  if(f.type==="client")opts=(f.optional?[["","Any client"]]:[]).concat(list.clients.map(c=>[c.id,c.label]));
+  if(opts){if(!opts.length)return '<label>'+lab+'<select id="'+id+'" disabled><option>Nothing to choose yet</option></select></label>';
+    return '<label>'+lab+'<select id="'+id+'" data-tkf="'+esc(f.name)+'">'+opts.map(([k,t])=>'<option value="'+esc(k)+'"'+(String(val)===String(k)?" selected":"")+'>'+esc(t)+'</option>').join("")+'</select></label>';}
+  const type=f.type==="date"?"date":f.type==="number"?"number":"text";
+  return '<label>'+lab+'<input type="'+type+'" id="'+id+'" data-tkf="'+esc(f.name)+'" value="'+esc(val)+'"'+(f.placeholder?' placeholder="'+esc(f.placeholder)+'"':"")+'></label>';
+}
+function tkMatches(t,q){if(!q)return true;q=q.toLowerCase();return (t.label+" "+t.help+" "+t.features.join(" ")).toLowerCase().includes(q);}
+function tkToolHtml(list){
+  const t=list.tools.find(x=>x.id===tkState.tool)||list.tools[0];if(!t)return "";
+  tkState.tool=t.id;
+  const feats=t.features.length>1?'<details class="tkfeat"><summary>'+t.features.length+' features in this tool</summary><ul>'+t.features.map(x=>'<li>'+esc(x)+'</li>').join("")+'</ul></details>':"";
+  return '<div class="tktool"><h3>'+esc(t.label)+(t.live?' <span class="badge blue">asks PubMed</span>':"")+'</h3><p class="sub">'+esc(t.help)+'</p>'+feats+
+    '<form class="grid" id="tkform" data-own="1">'+t.fields.map(f=>tkField(f,list)).join("")+
+    '<div class="wide"><button class="btn" id="tkrun"'+(tkState.busy?" disabled":"")+'>'+(tkState.busy?"Working…":"Run")+'</button></div></form><div id="tkout">'+tkOutHtml()+'</div></div>';
+}
+function tkOutHtml(){
+  const r=tkState.out;if(!r)return "";
+  if(r.error)return '<div class="empty" role="alert">'+esc(r.error)+'</div>';
+  let h="";
+  if(r.summary)h+='<p class="tksum">'+(r.verdict?badge(r.verdict==="ok"?"OK":r.verdict==="error"?"Errors":"Check",r.verdict==="ok"?"green":r.verdict==="error"?"red":"amber")+" ":"")+esc(r.summary)+'</p>';
+  if(r.count!==undefined&&r.count!==null&&!r.summary)h+='<p class="tksum"><b>'+esc(r.count)+'</b> articles in PubMed.</p>';
+  if(r.query)h+='<label class="wide">Query<textarea id="tkq" rows="4" readonly>'+esc(r.query)+'</textarea></label><div class="tkbtns"><button type="button" class="btn outline sm" data-tkcopy="tkq">Copy</button> <button type="button" class="btn outline sm" data-tkuse="1">Use in a PubMed query pull</button></div>';
+  if(r.text)h+='<pre class="tktext" id="tktext">'+esc(r.text)+'</pre><div class="tkbtns"><button type="button" class="btn outline sm" data-tkcopy="tktext">Copy</button></div>';
+  if(r.table)h+=table(r.table.headers.map(esc),r.table.rows.map(row=>row.map(c=>esc(c))),"Nothing found.")+(r.table.rows.length?'<div class="tkbtns"><button type="button" class="btn outline sm" data-tkcsv="1">Download as CSV</button></div>':"");
+  if(r.link&&/^https:[/][/]pubmed[.]ncbi[.]nlm[.]nih[.]gov[/]/.test(r.link))h+='<p><a href="'+esc(r.link)+'" target="_blank" rel="noopener">Open this search in PubMed</a></p>';
+  if(r.file)h+='<div class="tkbtns"><button type="button" class="btn sm" data-tkfile="1">Download '+esc(r.file.name)+'</button></div>';
+  return h||'<div class="empty">Done. Nothing to show.</div>';
+}
+function tkDownload(name,type,content){const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([content],{type:type+";charset=utf-8"}));a.download=name;document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove();},500);}
+function tkCsv(t){const cell=v=>{const s=String(v==null?"":v),f=/^[=+@-]/.test(s)&&!/^-[0-9.,]+$/.test(s);return /[",;]/.test(s)||s.includes(TK_NL)||s.includes(String.fromCharCode(13))||f?'"'+(f?"'":"")+s.split('"').join('""')+'"':s;};return [t.headers].concat(t.rows).map(r=>r.map(cell).join(",")).join(String.fromCharCode(13,10));}
+function tkPaint(){
+  const box=$("sptkbox"),list=tkState.list;if(!box||!list)return;
+  const groups=Object.entries(list.groups),shown=list.tools.filter(t=>tkMatches(t,tkState.find));
+  const pick='<div class="tkpick"><label>Find a tool<input type="search" id="tkfind" value="'+esc(tkState.find)+'" placeholder="e.g. dates, duplicates, MeSH" autocomplete="off"></label>'+
+    '<label>Tool<select id="tksel">'+groups.map(([g,name])=>{const ts=shown.filter(t=>t.group===g);return ts.length?'<optgroup label="'+esc(name)+'">'+ts.map(t=>'<option value="'+esc(t.id)+'"'+(t.id===tkState.tool?" selected":"")+'>'+esc(t.label)+'</option>').join("")+'</optgroup>':"";}).join("")+'</select></label>'+
+    '<p class="sub">'+list.features+' features in '+list.tools.length+' tools'+(tkState.find?" · "+shown.length+" match":"")+'.</p></div>';
+  if(shown.length&&!shown.some(t=>t.id===tkState.tool))tkState.tool=shown[0].id;
+  box.innerHTML=pick+(shown.length?tkToolHtml(list):'<div class="empty">No tool matches. Try another word.</div>');
+}
+function tkRead(){
+  const t=tkState.list&&tkState.list.tools.find(x=>x.id===tkState.tool);if(!t)return {};
+  const input={};for(const f of t.fields){
+    if(f.type==="multi"){input[f.name]=[...document.querySelectorAll('[data-tkm="'+f.name+'"]:checked')].map(x=>x.value);continue;}
+    const el=document.querySelector('[data-tkf="'+f.name+'"]');if(!el)continue;
+    input[f.name]=f.type==="check"?el.checked:el.value;}
+  tkState.inputs[t.id]=input;return input;
+}
+async function loadToolkit(){
+  const box=$("sptkbox");if(!box)return;
+  if(!tkState.list){try{tkState.list=await api("sp-tools",{});}catch(e){box.innerHTML='<div class="empty">'+esc(e.message)+'</div>';return;}}
+  tkPaint();
+  if(box.dataset.wired)return;box.dataset.wired="1";
+  box.addEventListener("input",ev=>{if(ev.target.id==="tkfind"){tkState.find=ev.target.value;const pos=ev.target.selectionStart;tkPaint();const f=$("tkfind");if(f){f.focus();try{f.setSelectionRange(pos,pos);}catch(e){}}}});
+  box.addEventListener("change",ev=>{if(ev.target.id==="tksel"){tkRead();tkState.tool=ev.target.value;tkState.out=null;tkPaint();}});
+  box.addEventListener("submit",async ev=>{if(ev.target.id!=="tkform")return;ev.preventDefault();if(tkState.busy)return;
+    const input=tkRead();tkState.busy=true;tkState.out=null;tkPaint();
+    try{tkState.out=await api("sp-tool",{tool:tkState.tool,input});}catch(e){tkState.out={error:e.message};}
+    tkState.busy=false;tkPaint();const o=$("tkout");if(o&&o.scrollIntoView)o.scrollIntoView({block:"nearest"});});
+  box.addEventListener("click",async ev=>{const b=ev.target.closest("button");if(!b)return;const r=tkState.out||{};
+    if(b.dataset.tkcopy){const el=$(b.dataset.tkcopy);const txt=el?(el.value!==undefined?el.value:el.textContent):"";try{await navigator.clipboard.writeText(txt);message("Copied.");}catch(e){if(el&&el.select){el.select();document.execCommand("copy");message("Copied.");}}return;}
+    if(b.dataset.tkcsv&&r.table){tkDownload("literasift-"+tkState.tool+"-"+istDay()+".csv","text/csv",tkCsv(r.table));return;}
+    if(b.dataset.tkfile&&r.file){tkDownload(r.file.name,r.file.type||"text/plain",r.file.content);return;}
+    if(b.dataset.tkuse&&r.query){const q=r.query;spState.tab="query";cpState.out="";render();const ta=document.querySelector('#qpullform textarea[name="query"]');if(ta){ta.value=q;ta.focus();}message("The query is in the PubMed query pull. Choose the dates and client, then pull.");return;}
+  });
 }
 function spDateSync(){const h=$("spdatehint"),g=$("spbasisseg"),has=spState.from||spState.to;if(h)h.textContent=spDateHint();if(g)g.classList.toggle("off",!has);}
 // The date basis a client's molecules are always pulled by (the same rule as the server): its own choice, else the standard setting, else like a PubMed saved-search alert.
@@ -15145,6 +15907,7 @@ async function runPullJobs(btn,list,bodyFor,route,done){
     const own=new Map();rows.forEach(x=>{if(x&&Array.isArray(x.storedIds))x.storedIds.forEach(i=>{if(!own.has(i))own.set(i,[]);own.get(i).push(x.molecule);});});
     const ovc=(data.clients||[]).find(c=>c.id===cpState.client), once=ovc&&(ovc.overlap||(data.config||{}).overlapDefault)==="once";
     const spec=a=>{const low=a.map(n=>String(n).toLowerCase());const sp=a.filter((n,i)=>!low.some((m,k)=>k!==i&&m!==low[i]&&m.includes(low[i])));return (sp.length?sp:a).slice().sort()[0];};
+    const molLine=x=>{const m=x&&x.byMolecule;if(!m)return "";const e=Object.entries(m).sort((p,q)=>q[1]-p[1]||p[0].localeCompare(q[0]));return '<div class="sub sp-mols">'+(e.length?'Molecules: '+e.map(y=>'<b>'+esc(y[0])+'</b> '+y[1]).join(" · "):'No client molecule named in these articles')+(e.length&&x.noMolecule?' · '+x.noMolecule+' with none':"")+'</div>';};
     const shareNote=x=>{if(!x||!Array.isArray(x.storedIds))return "";const sh=x.storedIds.filter(i=>own.get(i).length>1);if(!sh.length)return "";const w=[...new Set(sh.flatMap(i=>own.get(i)))].filter(m=>m!==x.molecule);
       const cnt=x.storedIds.filter(i=>spec(own.get(i))===x.molecule).length;
       return '<div class="sub" style="color:var(--blue)">'+sh.length+' also found by '+esc(w.join(", "))+' (screened once)'+(once?' · counted here: '+cnt:'')+'</div>';};
@@ -15152,7 +15915,7 @@ async function runPullJobs(btn,list,bodyFor,route,done){
     if(runFor&&cpState.client!==runFor)return;
     cpState.outFor=runFor;cpState.out='<div class="purgesum" style="margin-top:12px"><b>'+(runName?esc(runName)+': ':'')+fin+' of '+list.length+' molecule'+(list.length===1?"":"s")+' done · '+(idsKnown?ids.size+' unique PMID'+(ids.size===1?"":"s")+' across them · ':'')+tot("retrieved")+' stored per molecule, '+tot("added")+' new this time</b><span class="sub">'+Math.round((Date.now()-started)/1000)+' s'+(late?' · '+late+' not complete: use Retry missing PMIDs':"")+(bad?' · '+bad+' failed: use Try again':"")+'</span>'+(runIds.length?'<span style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap"><button type="button" class="btn outline sm" data-xlsx="'+esc(runIds.join(","))+'">Excel (.xlsx)</button><button type="button" class="btn outline sm" data-recocsv="'+esc(runIds.join(","))+'">Reconciliation (CSV)</button></span>':"")+'</div>'+
     table(["Molecule","PubMed matched","Citation stored","Linked to molecule","Unavailable","New this time","Check",""],list.map((it,i)=>{const x=rows[i];
-      if(x)return ['<b>'+esc(x.molecule||it.name)+'</b>'+shareNote(x)+(x.portfolio?'<div class="sub">'+esc(x.portfolio)+(x.names?' · +'+x.names+' approved name'+(x.names===1?"":"s"):"")+'</div>':"")+(x.modeLabel?'<div class="sub">'+esc(x.modeLabel)+' · '+esc(x.dateBasisLabel||"")+(x.from?' · '+esc(x.from)+' to '+esc(x.to)+' inclusive':' · all dates')+(x.queryVersion?' · query v'+esc(String(x.queryVersion)):"")+'</div>':"")+(x.term?'<details class="sub"><summary>Executed term</summary><code>'+esc(x.term)+'</code>'+(x.translation?'<div><b>PubMed read it as</b> <code>'+esc(x.translation)+'</code></div>':"")+'</details>':"")+(x.pubmedUrl?'<div class="sub"><a href="'+esc(x.pubmedUrl)+'" target="_blank" rel="noopener">Same search on PubMed</a></div>':""),
+      if(x)return ['<b>'+esc(x.molecule||it.name)+'</b>'+shareNote(x)+molLine(x)+(x.portfolio?'<div class="sub">'+esc(x.portfolio)+(x.names?' · +'+x.names+' approved name'+(x.names===1?"":"s"):"")+'</div>':"")+(x.modeLabel?'<div class="sub">'+esc(x.modeLabel)+' · '+esc(x.dateBasisLabel||"")+(x.from?' · '+esc(x.from)+' to '+esc(x.to)+' inclusive':' · all dates')+(x.queryVersion?' · query v'+esc(String(x.queryVersion)):"")+'</div>':"")+(x.term?'<details class="sub"><summary>Executed term</summary><code>'+esc(x.term)+'</code>'+(x.translation?'<div><b>PubMed read it as</b> <code>'+esc(x.translation)+'</code></div>':"")+'</details>':"")+(x.pubmedUrl?'<div class="sub"><a href="'+esc(x.pubmedUrl)+'" target="_blank" rel="noopener">Same search on PubMed</a></div>':""),
         x.error?"-":num(x.expected),x.error?"-":num(x.withCitation!=null?x.withCitation:x.retrieved),x.error?"-":num(x.linked),x.error?"-":num(x.unavailable),x.error?"-":String(x.added),
         check(x)+(x.alertExtra?(x.alertExtra.error?'<div class="sub" style="color:var(--amber)">Alert check: '+esc(x.alertExtra.error)+'</div>':x.alertExtra.found?'<div class="sub" style="color:var(--blue)">Like PubMed alerts: '+x.alertExtra.found+' more added to PubMed in these dates ('+x.alertExtra.added+' pulled now'+(x.alertExtra.already?", "+x.alertExtra.already+" already in the app":"")+')</div>':'<div class="sub">Like PubMed alerts: nothing more</div>'):"")+(x.pmc?(x.pmc.error?'<div class="sub" style="color:var(--amber)">PubMed Central: '+esc(x.pmc.error)+'</div>':'<div class="sub">PubMed Central: '+x.pmc.found+' found, '+x.pmc.added+' new</div>'):"")+(x.mode==="precise"&&x.siteCount!=null&&x.siteCount>(x.retrieved||0)*1.15?'<div class="sub" style="color:var(--amber)">PubMed default finds '+x.siteCount+'.</div>':""),
         x.error?'<button type="button" class="btn outline sm" data-cpretry="'+i+'">Try again</button>':(!x.complete&&x.runId?'<button type="button" class="btn outline sm" data-runrepair="'+esc(x.runId)+'" data-row="'+i+'">Retry missing PMIDs</button>':"")];
@@ -15756,6 +16519,7 @@ function render() {
     else if(sp==="pulled")body=panel("Pulled articles",'<div id="pabox"><div class="skel"></div></div>',"Every article pulled that you can see, by IRD. Copy pastes as a table into Excel, Outlook or Word.");
     else if(sp==="pmids"&&manager)body=panel("Batch by PMID list",'<form class="grid" data-route="pmid-batch"><label class="wide">PMIDs (one per line, optionally followed by a name; or comma separated)<textarea name="text" rows="5" required placeholder="123456  Smith_2020&#10;789012  Jones_2021&#10;345678,901234"></textarea></label><label>Client<input name="portfolio" required list="pfopts" placeholder="Choose, or type a new one" autocomplete="off"><datalist id="pfopts">'+[...new Set((data.watches||[]).map(w=>w.portfolio))].map(p=>'<option value="'+esc(p)+'">').join("")+'</datalist></label><label>Molecule (optional)<input name="molecule"></label><div><button class="btn">Add and fetch full texts</button></div></form><div style="margin-top:8px"><button type="button" class="btn outline" data-assignmol="1" title="Files the articles of the client that have no molecule under the molecules they belong to">Sort unsorted articles by molecule</button> <span class="sub">Uses the title, abstract and keywords of each article and the search of each molecule. Pick the client above first.</span></div>',"For lists of articles you already have: each PMID is read from PubMed, enters the screening queue and Synchrony like any other article, and its full text is looked up in every open source. Afterwards, Recent pulls offers a list of the PMIDs that could not be fetched, in the same format, to try again once you have the files.");
     else if(sp==="posts"&&manager)body=panel("Patient-reported posts",'<form class="grid" data-route="social-add"><label class="wide">Post text (several posts: separate with a line of three dashes)<textarea name="text" rows="5" required placeholder="Paste a patient or forum post that mentions a medicine and a problem"></textarea></label><label>Platform<select name="platform"><option>Reddit</option><option>X (Twitter)</option><option>Facebook</option><option>Patient forum</option><option>Other</option></select></label><label>Link to the post (optional)<input name="url" placeholder="https://"></label><label>Posted on (optional)<input name="postedAt" type="date"></label><label>Client<input name="portfolio" required list="pfopts" placeholder="Choose, or type a new one" autocomplete="off"></label><label>Molecule (optional)<input name="molecule"></label><div><button class="btn">Add posts</button></div></form>',"Names, e-mail addresses, phone numbers, handles, links and ID numbers are masked before anything is stored. Posts are added by hand, never collected automatically: platform terms and privacy law restrict that. Each post is screened for events like an article, with a confidence and the reasons for it, and can become a Synchrony case marked as a patient report. Social reports are unverified and the reporter cannot be contacted.");
+    else if(sp==="tools")body=panel("Search toolkit",'<div id="sptkbox"><div class="skel"></div></div>',"Check and build PubMed queries, plan and audit pulls, and read what was pulled. Nothing here pulls or changes articles.");
     else body=worldPanelHtml();
     html=spTabsHtml(manager)+body+(manager&&(sp==="client"||sp==="molecule")?panel("Recent pulls",table(["Watchlist","Date range","Citations","Status",""],data.runs.slice(0,8).map(r=>[esc(r.portfolio+(r.molecule?" · "+r.molecule:"")),esc(r.from)+" → "+esc(r.to),r.count,badge(r.error||r.status,r.status==="Imported"?"green":"red"),r.status==="Imported"?'<button class="btn outline sm" data-pdfrun="'+esc(r.id)+'">PDF with screenshots</button>'+(String(r.query||"").startsWith("PMID list")?' <button class="btn outline sm" data-unfetched="'+esc(r.id)+'">Unfetched list (TSV)</button>':"")+(data.config.accounts?' <a class="btn outline sm" href="/host/run-tiles?run='+encodeURIComponent(r.id)+'" target="_blank" rel="noopener">Tile screenshot</a>':""):""]),"No pulls yet."),"",true):"");
   }
@@ -15930,6 +16694,7 @@ function render() {
   if(tab==="Allocation"&&$("alcbox"))loadAllocation();
   if(tab==="This Week"&&$("twbox"))loadThisWeek();
   if(tab==="Search & Pull"&&$("pabox"))loadPulled();
+  if(tab==="Search & Pull"&&$("sptkbox"))loadToolkit();
   if(tab==="Line Listing"&&$("llbox"))loadLineListing();
   if(tab==="Line Listing"&&$("paderbox"))loadPader();
   if(tab==="Planner"&&$("plbox"))loadPlanner();
@@ -16337,6 +17102,7 @@ document.addEventListener("click",event=>{
   if(target.dataset.showkey){const f=$("aikeyfield");if(f){f.type=f.type==="password"?"text":"password";target.textContent=f.type==="password"?"Show":"Hide";}return;}
   if(target.dataset.plwf!==undefined){plState.wf=target.dataset.plwf;loadPlanner();return;}
   if(target.dataset.plview){plState.view=target.dataset.plview;loadPlanner();return;}
+  if(target.dataset.plday&&tab==="Dashboard"&&$("dbdrill")&&target.closest("#dbbox")){dbDrill({due:target.dataset.plday,metric:"open",people:(dbDrillState&&dbDrillState.people)||[]});return;}
   if(target.dataset.plday){plState.sel=plState.sel===target.dataset.plday?"":target.dataset.plday;if(tab!=="Planner"){tab="Planner";render();return;}loadPlanner();return;}
   if(target.dataset.planchor!==undefined){const n=Number(target.dataset.planchor);plState.anchor=n===0?todayStr():addIso(plState.anchor||todayStr(),n*(plState.view==="week"?7:30));loadPlanner();return;}
   if(target.dataset.plgo){plState.sel=target.dataset.plgo==="planner"?"":"overdue";tab="Planner";render();return;}
@@ -16710,7 +17476,7 @@ function noteOpen(){let d=$("notedlg");if(!d){d=document.createElement("dialog")
     api("notifications-read",t.dataset.noteall?{all:true}:{ids:[t.dataset.noteread]}).then(()=>refresh()).then(()=>noteOpen()).catch(e=>message(e.message,true));});}
   const items=(data.notify||{}).items||[],tabs=(data.viewer.role==="manager"?["This Week","My Desk"]:["My Desk"]);
   d.innerHTML='<div style="display:flex;align-items:center;gap:8px;margin-bottom:8px"><h3 style="margin:0;margin-right:auto">Notifications</h3>'+(items.some(x=>!x.read)?'<button type="button" class="btn outline sm" data-noteall="1">Mark all read</button>':"")+'<button type="button" class="btn outline sm" data-noteclose="1">Close</button></div>'+
-    (items.length?items.map(n=>'<div class="card" style="padding:10px;margin-bottom:8px;'+(n.read?"opacity:.6":"border-left:4px solid "+(n.kind==="clock"?"#c0392b":"#0e6a5d"))+'"><div style="display:flex;gap:8px;align-items:baseline"><b style="font-size:14px;letter-spacing:0">'+esc(n.title)+'</b><span class="sub" style="margin-left:auto">'+esc(istT(n.at))+'</span></div><div class="sub" style="white-space:pre-line">'+esc(n.text)+'</div><div style="display:flex;gap:6px;margin-top:6px">'+(n.tab&&tabs.concat(["My Desk"]).includes(n.tab)?'<button type="button" class="btn sm" data-notego="'+esc(n.tab)+'">Open '+esc(n.tab)+'</button>':"")+(n.read?"":'<button type="button" class="btn outline sm" data-noteread="'+esc(n.id)+'">Mark read</button>')+'</div></div>').join(""):'<div class="empty">Nothing new. Work handed to you and clock warnings appear here.</div>');
+    (items.length?items.map(n=>'<div class="card" style="padding:10px;margin-bottom:8px;'+(n.read?"opacity:.6":"border-left:4px solid "+(n.kind==="clock"?"#c0392b":"#0e6a5d"))+'"><div style="display:flex;gap:8px;align-items:baseline"><b style="font-size:14px;letter-spacing:0">'+esc(n.title)+'</b><span class="sub" style="margin-left:auto">'+esc(istT(n.at))+(n.repeats>1?' · '+n.repeats+' times':'')+'</span></div><div class="sub" style="white-space:pre-line">'+esc(n.text)+'</div><div style="display:flex;gap:6px;margin-top:6px">'+(n.tab&&tabs.concat(["My Desk"]).includes(n.tab)?'<button type="button" class="btn sm" data-notego="'+esc(n.tab)+'">Open '+esc(n.tab)+'</button>':"")+(n.read?"":'<button type="button" class="btn outline sm" data-noteread="'+esc(n.id)+'">Mark read</button>')+'</div></div>').join(""):'<div class="empty">Nothing new. Work handed to you and clock warnings appear here.</div>');
   if(!d.open)d.showModal();}
 document.addEventListener("click",ev=>{if(ev.target.closest&&ev.target.closest("#bell"))noteOpen();});
 document.addEventListener("change",ev=>{const t=ev.target;if(t&&t.dataset&&t.dataset.wlev!==undefined){const w=document.querySelector('[data-wlwd="'+CSS.escape(t.dataset.wlev)+'"]');if(w)w.disabled=t.value!=="weekly";return;}if(t&&t.name==="spsub"){spState.tab=t.value;cpState.out="";render();return;}if(t&&t.name==="lookpick"){setLook(t.value);return;}if(t&&t.name==="densitypick"){setDensity(t.value);return;}if(t&&t.id==="notifyemail")api("notify-pref",{email:t.checked}).then(()=>{data.viewer.notifyEmail=t.checked;message(t.checked?"You will get emails.":"No emails; the bell still shows notices.");}).catch(e=>message(e.message,true));});
@@ -16825,7 +17591,8 @@ async function portalPage(request, env, path) {
   return new Response(page, { headers:{ ...headers, "Content-Type":"text/html; charset=utf-8", "Content-Security-Policy":"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" } });
 }
 export default {
-  buildPdf, logoLockup, FAVICON, parseDmeWorkbook, parseEuActions, euActionsFor, nextPaderPeriod, paderDue, suggestDecision, readAlertEmail, alertTermList, searchSpec, scheduleSlots, primaryMolecule, overlapCounts, pdfToText, buildFullTextEvidence, autoAdvance, addWorkingDays, workingDaysBetween, workItems, timelines, dashboardFor, deskQueues, assessmentMatrix, formatAgreement, jobsBoard, evidenceKind, deadlineBasis, istStamp, extractInvestigations, extractClinical, zipFiles, stageOf, eventSeriousness, redactPhi, phiLeaks, prrStats, naranjoScore, whoUmcCategory, mergeDiscovered, buildUnits, segmentPatients, rolesIn, mayAccess, buildNarrative, validateE2b, assessMinimumCriteria, duplicateSignals, diffCaseData, execute, libraryLayout, maskPii, parsePmidList, captureFromPreprint, captureFromWiley, captureFromElsevier, captureFromCore, captureFromRxiv, applyDetection, seriesSummary, robustHikes, ciomsPdf, fhirBundle, lineListing, e2bBatch, caseNarrativeText, normalizeCase, readXlsx, parseImeWorkbook, audit, verifyAuditChain, auditAnchor,
+  sptk:{ verifiedPmidSet, independentPullSet, spTokens, spCheck, spFormat, spNormalize, spStats, spDiff, spTermRows, spOrParts, spPmids, spDateClause, spWindowPlan, spRequests, spCatalog, SP_TOOLS, SP_RULES },
+  pushNote, manualReview, buildPdf, logoLockup, FAVICON, parseDmeWorkbook, parseEuActions, euActionsFor, nextPaderPeriod, paderDue, suggestDecision, readAlertEmail, alertTermList, searchSpec, scheduleSlots, primaryMolecule, overlapCounts, pdfToText, buildFullTextEvidence, autoAdvance, addWorkingDays, workingDaysBetween, workItems, timelines, dashboardFor, deskQueues, assessmentMatrix, formatAgreement, jobsBoard, evidenceKind, deadlineBasis, istStamp, extractInvestigations, extractClinical, zipFiles, stageOf, eventSeriousness, redactPhi, phiLeaks, prrStats, naranjoScore, whoUmcCategory, mergeDiscovered, buildUnits, segmentPatients, rolesIn, mayAccess, buildNarrative, validateE2b, assessMinimumCriteria, duplicateSignals, diffCaseData, execute, libraryLayout, maskPii, parsePmidList, captureFromPreprint, captureFromWiley, captureFromElsevier, captureFromCore, captureFromRxiv, applyDetection, seriesSummary, robustHikes, ciomsPdf, fhirBundle, lineListing, e2bBatch, caseNarrativeText, normalizeCase, readXlsx, parseImeWorkbook, audit, verifyAuditChain, auditAnchor,
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
     if (path === "/mcp" && request.method === "POST") return mcp(request,env);
