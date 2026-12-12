@@ -16,7 +16,10 @@ if [[ ! -s $runtime/.env ]]; then
 fi
 install -m 600 "$server_dir/temporal-compose.yml" "$runtime/compose.yml"
 cd "$runtime"
-docker compose up -d temporal
+if ! docker compose up -d temporal; then
+  docker compose logs --tail 25 schema
+  exit 1
+fi
 cli() {
   docker compose run --rm --no-deps --entrypoint temporal schema "$@" --address temporal:7233
 }

@@ -30,11 +30,11 @@ services:
       - |
         [ ! -f /schema-state/ready-1.32.2 ] || exit 0
         for db in temporal temporal_visibility; do
-          temporal-sql-tool --plugin postgres12 --ep postgres -u temporal --db "$$db" create
-          temporal-sql-tool --plugin postgres12 --ep postgres -u temporal --db "$$db" setup-schema -v 0.0
+          temporal-sql-tool --plugin postgres12 --ep postgres -u temporal -p 5432 --db "$$db" create
+          temporal-sql-tool --plugin postgres12 --ep postgres -u temporal -p 5432 --db "$$db" setup-schema -v 0.0
         done
-        temporal-sql-tool --plugin postgres12 --ep postgres -u temporal --db temporal update-schema -d /etc/temporal/schema/postgresql/v12/temporal/versioned
-        temporal-sql-tool --plugin postgres12 --ep postgres -u temporal --db temporal_visibility update-schema -d /etc/temporal/schema/postgresql/v12/visibility/versioned
+        temporal-sql-tool --plugin postgres12 --ep postgres -u temporal -p 5432 --db temporal update-schema -d /etc/temporal/schema/postgresql/v12/temporal/versioned
+        temporal-sql-tool --plugin postgres12 --ep postgres -u temporal -p 5432 --db temporal_visibility update-schema -d /etc/temporal/schema/postgresql/v12/visibility/versioned
         touch /schema-state/ready-1.32.2
 
   temporal:
