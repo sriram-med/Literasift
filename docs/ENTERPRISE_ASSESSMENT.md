@@ -294,6 +294,14 @@ Asked for: route of administration, indications and everything in Insights, in t
 - The "Across your articles" counts use the assignments loaded in the page (what you can see), so a reviewer and a manager see different numbers.
 - The Screened dashboard counts only assignments the viewer can open. A QC reviewer who sees articles of clients they do not screen may see fewer articles charted than listed; the summary shows both numbers.
 
+**E6.1 follow-up (same release line):**
+- A clinical line on every card, with an in-place US-label check.
+- Paged All Assignments and My Queue lists, with compact cards and foldable summaries.
+- Tab history: Back and Forward move between tabs.
+- On phones: a tab strip under the header.
+- Floating buttons to fold every section or return to the top.
+- Changed: `worker/index.js`, docs. Migration: none.
+
 ## 10. Roadmap
 
 - **E2 (done):** surveillance completeness and indexing-delay report.

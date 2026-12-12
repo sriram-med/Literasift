@@ -1416,3 +1416,9 @@ The Calcium alert lists 200 of 469 articles and is 3.5 MB; uploaded from a phone
 - Screened cards show route, onset, indication and label status, and combination chips.
 - Review dialog: events (IME marked), drug pairs, a time-to-onset scale, and counts of the same drug and event or the same indication across your articles, each opening Insights.
 - /api/insights accepts ids (and idsOnly) to chart a given list.
+
+## Release E6.1 (December 2026): clinical line on every card, paging and navigation
+- Every assignment and Screened card shows a clinical line without opening anything: indication with its US-label status (or a "Check FDA label" / "Add indication" button that checks it in place), route, time to onset, combination and the first events (IME marked). "not stated" means the text was read and had none.
+- All Assignments and My Queue: 25 articles a page (10/25/50/100), first/previous/next/last, compact or detailed cards, expand or collapse groups; the workload and clinical summary fold into one section (closed by default on phones); the Clinical dashboard is closed by default on phones.
+- Navigation: the browser Back and Forward buttons move between tabs (the tab is in the address, so a link opens that tab); on phones a scrollable strip of tabs sits under the header and the header no longer stays pinned; floating buttons collapse or expand every section on the page and return to the top; the Review dialog has a close button at the top.
+
