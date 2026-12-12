@@ -41,7 +41,7 @@ export function toArticle(id, x, links) {
 
 function readQuery(url) {
   const raw = Object.fromEntries(url.searchParams), q = {};
-  for (const k of ["cursor", "state", "client", "molecule", "owner", "q"]) if (raw[k]) q[k] = raw[k];
+  for (const k of ["cursor", "state", "client", "molecule", "owner", "q", "sort"]) if (raw[k]) q[k] = raw[k];
   if (raw.limit) q.limit = Number(raw.limit);
   return ListQuery.parse(q);
 }
@@ -49,6 +49,15 @@ function page(items, q) {
   const start = q.cursor ? decodeCursor(q.cursor) : 0, limit = q.limit || DEFAULT_LIMIT, slice = items.slice(start, start + limit);
   return { items:slice, total:items.length, ...(start + limit < items.length ? { nextCursor:encodeCursor(start + limit) } : {}) };
 }
+
+// Stable orders, each ending on the id, so cursors stay valid while a list is read.
+const cmp = (x, y) => x < y ? -1 : x > y ? 1 : 0;
+const SORTS = {
+  due:(x, y) => cmp(x.dueAt || "9999", y.dueAt || "9999") || cmp(x.id, y.id),
+  newest:(x, y) => cmp(y.added || "", x.added || "") || cmp(Number(y.articleId) || 0, Number(x.articleId) || 0) || cmp(x.id, y.id),
+  oldest:(x, y) => cmp(x.added || "9999", y.added || "9999") || cmp(Number(x.articleId) || 0, Number(y.articleId) || 0) || cmp(x.id, y.id),
+  title:(x, y) => cmp(x.title.toLowerCase(), y.title.toLowerCase()) || cmp(x.id, y.id),
+};
 
 // ctx: { state, viewer, email, manager, mayAccess, caseVisible, rolesIn, flagOn, json, bucket }
 export async function v3Api(request, path, ctx) {
@@ -61,8 +70,8 @@ export async function v3Api(request, path, ctx) {
   try {
     if (path === "/api/v3/contract") return out({ ...CONTRACT, transitions:{ review:REVIEW_TRANSITIONS, case:CASE_TRANSITIONS } });
 
-    if (path === "/api/v3/reviews") {
-      const q = readQuery(url), needle = (q.q || "").toLowerCase();
+    if (path === "/api/v3/reviews" || path === "/api/v3/board") {
+      const q = readQuery(url), needle = (q.q || "").toLowerCase(), board = path === "/api/v3/board";
       const list = [];
       for (const a of state.assignments || []) {
         if (a.archived || !ctx.mayAccess(state, viewer, a)) continue;
@@ -71,12 +80,20 @@ export async function v3Api(request, path, ctx) {
         const r = toReview(state, a);
         if (q.state && r.state !== q.state) continue;
         if (q.owner && r.owner !== q.owner) continue;
-        if (needle && !(String(a.pmid).includes(needle) || String(state.articles?.[a.pmid]?.title || "").toLowerCase().includes(needle))) continue;
-        list.push(r);
+        const art = state.articles?.[a.pmid] || {};
+        if (needle && !(String(a.pmid).includes(needle) || String(art.title || "").toLowerCase().includes(needle))) continue;
+        // List rows also carry what a table shows (title, journal, publication date, when it was added), outside the canonical Review.
+        list.push({ ...r, title:String(art.title || "").slice(0, 400), ...(art.journal ? { journal:String(art.journal).slice(0, 200) } : {}), ...(art.date ? { published:String(art.date) } : {}), ...(a.ird || art.pullAt || a.createdAt ? { added:String(a.ird || art.pullAt || a.createdAt) } : {}) });
       }
-      // Stable order: due date first (undated last), then id, so cursors stay valid while the list is read.
-      list.sort((x, y) => (x.dueAt || "9999") < (y.dueAt || "9999") ? -1 : (x.dueAt || "9999") > (y.dueAt || "9999") ? 1 : x.id < y.id ? -1 : x.id > y.id ? 1 : 0);
+      list.sort(SORTS[q.sort || "due"]);
       const counts = Object.fromEntries(REVIEW_STATES.map(s => [s, 0])); for (const r of list) counts[r.state]++;
+      if (board) {
+        // Kanban: one column per lifecycle state with its count and its first cards (limit per column, default 25).
+        const per = q.limit ? Math.min(q.limit, 100) : 25, columns = REVIEW_STATES.map(s => ({ state:s, total:counts[s], items:[] }));
+        const byState = Object.fromEntries(columns.map(c => [c.state, c]));
+        for (const r of list) { const c = byState[r.state]; if (c.items.length < per) c.items.push(r); }
+        return out({ columns, total:list.length });
+      }
       return out({ ...page(list, q), counts });
     }
 

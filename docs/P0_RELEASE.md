@@ -1,8 +1,8 @@
 # P0 release: query governance, coverage certificate and frozen client pack
 
-Branch: `claude/p0-coverage-closeout`, built from production `57b106b` (E6.1), then brought up to date with production `283b07f` (LiteraSift 3.0 Alpha, PR #7) by a merge. `main` was not merged. Nothing on this branch is deployed. Production (`claude/vigilant-planck-42pjio`, literasift.tech) is unchanged until a manager approves the merge.
+Branch: `claude/p0-coverage-closeout`, built from production `57b106b` (E6.1), then brought up to date with production `b76e9f1` (3.0 Alpha PR #7, 3.0 Beta PR #8, search engine overhaul PR #9) by merges. `main` was not merged. Nothing on this branch is deployed. Production (`claude/vigilant-planck-42pjio`, literasift.tech) is unchanged until a manager approves the merge.
 
-All three features are behind pilot flags. Each flag is **off by default**. With the flags off, the app behaves as production `283b07f`. The one exception is the stale-save guard (described below): it is always on, and only takes effect when the page sends `baseAt`.
+All three features are behind pilot flags. Each flag is **off by default**. With the flags off, the app behaves as production `b76e9f1`. The one exception is the stale-save guard (described below): it is always on, and only takes effect when the page sends `baseAt`.
 
 | Flag | What it switches on |
 |---|---|
@@ -72,7 +72,7 @@ All three features are behind pilot flags. Each flag is **off by default**. With
 
 | Check | Result |
 |---|---|
-| `npm test` (offline suite, synthetic PubMed) | 529 tests: 528 pass, 0 fail, 1 skipped (the skip predates this branch). Run after merging `283b07f`. |
+| `npm test` (offline suite, synthetic PubMed) | 571 tests: 570 pass, 0 fail, 1 skipped (the skip predates this branch). Run after merging `b76e9f1`; the staging browser flow was re-run on the merged build with no page errors. |
 | `node --test test/p0-closeout.test.mjs` | 14 / 14 pass |
 | `node --test test/pagescript.test.mjs` (page script parses) | 3 / 3 pass |
 | `node --check worker/index.js server/index.mjs` | pass |
@@ -143,11 +143,11 @@ There were no page errors in any flow.
 
 ## Rollback
 
-1. **Switch the flags off** in Settings → feature flags. The behaviour returns to production `283b07f`.
+1. **Switch the flags off** in Settings → feature flags. The behaviour returns to production `b76e9f1`.
    - Proposed versions stay stored but never run.
    - Approved versions keep their effective dates, as any version did before.
    - Exceptions and snapshots stay stored and are ignored.
-2. **If the code itself must go,** redeploy production `283b07f` (or `57b106b`). Neither build reads the new keys. The rehearsal below used `57b106b`; `283b07f` has the same `queryAt` and was not separately rehearsed.
+2. **If the code itself must go,** redeploy production `b76e9f1`. That build does not read the new keys, and its pulls (including the new search engine's `searchSpec`) choose the query through `queryAt`, which never reaches a version dated 9999-12-31. The rehearsal below used `57b106b`; `b76e9f1` was not separately rehearsed.
    - A version that is not approved carries the sentinel `effectiveFrom:"9999-12-31"`, so the old `queryAt` never reaches it.
    - Paths that could have moved a candidate's date are guarded: the alert-e-mail "use this search" and "applies to all dates" edits leave versions with a status alone.
    - **Rehearsed on staging.** The `57b106b` build was started on a copy of the P0 staging data, with an open proposal on metformin, resolved and accepted exceptions, and an issued frozen pack. Results:
