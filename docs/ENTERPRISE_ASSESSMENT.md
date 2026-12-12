@@ -270,18 +270,43 @@ Asked for: bring the features built earlier into screening and the assignment ta
 - An indication is found only when the text states it near the drug's name. Brand names are not mapped to ingredients.
 - openFDA allows about 1,000 requests a day without an API key; set `OPENFDA_API_KEY` for heavy use.
 
-## 9. Roadmap
+## 9. Release E6: the Insights dashboard in the assignment lists and in screening
+
+Asked for: route of administration, indications and everything in Insights, in the assignment lists and in screening.
+
+| Item | Detail |
+|---|---|
+| All Assignments and My Queue (list view) | A Clinical dashboard section under the clinical summary. It holds the Insights KPIs and all of its charts: time to onset, temporal relationship, route, product combinations, the drug × event heatmap, drug pairs, approved use (US label), indications, client and status. The charts count exactly the articles the list shows after its own filters. Clicking a bar or heatmap cell narrows the list to the articles that bar counts. The active selections appear as removable chips. "Open in Insights" carries the selection over. The section's open or closed state is remembered. |
+| Screened | The same dashboard for the rejected or safety-present articles shown. Chart clicks narrow the cards. Each card also shows the clinical chips: route, onset, indication with its label status, and combination. |
+| Screening (Review dialog) | The Clinical context panel adds the events (excluding the article's own indication, with important medical events marked ⚠), the drug pairs, a time-to-onset scale with the article's bucket highlighted, and "Across your articles". That row shows how many of your articles have the same drug and event, or the same indication (with how many are not in the US label). Each count opens Insights filtered to those articles. |
+| Server | `/api/insights` accepts `ids` (the assignment or case ids of a list) and charts only those items. It returns every matching row rather than the first 300. `idsOnly` trims the rows to their ids. Access rules are unchanged: ids the viewer may not see are ignored. |
+
+**Changed files:**
+- `worker/index.js`
+- `test/enterprise-e6.test.mjs` (new, 3 tests)
+- `docs/ENTERPRISE_ASSESSMENT.md`
+- `docs/WORKBENCH.md`
+
+**Migration:** none.
+
+**Known limitations:**
+- The dashboard refreshes each time the list or its filters change. On a list of several thousand articles, each refresh sends the full id list.
+- The "Across your articles" counts use the assignments loaded in the page (what you can see), so a reviewer and a manager see different numbers.
+- The Screened dashboard counts only assignments the viewer can open. A QC reviewer who sees articles of clients they do not screen may see fewer articles charted than listed; the summary shows both numbers.
+
+## 10. Roadmap
 
 - **E2 (done):** surveillance completeness and indexing-delay report.
 - **E3 (done):** compact, traceable version history and concurrency tests. Moving individual read paths (runs, audit) to SQL queries follows one at a time.
 - **E4 (done):** clinical context (route, timing, combinations) across queue, case workspace and the Insights dashboard.
 - **E5 (done):** indication and approved-use check against the US label; clinical context in screening and the assignment lists.
-- **E6:**
+- **E6 (done):** the Insights dashboard beside the assignment lists and Screened; events, pairs and cross-article counts in the Review dialog.
+- **E7:**
   - Formal adjudication task: a third reviewer and field-level resolution recorded in the audit.
   - Signal assessment record and RMP concern mapping.
-- **E7:**
+- **E8:**
   - Move the page script out of the inline template.
   - Strict CSP.
   - Command palette and split-panel workspace.
-- **E8:**
+- **E9:**
   - Alert gateway from main (push and e-mail preferences), behind a flag.

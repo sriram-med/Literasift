@@ -1410,3 +1410,9 @@ The Calcium alert lists 200 of 469 articles and is 3.5 MB; uploaded from a phone
 - Screening (Review dialog): Clinical context panel with indication and label check (editable), route, timing, products and a label interaction check.
 - All Assignments and My Queue: Clinical summary tiles that filter the list, timing and approved-use filters, indication chip on each card.
 - Case workspace and Insights: indication and approved use per product; approved-use and indication charts. Flag: indication_check (on by default); INDICATION_AUTO=0 turns off background checks.
+
+## Enterprise release E6 (December 2026)
+- All Assignments, My Queue (list view) and Screened: a Clinical dashboard with the Insights KPIs and charts for exactly the articles listed; clicking a bar or cell narrows the list, with removable chips and "Open in Insights".
+- Screened cards show route, onset, indication and label status, and combination chips.
+- Review dialog: events (IME marked), drug pairs, a time-to-onset scale, and counts of the same drug and event or the same indication across your articles, each opening Insights.
+- /api/insights accepts ids (and idsOnly) to chart a given list.
