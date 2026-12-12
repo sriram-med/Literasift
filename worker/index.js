@@ -15065,7 +15065,7 @@ function bgHtml(){const d=bgState.data;if(!d)return '<div class="skel"></div>';i
       r.lastRunAt?esc(when(r.lastRunAt)):'<span class="sub">never</span>']),"No molecules.");
     return '<section class="bg-c">'+head+tbl+'</section>';}).join("")||'<div class="empty">Nothing '+esc((BG_LABEL[bgState.f]||"").toLowerCase())+' right now.</div>';
   const log=d.recent.length?'<details class="appanel"><summary><b>Pull log</b> <span class="sub">the last '+d.recent.length+' pulls, automatic and manual</span></summary>'+table(["When","Client","Molecule","Kind","Dates","Articles","Result"],d.recent.map(r=>[esc(when(r.time)),esc(r.client),'<b>'+esc(r.molecule)+'</b>',esc(r.kind||r.mode),esc((r.from||"")+(r.to?" to "+r.to:"")),'<span class="bg-n">'+nf(r.articles)+'</span>','<span class="bg-st '+(r.status==="done"?"done":r.status==="running"?"running":r.status==="partial"?"pending":"failed")+'">'+esc(r.status)+'</span>'+(r.error?'<div class="sub" style="color:var(--red)">'+esc(r.error)+'</div>':"")]),"")+'</details>':"";
-  return tiles+schLine+cmpHtml()+(live?'<h3 class="mqh" style="margin:6px 0">Running now</h3>'+live:"")+'<h3 class="mqh" style="margin:14px 0 4px">Since the watchlist pull time</h3>'+chips+cl+log;}
+  return tiles+schLine+cmpHtml()+seHtml()+(live?'<h3 class="mqh" style="margin:6px 0">Running now</h3>'+live:"")+'<h3 class="mqh" style="margin:14px 0 4px">Since the watchlist pull time</h3>'+chips+cl+log;}
 // Surveillance completeness (enterprise E2): loaded on request, kept in cmpState so the 30-second background refresh repaints it.
 const cmpState={data:null,busy:false,open:false};
 function cmpHtml(){if(!flagOnC("completeness_report")||!data.viewer||(data.viewer.role!=="manager"&&!data.viewer.canManageClients))return "";
@@ -15090,6 +15090,46 @@ document.addEventListener("click",e=>{const b=e.target.closest&&e.target.closest
   if(b.dataset.cmp==="load")cmpLoad();
   if(b.dataset.cmp==="csv")downloadPost("/api/surveillance-completeness",{days:30,csv:true},"literasift-completeness.csv").catch(x=>alert(x.message));});
 document.addEventListener("toggle",e=>{if(e.target&&e.target.hasAttribute&&e.target.hasAttribute("data-cmpbox"))cmpState.open=e.target.open;},true);
+// Search coverage (search engine overhaul): the verified-day heatmap with its gaps, and an external PMID list reconciled class by class. Managers only.
+const seState={cov:null,rec:null,busy:"",open:false,text:"",client:"",from:"",to:""};
+const SE_CELL={verified:"#2e7d32",partial:"#f9a825",failed:"#c62828",query_defect:"#6a1b9a",pending:"#1565c0",never:"#cfd8dc"};
+const SE_CELL_LABEL={verified:"verified",partial:"partly retrieved",failed:"failed",query_defect:"query defect",pending:"waiting",never:"not searched"};
+function seHtml(){if(!data.viewer||(data.viewer.role!=="manager"&&!data.viewer.canManageClients))return "";
+  const c=seState.cov,r=seState.rec,nf=v=>v==null?"–":Number(v).toLocaleString("en-IN");
+  let body='<p class="sub" style="margin:4px 0 8px">A day is <b>verified</b> only when a pull searched it with the molecule&#39;s own search and retrieved every PMID PubMed counted. This shows what was searched; it does not claim that any source is complete.</p>'
+    +'<div class="row" style="gap:8px;margin-bottom:8px;justify-content:flex-start"><button type="button" class="btn sm" data-se="cov">'+(seState.busy==="cov"?"Working…":c?"Refresh coverage":"Show coverage")+'</button></div>';
+  if(c&&c.error)body+='<div class="sub" style="color:var(--red)">'+esc(c.error)+'</div>';
+  else if(c){const h=c.heatmap,t=h.totals;
+    body+='<div class="sub" style="margin-bottom:6px">'+esc(c.from)+' to '+esc(c.through)+' · '+Object.keys(SE_CELL).map(k=>'<span style="display:inline-block;width:10px;height:10px;background:'+SE_CELL[k]+';margin:0 3px 0 8px;border-radius:2px"></span>'+esc(SE_CELL_LABEL[k])+' '+nf(t[k])).join("")+'</div>'
+      +(c.portfolio&&!c.portfolio.pass?'<div class="sub" style="color:var(--red);margin-bottom:6px"><b>'+nf(c.portfolio.blocking.length)+' molecule'+(c.portfolio.blocking.length===1?"":"s")+' cannot be searched:</b> '+esc(c.portfolio.blocking.map(b=>b.molecule+" ("+b.reasons.join(", ")+")").join("; "))+'</div>':"")
+      +'<div style="overflow-x:auto">'+table(["Client","Molecule","Days","Newest verified","Gaps"],h.rows.map(x=>[esc(x.client),'<b>'+esc(x.molecule)+'</b>',
+        '<span style="white-space:nowrap">'+x.cells.map(cell=>'<span title="'+esc(cell.day+": "+SE_CELL_LABEL[cell.state]+(cell.error?" – "+cell.error:""))+'" style="display:inline-block;width:7px;height:14px;margin-right:1px;background:'+SE_CELL[cell.state]+'"></span>').join("")+'</span><div class="sub">'+nf(x.verified)+' of '+nf(x.days)+' verified</div>',
+        x.freshness.newestVerified?esc(x.freshness.newestVerified)+(x.freshness.lagDays?'<div class="sub">'+nf(x.freshness.lagDays)+' d behind</div>':""):'<span class="sub">none</span>',
+        x.gaps.length?esc(x.gaps.slice(0,3).map(g=>g.from+(g.to!==g.from?" to "+g.to:"")+" "+SE_CELL_LABEL[g.state]).join("; "))+(x.gaps.length>3?" …":""):'<span class="sub">none</span>']),"No molecules.")+'</div>';}
+  const cl=(data.clients||[]).map(x=>'<option value="'+esc(x.id)+'"'+(x.id===seState.client?" selected":"")+'>'+esc(x.name)+'</option>').join("");
+  body+='<h4 style="margin:14px 0 4px">Compare an external list</h4><p class="sub" style="margin:0 0 6px">Paste PMIDs from a client alert, vendor feed or spreadsheet (one per line, or a CSV with a PMID column). Each PMID is placed in one class. The list is evidence to review, not the reference standard.</p>'
+    +'<div class="row" style="gap:8px;flex-wrap:wrap;justify-content:flex-start;margin-bottom:6px"><select data-sef="client"><option value="">Choose a client</option>'+cl+'</select>'
+    +'<label class="sub">From <input type="date" data-sef="from" value="'+esc(seState.from)+'"></label><label class="sub">To <input type="date" data-sef="to" value="'+esc(seState.to)+'"></label></div>'
+    +'<textarea data-sef="text" rows="4" style="width:100%" placeholder="PMIDs">'+esc(seState.text)+'</textarea>'
+    +'<div class="row" style="gap:8px;margin:6px 0;justify-content:flex-start"><button type="button" class="btn sm" data-se="rec">'+(seState.busy==="rec"?"Working…":"Compare")+'</button>'
+    +(r&&!r.error?'<button type="button" class="btn sm" data-se="csv">Download CSV</button>'+(r.summary.recoverable.length?'<button type="button" class="btn sm" data-se="recover">Import '+nf(r.summary.byClass["missing article"])+' missing article'+(r.summary.byClass["missing article"]===1?"":"s")+'</button>':""):"")+'</div>';
+  if(r&&r.error)body+='<div class="sub" style="color:var(--red)">'+esc(r.error)+'</div>';
+  else if(r){body+='<div class="sub" style="margin-bottom:4px">'+nf(r.summary.total)+' PMIDs, '+esc(r.from)+' to '+esc(r.to)+(r.recovered?' · imported '+nf(r.recovered.reduce((n,x)=>n+x.added,0)):"")+'</div>'
+      +table(["Class","PMIDs"],r.classes.filter(k=>r.summary.byClass[k]).map(k=>[esc(k),nf(r.summary.byClass[k])]),"")
+      +'<details><summary class="sub">Every PMID</summary>'+table(["PMID","Molecule","Class","Detail"],r.rows.slice(0,500).map(x=>[esc(x.pmid),esc(x.molecule),esc(x.class),'<span class="sub">'+esc(x.detail)+'</span>']),"")+'</details>';}
+  return '<details class="appanel" data-sebox'+(seState.open?" open":"")+'><summary><b>Search coverage</b> <span class="sub">verified days, gaps and external lists</span></summary>'+body+'</details>';}
+async function seRun(kind){if(seState.busy)return;seState.busy=kind;seState.open=true;bgPaint();
+  const rec={client:seState.client,text:seState.text,from:seState.from||undefined,to:seState.to||undefined};
+  try{if(kind==="cov")seState.cov=await api("se/coverage",{days:30});
+    else if(kind==="rec")seState.rec=await api("se/reconcile",rec);
+    else if(kind==="recover"){if(confirm("Import the PMIDs classed as missing articles for their molecules?"))seState.rec=await api("se/reconcile",{...rec,recover:true});}}
+  catch(e){if(kind==="cov")seState.cov={error:e.message};else seState.rec={error:e.message};}
+  seState.busy="";bgPaint();}
+document.addEventListener("click",e=>{const b=e.target.closest&&e.target.closest("[data-se]");if(!b)return;const k=b.dataset.se;
+  if(k==="csv")downloadPost("/api/se/reconcile",{client:seState.client,text:seState.text,from:seState.from||undefined,to:seState.to||undefined,export:"csv"},"literasift-external-reconciliation.csv").catch(x=>alert(x.message));else seRun(k);});
+document.addEventListener("input",e=>{const f=e.target&&e.target.dataset&&e.target.dataset.sef;if(f)seState[f]=e.target.value;});
+document.addEventListener("change",e=>{const f=e.target&&e.target.dataset&&e.target.dataset.sef;if(f)seState[f]=e.target.value;});
+document.addEventListener("toggle",e=>{if(e.target&&e.target.hasAttribute&&e.target.hasAttribute("data-sebox"))seState.open=e.target.open;},true);
 // ---- Insights (enterprise E4): one filter row, the numbers that matter, and charts that filter the list when clicked. Every count is the length of the list it opens. ----
 const ins={f:{},source:"articles",data:null,busy:false,seq:0};
 const INS_LABEL={client:"Client",molecule:"Molecule",route:"Route",temporal:"Timing",tto:"Time to onset",combination:"Combination",status:"Status",drug:"Drug",event:"Event",pair:"Drug pair",label:"Approved use",indication:"Indication",overdue:"Overdue",q:"Search"};
