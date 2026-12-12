@@ -28,6 +28,12 @@ export const FLAGS = [
   { id:"eastern_day_boundary", area:"Surveillance", default:false,
     label:"Weekly pull waits for PubMed's day to end",
     description:"PubMed dates records in US Eastern time. When on, the newest day a scheduled pull searches is the last day that has ended in US Eastern time (plus two hours), so the end of Sunday is not cut off by a Monday-morning India run; the look-back catches it otherwise." },
+  { id:"v3_api", area:"Platform (3.0)", default:true,
+    label:"LiteraSift 3.0 data API",
+    description:"Read-only, paginated canonical views at /api/v3 (reviews, articles, the data contract and the lifecycle check). The existing screens do not depend on it; switching it off makes those routes return 403." },
+  { id:"lifecycle_events", area:"Platform (3.0)", default:true,
+    label:"Workflow lifecycle events",
+    description:"Every change of a review item's or case's workflow state (from any screen, bulk action or automation) is recorded as an event in a daily log outside the main data, and moves the workflow does not expect are flagged for managers. It records only; it never blocks a change." },
 ];
 const byId = new Map(FLAGS.map(f => [f.id, f]));
 export function flagOn(state, id) {
