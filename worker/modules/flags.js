@@ -19,6 +19,12 @@ export const FLAGS = [
   { id:"interaction_check", area:"Medical intelligence", default:true,
     label:"Drug interaction check in the case workspace",
     description:"For a case with several drugs, each pair is checked against the FDA labels' interaction, contraindication and warning sections." },
+  { id:"v3_api", area:"Platform (3.0)", default:true,
+    label:"LiteraSift 3.0 data API",
+    description:"Read-only, paginated canonical views at /api/v3 (reviews, articles, the data contract and the lifecycle check). The existing screens do not depend on it; switching it off makes those routes return 403." },
+  { id:"lifecycle_events", area:"Platform (3.0)", default:true,
+    label:"Workflow lifecycle events",
+    description:"Every change of a review item's or case's workflow state (from any screen, bulk action or automation) is recorded as an event in a daily log outside the main data, and moves the workflow does not expect are flagged for managers. It records only; it never blocks a change." },
 ];
 const byId = new Map(FLAGS.map(f => [f.id, f]));
 export function flagOn(state, id) {

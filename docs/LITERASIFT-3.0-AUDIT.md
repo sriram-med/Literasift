@@ -43,14 +43,14 @@ Legend: **Exists** (code and a test, in production), **Partial** (some of it exi
 ### Security
 7. CSP allows `'unsafe-inline'` script because the page script is inline (known, E8 on the old roadmap).
 8. No critical findings in this pass: cookies are HttpOnly, SameSite and Secure; login lockout; X-Frame-Options DENY; nosniff; hash-chained audit.
-9. **PV Nexus coupling.** An optional hand-over sends ICSR JSON to a configured PV Nexus URL with a token (`PV_NEXUS_URL`, `PV_NEXUS_TOKEN`) and a case state "Sent to PV Nexus". It is off unless configured. The 3.0 brief asks for complete independence: see the open decision in §6.
+9. **PV Nexus coupling.** An optional hand-over sends ICSR JSON to a configured PV Nexus URL with a token (`PV_NEXUS_URL`, `PV_NEXUS_TOKEN`) and a case state "Sent to PV Nexus". It is off unless configured. The 3.0 brief asks for complete independence: SK chose to remove the link, done in Alpha (§6).
 
 ### UI and mobile
 10. Command palette (Ctrl+K), dark theme, density setting, paged lists and a mobile tab strip already exist. Missing: list virtualization, multi-article tabs, resizable split panes, focus mode, an in-browser PDF viewer with annotation, draft autosave of review forms.
 11. The design tokens are spread through one inline stylesheet; `DESIGN.md` documents the public site, not the workspace.
 
 ### Performance
-12. Baseline to be measured in Alpha with a repeatable script (`bench/`): state size, `/api/state` time and bytes, write time against article count. F4's figure (5,000 articles: 4.5 MB raw, about 370 ms) is the starting point.
+12. Measured in Alpha (`bench/perf-baseline.mjs`, synthetic data): `GET /api/state` for a manager takes 124 ms and 1.0 MB at 1,000 articles, 611 ms and 4.9 MB at 5,000, and 2.4 s and 19.6 MB at 20,000. One review save takes 19, 67 and 278 ms. Both grow linearly with the archive. Table in `docs/LITERASIFT-3.0.md`.
 
 ## 4. Feature inventory against the 3.0 brief
 
@@ -187,8 +187,8 @@ The worker ships as plain ES modules with no build step and no npm dependencies,
 | GROBID | Deferred: Docling is already provisioned on the VPS. |
 | Europe PMC, E-utilities | In use (owned by the surveillance task). |
 
-## 6. Decisions needed from SK
-- **PV Nexus hand-over.** Keep it as an optional, off-by-default export, or remove the outbound send so LiteraSift has no connection to PV Nexus at all.
+## 6. Decisions from SK
+- **PV Nexus hand-over (decided 12 Dec 2026: remove).** The backend address and token settings and the remote assessment call were removed in 3.0 Alpha, and stored values are cleared at the next settings save. LiteraSift has no connection to PV Nexus. The status "Sent to PV Nexus" stays readable on older cases, and the ICSR file export stays.
 
 ## 7. Release plan that follows from the audit
 

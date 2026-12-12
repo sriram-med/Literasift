@@ -1,5 +1,7 @@
 # PV Nexus integration (ICSR case processing)
 
+> **Removed in LiteraSift 3.0 (12 Dec 2026, at SK's request).** LiteraSift is independent of PV Nexus. The optional PV Nexus backend address and token in Settings, and the call that sent a case to that backend for assessment, are gone; any stored address or token is cleared at the next settings save. Cases are assessed only by LiteraSift's own rules (first ported from PV Nexus). The ICSR JSON download is a file export and makes no connection. The case status "Sent to PV Nexus" is kept so older cases stay readable. The rest of this page is kept as history.
+
 LiteraSift screens published literature; [PV Nexus](https://github.com/sriram-med/pv_nexus) processes individual case safety reports (ICSRs).
 This integration lets a screened article become an ICSR case inside LiteraSift, using PV Nexus's own data shape and rules.
 
