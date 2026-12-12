@@ -3,7 +3,9 @@ import { FLAGS, flagOn, flagList } from "./modules/flags.js";
 import { esummaryDates, completenessRows, completenessTotals, completenessCsv } from "./modules/completeness.js";
 import { articleClinical, caseClinical, combinationParts, routesIn, ttoBucket, TEMPORAL_CATEGORIES, ROUTE_TERMS } from "./modules/clinical-context.js";
 import { insightsOf } from "./modules/insights.js";
+import { controller as ncbiController, buildRequest as buildNcbiRequest, parseRetryAfter, NcbiError, backoffMs as ncbiBackoff } from "./modules/ncbi-controller.js";
 import { labelIndicationCheck, bestStatus, IND_STATUS } from "./modules/indication.js";
+import { citationRow, citationSearchFields, citationMatches, citationFacets, citationTable, CITATION_PREFIXES } from "./modules/citation-fields.js";
 const CLINICAL_VERSION = 3;
 const indKey = (drugs, indication) => [...drugs].map(d => String(d).toLowerCase()).sort().join("+") + "#" + String(indication || "").toLowerCase().trim();
 const INDICATION_NOTE = "Checked against the Indications and Usage section of the US label (openFDA). A use the label does not name may be off-label (an E2B special situation) or worded differently; confirm against the label, and against the EU SmPC or local label for other markets.";
@@ -102,12 +104,8 @@ async function writeOnce(env, mutate) {
 }
 // NCBI asks automated clients to use E-utilities (never the web pages), identify themselves (tool + email), and stay under
 // 3 requests/second, or 10 with a free API key. All E-utilities calls share one pacing gate and identity.
-let ncbiNext = 0;
-async function ncbiThrottle(env) {
-  const gap = env.NCBI_GAP_MS !== undefined ? Number(env.NCBI_GAP_MS) : env.NCBI_API_KEY ? 125 : 400, at = Math.max(Date.now(), ncbiNext);
-  ncbiNext = at + gap;
-  if (at > Date.now()) await new Promise(resolve => setTimeout(resolve, at - Date.now()));
-}
+// The pacing gate, the server-requested pauses (Retry-After) and the circuit breaker live in one controller per process (modules/ncbi-controller.js).
+async function ncbiThrottle(env) { await ncbiController.gate(env); }
 const ncbiParams = env => {
   const params = { tool:"literasift" }, email = env.NCBI_EMAIL || env.UNPAYWALL_EMAIL || env.CROSSREF_EMAIL;
   if (email) params.email = email;
@@ -124,11 +122,19 @@ async function pubmedText(env, operation, params, timeout = 20000) {
   await ncbiThrottle(env);
   const query = { db:"pubmed", ...ncbiParams(env), ...params };
   if (env.PUBMED_TRANSPORT) return env.PUBMED_TRANSPORT(operation, query, timeout);
-  const url = new URL("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/" + operation + ".fcgi");
-  url.search = new URLSearchParams(query);
-  const response = await fetch(url, { signal:AbortSignal.timeout(timeout) });
-  if (!response.ok) throw new Error("PubMed returned HTTP " + response.status);
-  return response.text();
+  // A long term or id list goes as a POST body (NCBI's advice), so a large search strategy is never cut off by a URL length limit.
+  const req = buildNcbiRequest(operation, query);
+  let response;
+  try { response = await fetch(req.url, { ...req.init, signal:AbortSignal.timeout(timeout) }); }
+  catch (error) { ncbiController.record(env, { ok:false, error:error.message }); throw error; }
+  if (!response.ok) {
+    const retryAfterMs = parseRetryAfter(response.headers?.get?.("retry-after"));
+    ncbiController.record(env, { ok:false, status:response.status, retryAfterMs });
+    throw new NcbiError("PubMed returned HTTP " + response.status, { status:response.status, retryAfterMs, retryable:response.status === 429 || response.status >= 500 });
+  }
+  const text = await response.text();
+  ncbiController.record(env, { ok:true, status:response.status });
+  return text;
 }
 async function pubmed(env, operation, params) {
   const text = await pubmedText(env,operation,params);
@@ -136,7 +142,7 @@ async function pubmed(env, operation, params) {
   let body;
   try { body = JSON.parse(text); } catch { throw new Error("PubMed answer incomplete (" + text.replace(/\s+/g, " ").slice(0, 60) + ")"); }
   const err = body?.esearchresult?.ERROR || body?.error || body?.ERROR;
-  if (err && (operation === "esearch" || !body?.result)) throw new Error("PubMed answer incomplete: " + String(err).slice(0, 80));
+  if (err && (operation === "esearch" || !body?.result)) { ncbiController.record(env, { ok:false, error:"incomplete" }); throw new Error("PubMed answer incomplete: " + String(err).slice(0, 80)); }
   return body;
 }
 // ---- Timelines. Every item starts from its IRD (the day LiteraSift received it). Screening and routing to QC take 2 working days by default, QC 2 more, medical review 3; a manager changes the defaults,
@@ -522,11 +528,12 @@ async function withRetry(env, fn, { tries = 7 } = {}) {
   for (let attempt = 0; ; attempt++) {
     try { const out = await fn(); if (attempt) retryNote.at = 0; return out; }
     catch (error) {
-      const retryable = /HTTP (429|5\d\d)|timed? ?out|aborted|fetch failed|network|incomplete/i.test(String(error.message));
+      const retryable = error?.retryable === true || /HTTP (429|5\d\d)|timed? ?out|aborted|fetch failed|network|incomplete|circuit open/i.test(String(error.message));
       if (!retryable || attempt >= tries - 1) { retryNote.at = 0; throw error; }
       Object.assign(retryNote, { at:Date.now(), error:String(error.message || error).slice(0, 120), attempt:attempt + 1, tries });
       if (schedSession.state === "running") schedSession.lastAt = Date.now();
-      await sleep(Number(env.RETRY_BASE_MS ?? 700) * 2 ** attempt + Math.random() * 100);
+      // Exponential back-off with jitter, never shorter than the pause PubMed asked for (Retry-After) or the time the circuit stays open.
+      await sleep(ncbiBackoff(attempt, { base:Number(env.RETRY_BASE_MS ?? 700), retryAfterMs:Number(error?.retryAfterMs) || 0 }));
     }
   }
 }
@@ -4449,7 +4456,7 @@ function applyMeddraProposals(data, idx) {
 }
 function parseSearch(q) {
   const terms = [], re = /(-?)(?:(\w+):)?(?:"([^"]+)"|(\S+))/g; let m;
-  while ((m = re.exec(String(q || "").slice(0, 300)))) { const field = m[2] && ["pmid", "case", "drug", "event", "tag", "status", "portfolio", "author", "journal", "doi", "patient", "assignee", "title", "text"].includes(m[2].toLowerCase()) ? m[2].toLowerCase() : "", text = (m[3] || m[4] || "").toLowerCase(); const word = field || !m[2] ? text : (m[2] + ":" + text).toLowerCase(); if (word) terms.push({ neg:m[1] === "-", field, text:word }); }
+  while ((m = re.exec(String(q || "").slice(0, 300)))) { const field = m[2] && ["pmid", "case", "drug", "event", "tag", "status", "portfolio", "author", "journal", "doi", "patient", "assignee", "title", "text", ...CITATION_PREFIXES].includes(m[2].toLowerCase()) ? m[2].toLowerCase() : "", text = (m[3] || m[4] || "").toLowerCase(); const word = field || !m[2] ? text : (m[2] + ":" + text).toLowerCase(); if (word) terms.push({ neg:m[1] === "-", field, text:word }); }
   return terms.slice(0, 12);
 }
 function searchFields(state, c, a) {
@@ -4457,17 +4464,23 @@ function searchFields(state, c, a) {
   return { case:[c.number], pmid:[c.pmid], drug:[...prods.map(p => v(p.name)), c.molecule], event:evs.flatMap(e => [v(e.verbatim), v(e.pt), v(e.llt), v(e.soc)]), tag:(c.tags || []).map(t => t.tag), status:[c.status, c.archived ? "archived" : ""], portfolio:[c.portfolio], assignee:[c.assignee, ((state.profiles || []).find(p => p.email === c.assignee) || {}).name],
     patient:[v(d.patient?.identifier), v(d.patient?.age), v(d.patient?.sex), ...(d.patient?.medical_history || []).map(h => h.value)], author:a?.authors || [], journal:[a?.journal], doi:[a?.doi], title:[a?.title], text:[a?.abstract, d.narrative?.text, c.notes, d.general_comments, folder?.name] };
 }
-function runSearch(state, viewer, body, kb) {
+function runSearch(state, viewer, body, kb, { all = false } = {}) {
   const terms = parseSearch(body.q).map(t => ({ ...t, alts:kb && (t.field === "drug" || !t.field) ? kbExpand(kb, t.text) : [t.text] })), f = body.filters && typeof body.filters === "object" ? body.filters : {}, scope = ["all", "articles", "cases"].includes(body.scope) ? body.scope : "all";
   const caseOnly = Boolean(f.serious || f.listed || f.tag || f.folder || f.archived === "yes" || f.status || f.assignee), lower = x => String(x ?? "").toLowerCase();
   const hit = (fields, all) => { let score = 0; for (const t of terms) { const pool = t.field ? (fields[t.field] || []) : all; const found = pool.some(x => t.alts.some(alt => lower(x).includes(alt))); const exact = pool.some(x => t.alts.some(alt => lower(x) === alt)); if (t.neg ? found : !found) return 0; if (!t.neg) score += (exact ? 6 : 2) + (t.field ? 2 : 0); } return score || (terms.length ? 0 : 1); };
   const isManager = viewer?.role === "manager", myItems = state.assignments.filter(a => mayAccess(state, viewer, a)), results = { articles:[], cases:[], counts:{} };
   if (scope !== "cases" && !caseOnly) {
     const ids = isManager ? Object.keys(state.articles) : [...new Set(myItems.map(a => a.pmid))];
-    for (const id of ids) { const a = state.articles[id]; if (!a) continue; const items = myItems.filter(x => x.pmid === id), all = [a.id, a.title, a.abstract, a.journal, a.doi, ...(a.authors || []), ...items.flatMap(x => [x.portfolio, ...(x.molecules || [])])];
+    // Each citation carries its assignments' fields (molecule, client, route, indication and US label check, onset, events, workflow) so they can be shown, searched and filtered.
+    const byPmid = new Map(); for (const x of myItems) { if (!byPmid.has(x.pmid)) byPmid.set(x.pmid, []); byPmid.get(x.pmid).push(x); }
+    const casePmids = new Set((state.cases || []).map(c => c.pmid)), found = [];
+    for (const id of ids) { const a = state.articles[id]; if (!a) continue; const items = byPmid.get(id) || [];
       if (f.portfolio && !items.some(x => x.portfolio === f.portfolio)) continue;
-      const score = hit({ pmid:[a.id], title:[a.title], author:a.authors || [], journal:[a.journal], doi:[a.doi], drug:items.flatMap(x => x.molecules || []), portfolio:items.map(x => x.portfolio), text:[a.abstract], status:items.map(x => x.status), assignee:items.map(x => x.reviewer), case:[], event:[], tag:[], patient:[] }, all);
-      if (score) results.articles.push({ kind:"article", pmid:id, title:a.title || "", journal:a.journal || "", date:a.date || "", authors:(a.authors || []).slice(0, 3), score, assignments:items.map(x => ({ id:x.id, portfolio:x.portfolio, reviewer:x.reviewer || "", status:x.status, disposition:x.disposition?.value || "" })), hasCase:(state.cases || []).some(c => c.pmid === id) }); }
+      const row = citationRow(state, { ...a, id }, items, { hasCase:casePmids.has(id) }), fields = citationSearchFields(row, a);
+      const score = hit(fields, [a.id, a.title, a.abstract, a.journal, a.doi, ...(a.authors || []), ...items.flatMap(x => [x.portfolio, ...(x.molecules || [])]), ...row.clients, ...row.routes.map(r => r.term), row.indication, ...row.events, row.country]);
+      if (score) found.push({ kind:"article", ...row, score }); }
+    results.facets = citationFacets(found);
+    results.articles = found.filter(r => citationMatches(r, f));
   }
   if (scope !== "articles") {
     for (const c of state.cases || []) {
@@ -4485,7 +4498,7 @@ function runSearch(state, viewer, body, kb) {
   }
   results.articles.sort((x, y) => y.score - x.score); results.cases.sort((x, y) => y.score - x.score);
   results.counts = { articles:results.articles.length, cases:results.cases.length }; results.expanded = terms.filter(t => t.alts.length > 1 && !t.neg).map(t => ({ term:t.text, alsoSearched:t.alts.filter(a => a !== t.text).slice(0, 30) }));
-  results.articles = results.articles.slice(0, 100); results.cases = results.cases.slice(0, 200);
+  if (!all) { results.articles = results.articles.slice(0, 100); results.cases = results.cases.slice(0, 200); }
   return results;
 }
 
@@ -10350,7 +10363,15 @@ async function apiCore(request, env, path) {
     const at = new Date().toISOString(), ids = new Set((Array.isArray(body.ids) ? body.ids : []).map(String)), medical = c => isPortfolioManager(state, viewer, c.portfolio) || rolesIn(state, email, c.portfolio).has("medical_reviewer");
     const editable = c => caseVisible(state, viewer, c) && (medical(c) || c.assignee === email), chosen = pred => (state.cases || []).filter(c => ids.has(c.id) && pred(c));
     if (path === "/api/search") {
-      const results = runSearch(state, viewer, body, await loadKb(env));
+      const exportAs = ["csv", "xlsx"].includes(body.export) ? body.export : "";
+      const results = runSearch(state, viewer, exportAs ? { ...body, scope:"articles" } : body, await loadKb(env), { all:Boolean(exportAs) });
+      if (exportAs) {
+        // The whole filtered citations list with every assignment field, not only the first 100 shown.
+        const table = citationTable(results.articles.slice(0, 20000));
+        await audit(env, { by:email, action:"search.export", target:String(body.q || "").slice(0, 120), detail:{ format:exportAs, citations:table.length - 1 } });
+        if (exportAs === "csv") return new Response("\ufeff" + table.map(r => r.map(csvCell).join(",")).join("\r\n"), { headers:{ "Content-Type":"text/csv; charset=utf-8", "Content-Disposition":'attachment; filename="literasift-citations-' + day() + '.csv"' } });
+        return new Response(xlsxFile("Citations", table[0], table.slice(1)), { headers:{ "Content-Type":"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "Content-Disposition":'attachment; filename="literasift-citations-' + day() + '.xlsx"' } });
+      }
       await audit(env, { by:email, action:"search.run", target:String(body.q || "").slice(0, 120), detail:{ scope:body.scope || "all", filters:Object.entries(body.filters || {}).filter(([, x]) => x).map(([k, x]) => k + "=" + String(x).slice(0, 40)).join(", "), articles:results.counts.articles, cases:results.counts.cases } });
       return json({ ...results, standardTags:STANDARD_TAGS, folders:(state.caseFolders || []) });
     }
@@ -13848,16 +13869,47 @@ function searchHtml(){
     sel("sf_serious","Seriousness",[["","Any"],["serious","Serious"],["nonserious","Non-serious"]])+sel("sf_listed","Listedness",[["","Any"],["listed","Listed"],["unlisted","Unlisted"],["unknown","Unknown"]])+
     sel("sf_status","Case status",[["","Any"]].concat((data.config.caseStatuses||[]).map(s=>[s,s])))+sel("sf_portfolio","Client",[["","Any"]].concat(pf.map(x=>[x,x])))+
     sel("sf_folder","Folder",[["","Any"],["__none","Not in a folder"]].concat((data.caseFolders||[]).map(x=>[x.id,x.name])))+sel("sf_archived","Archive",[["","Working cases"],["yes","Archived only"],["any","Both"]])+
-    '<label>Tag<input id="sf_tag" value="'+esc(f.tag||"")+'" placeholder="e.g. serious:death"></label></div>')+'<div id="sres">'+(srch.res?searchResults():"")+'</div>'+drugLookupHtml();
+    '<label>Tag<input id="sf_tag" value="'+esc(f.tag||"")+'" placeholder="e.g. serious:death"></label></div>'+srchCiteFilters(f))+'<div id="sres">'+(srch.res?searchResults():"")+'</div>'+drugLookupHtml();
+}
+// Citation filters: the same assignment fields as All Assignments (molecule, client, route, indication and US label check, onset, events, access, workflow).
+const SRCH_CF=["molecule","client","route","label","timing","tto","combo","ime","country","oa","ft","astatus","disposition","indication"];
+function srchCiteFilters(f){
+  const arts=Object.values(data.articles||{}),sel=(id,label,opts)=>'<label>'+label+'<select id="sf_'+id+'">'+opts.map(o=>'<option value="'+esc(o[0])+'"'+(String(f[id]||"")===o[0]?" selected":"")+'>'+esc(o[1])+'</option>').join("")+'</select></label>';
+  const mols=[...new Set((data.assignments||[]).flatMap(a=>a.molecules||[]).filter(Boolean))].sort((x,y)=>x.localeCompare(y)),rset=new Map();arts.forEach(a=>((a.clinical||{}).routes||[]).forEach(r=>rset.set(r.code,r.term)));
+  const countries=[...new Set(arts.map(a=>artCountry(a)||"Unknown"))].sort(),stats=[...new Set((data.assignments||[]).map(a=>a.status).filter(Boolean))].sort();
+  const n=SRCH_CF.filter(k=>f[k]).length;
+  return '<details class="srchcf"'+(n?" open":"")+' style="margin-top:10px"><summary><b>Citation filters</b> <span class="sub">molecule, client, route, indication and US label, onset, events, access, review'+(n?" · "+n+" on":"")+'</span></summary><div style="display:grid;gap:8px;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));margin-top:8px">'+
+    sel("molecule","Molecule",[["","Any"]].concat(mols.map(m=>[m,m])))+((data.clients||[]).length?sel("client","Client",[["","Any"]].concat(data.clients.map(c=>[c.id,c.name]),[["none","No client"]])):"")+
+    sel("route","Route of administration",[["","Any route"]].concat([...rset].sort((x,y)=>x[1].localeCompare(y[1])),[["none","Not stated"]]))+
+    '<label>Indication<input id="sf_indication" value="'+esc(f.indication||"")+'" placeholder="e.g. psoriasis"></label>'+
+    sel("label","US (FDA) label: approved use",[["","Any"]].concat(INS_LABELS))+sel("timing","Timing",[["","Any"],["after_start","Onset after start"],["before","Onset before drug"],["unknown","Not stated"]])+
+    sel("tto","Time to onset",[["","Any"]].concat(Q_TTO))+sel("combo","Products",[["","Any"],["Single drug","Single drug"],["With co-medication","With co-medication"],["Fixed-dose combination","Fixed-dose combination"]])+
+    sel("ime","Events",[["","Any"],["events","Any event found"],["ime","Important medical events"]])+sel("country","Country",[["","Any"]].concat(countries.map(c=>[c,c])))+
+    sel("oa","Access",[["","Any"],["open","Open access"],["closed","Closed access"],["unchecked","Not yet checked"]])+sel("ft","Full text",[["","Any"],["stored","Stored"],["link","Open-access link only"],["none","None"]])+
+    sel("astatus","Assignment status",[["","Any"]].concat(stats.map(x=>[x,x])))+sel("disposition","Disposition",[["","Any"],["potential_icsr","Potential ICSR"],["full_text_needed","Full text needed"],["aggregate_safety","Aggregate safety relevance"],["excluded","Excluded"],["none","Not set"]])+
+    '</div><div class="sub" style="margin-top:6px">You can also type <b>molecule:</b> <b>client:</b> <b>route:</b> <b>indication:</b> <b>label:</b> <b>country:</b> <b>disposition:</b> in the search box.</div></details>';
+}
+function srchCiteChips(a){
+  const out=[];(a.molecules||[]).slice(0,3).forEach(m=>out.push('<span class="badge blue" title="Molecule">'+esc(m)+'</span>'));(a.clients||[]).slice(0,2).forEach(c=>out.push('<span class="badge" title="Client">'+esc(c)+'</span>'));
+  (a.routes||[]).slice(0,2).forEach(r=>out.push('<span class="badge cc-route" title="Route of administration'+(r.code?", ICH E2B code "+esc(r.code):"")+'">'+esc(r.term||r.code)+'</span>'));
+  if(a.indication){const u=IND_UI[a.labelStatus]||IND_UI.none;out.push('<span class="badge cc-ind'+(a.labelStatus==="not_in_label"?" amber":a.labelStatus==="on_label"?" green":"")+'" title="'+esc("Indication: "+a.indication+" · "+u[0]+(a.labelQuote?" · Label: "+a.labelQuote:""))+'">For '+esc(a.indication.length>34?a.indication.slice(0,32)+"…":a.indication)+' · '+esc(u[0].replace("Label not checked yet","label not checked"))+'</span>');}
+  if(a.latencyDays!=null||a.timing==="before")out.push('<span class="badge cc-tto'+(a.timing==="before"?" amber":"")+'">'+(a.timing==="before"?"⚠ Onset before drug":"Onset "+esc(fmtDays(a.latencyDays)))+'</span>');
+  if(a.combination&&a.combination!=="Single drug")out.push('<span class="badge cc-combo" title="'+esc(a.combination+(a.concomitants&&a.concomitants.length?": "+a.concomitants.join(", "):""))+'">'+esc(a.combination)+'</span>');
+  if((a.events||[]).length)out.push('<span class="badge'+(a.imeCount?" red":"")+'" title="'+esc(a.events.join(", "))+'">'+esc(a.events.slice(0,2).join(", "))+(a.events.length>2?" +"+(a.events.length-2):"")+(a.imeCount?" · "+a.imeCount+" IME":"")+'</span>');
+  if(a.country)out.push('<span class="badge" title="Country">'+esc(a.country)+'</span>');
+  out.push('<span class="badge" title="Access and full text">'+esc({open:"Open access",closed:"Closed access",unchecked:"Access not checked"}[a.access]||"")+(a.fullText==="stored"?" · full text stored":"")+'</span>');
+  return out.length?'<div class="srchchips" style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px">'+out.join("")+'</div>':"";
 }
 function searchResults(){
   const r=srch.res,mgr=data.viewer.role==="manager";let h=(r.expanded||[]).map(x=>'<div class="sub" style="margin-bottom:6px">Also searched as for "'+esc(x.term)+'": '+x.alsoSearched.map(n=>'<span class="badge">'+esc(n)+'</span>').join(" ")+'</div>').join("");
   h+=panel("Results",(r.cases.length?'<div style="margin-bottom:8px">'+groupSelect(srchGroup,["none","status","seriousness","listedness","folder","portfolio","owner"],"srch_group")+'</div>'+bulkBar("srch_c",{archive:srch.f.archived==="yes"}):'<div class="empty">No cases match.</div>'),"",false);
   if(r.cases.length)h+=groupedTables(r.cases.map(x=>(data.cases||[]).find(y=>y.id===x.id)).filter(Boolean),srchGroup,CASEHEAD,caseRowCells,"No cases.");
   if(r.articles.length||srch.scope!=="cases")h+=panel("Citations ("+r.counts.articles+")",(mgr&&r.articles.length?'<div style="margin-bottom:8px"><button type="button" class="btn outline sm" data-p5="selall|srch_a">Select all shown</button> <button type="button" class="btn outline sm" style="color:var(--red)" data-p5="delpulled">Delete selected pulled citations…</button> <span class="sub">Citations that still have a case are kept; delete or archive the case first.</span></div>':"")+
-    table(mgr?["","Citation","Journal","Assignments"]:["Citation","Journal","Assignments"],r.articles.map(a=>{const cells=['<a href="https://pubmed.ncbi.nlm.nih.gov/'+esc(a.pmid)+'/" target="_blank" rel="noopener"><b>'+esc(a.title||"PMID "+a.pmid)+'</b></a><div class="sub">PMID '+esc(a.pmid)+' · '+esc((a.authors||[]).join(", "))+(a.hasCase?' · '+badge("has a case",""):"")+'</div>',esc(a.journal)+'<div class="sub">'+esc(a.date)+'</div>',a.assignments.map(x=>esc(x.portfolio)+" · "+esc(x.status)+(x.disposition?" · "+esc(x.disposition.replace(/_/g," ")):"")).join("<br>")];return mgr?['<input type="checkbox" class="srch_a" value="'+esc(a.pmid)+'" aria-label="Select citation">'].concat(cells):cells;}),"No citations match."),"",true);
+    srchCiteSummary(r)+table(mgr?["","Citation","Journal","Assignments"]:["Citation","Journal","Assignments"],r.articles.map(a=>{const cells=['<a href="https://pubmed.ncbi.nlm.nih.gov/'+esc(a.pmid)+'/" target="_blank" rel="noopener"><b>'+esc(a.title||"PMID "+a.pmid)+'</b></a><div class="sub">PMID '+esc(a.pmid)+' · '+esc((a.authors||[]).join(", "))+(a.hasCase?' · '+badge("has a case",""):"")+'</div>'+srchCiteChips(a),esc(a.journal)+'<div class="sub">'+esc(a.date)+'</div>',a.assignments.map(x=>esc(x.portfolio)+(x.client&&x.client!==x.portfolio?" ("+esc(x.client)+")":"")+" · "+esc(x.status)+(x.disposition?" · "+esc(x.disposition.replace(/_/g," ")):"")+'<div class="sub">'+esc([(x.molecules||[]).join(", "),x.reviewer,x.dueAt?"due "+x.dueAt:"",x.ird?"IRD "+x.ird:""].filter(Boolean).join(" · "))+'</div>').join("")];return mgr?['<input type="checkbox" class="srch_a" value="'+esc(a.pmid)+'" aria-label="Select citation">'].concat(cells):cells;}),"No citations match."),"",true);
   return h;
 }
+function srchCiteSummary(r){const fc=r.facets||{},n=r.counts.articles;if(!n)return "";
+  return '<div class="sub" style="margin:0 0 8px;display:flex;flex-wrap:wrap;gap:10px;align-items:center"><span>'+n+' citation'+(n===1?"":"s")+(n>r.articles.length?", first "+r.articles.length+" shown":"")+'</span><span>Route stated '+(fc.withRoute||0)+'</span><span>Indication found '+(fc.withIndication||0)+'</span><span>With IME '+(fc.ime||0)+'</span><span style="margin-left:auto"><button type="button" class="btn outline sm" data-p5="srchexp|csv">Export CSV</button> <button type="button" class="btn outline sm" data-p5="srchexp|xlsx">Export Excel</button></span></div>';}
 let synGroup="none",arcGroup="category",arcFilter="",srchGroup="none";
 // Archived articles: rejections QC agreed with, by client, with the DE and QC comments; QC or a manager can restore one.
 function archivedArticlesHtml(){
@@ -13881,6 +13933,7 @@ async function p5action(target){
   const [act,a1]=target.dataset.p5.split("|"),ids=cls=>[...document.querySelectorAll("."+cls+":checked")].map(x=>x.value),again=async m=>{await refresh();if(tab==="Search"&&srch.res)await runSearchUi(true);else render();message(m);};
   try{
     if(act==="search"){await runSearchUi(false);return;}
+    if(act==="srchexp"){await downloadPost("/api/search",{q:srch.q,scope:"articles",filters:srch.f,export:a1},"literasift-citations."+a1);return;}
     if(act==="selall"){document.querySelectorAll("."+a1).forEach(x=>{x.checked=true;});return;}
     if(act==="tag"||act==="untag"){const list=ids(a1);if(!list.length)return message("Tick the cases first.",true);const tag=($("bk_custom").value||"").trim()||$("bk_tag").value;const r=await api("case-tag",{ids:list,tag,remove:act==="untag"});await again(r.changed+" case"+(r.changed===1?"":"s")+(act==="tag"?" tagged ":" untagged ")+tag+".");return;}
     if(act==="folder"){const list=ids(a1);if(!list.length)return message("Tick the cases first.",true);const r=await api("case-folder",{ids:list,folderId:$("bk_folder").value});await again(r.moved+" moved.");return;}
@@ -13897,7 +13950,7 @@ async function p5action(target){
   }catch(e){message(e.message,true);}
 }
 async function runSearchUi(keep){
-  if(!keep){srch.q=$("sq").value;srch.scope=$("sf_scope").value;srch.f={serious:$("sf_serious").value,listed:$("sf_listed").value,status:$("sf_status").value,portfolio:$("sf_portfolio").value,folder:$("sf_folder").value,archived:$("sf_archived").value,tag:$("sf_tag").value.trim()};}
+  if(!keep){srch.q=$("sq").value;srch.scope=$("sf_scope").value;srch.f={serious:$("sf_serious").value,listed:$("sf_listed").value,status:$("sf_status").value,portfolio:$("sf_portfolio").value,folder:$("sf_folder").value,archived:$("sf_archived").value,tag:$("sf_tag").value.trim()};SRCH_CF.forEach(k=>{const el=$("sf_"+k);if(el&&el.value.trim())srch.f[k]=el.value.trim();});}
   srch.res=await api("search",{q:srch.q,scope:srch.scope,filters:srch.f});$("sres").innerHTML=searchResults();
 }
 
