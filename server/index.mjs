@@ -78,7 +78,8 @@ function readSession(req) {
 }
 const cookieFor = (email, v) => "ls=" + makeSession(email, v) + "; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800" + (secureCookie ? "; Secure" : "");
 const security = { "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY",
-  "Content-Security-Policy": "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; form-action 'self'" };
+  "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+  "Content-Security-Policy": "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" };
 // The worker's own security headers (for example a stored PDF allowed in LiteraSift's own frame) replace the defaults of the same name,
 // whatever their case, so a response never carries two conflicting X-Frame-Options or Content-Security-Policy headers.
 const withSecurity = out => { const own = new Set(Object.keys(out).map(k => k.toLowerCase())), base = {}; for (const [k, v] of Object.entries(security)) if (!own.has(k.toLowerCase())) base[k] = v; return { ...base, ...out }; };

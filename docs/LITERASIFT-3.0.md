@@ -98,3 +98,36 @@ The contract version is now `3.0.0-rc.1` (adds `decisions` to the review detail 
 ### Migration and rollback
 - Migration: none. The QC policy is empty until a manager saves one.
 - Rollback: revert the merge, or switch `qc_policy`, `exception_inbox` or `live_sync` off. Removing `settings.qcPolicy` from the state is not needed: with the flag off it is ignored.
+
+## 3.0 Stable: speed, security, migration check, restore drill
+
+Contract version `3.0.0`. Nothing here changes stored data or adds a flag.
+
+| Area | What changed | Where |
+|---|---|---|
+| Speed | Today's date was built with a new `Intl.DateTimeFormat` on every call; it is now built once and reused within the same second. Working-day counts are remembered. The per-article screening hints (score, suggested decision, manual-review hint, seriousness tag) are remembered by a 64-bit fingerprint of the article's full text and its molecules, so an edited article is recomputed. Output is byte-for-byte the same as before (checked on 300 mixed articles for two users). | `worker/index.js`, `worker/modules/memo.js` |
+| Security | The page now also sends `object-src 'none'`, `base-uri 'none'` and a `Permissions-Policy` that switches off camera, microphone, location, payment and USB. Numbers drawn into the new 3.0 screens go through a number-only helper, and the QC rounds column is escaped. Access checks on every `/api/v3/` route, `/api/qc-policy`, the inline PDF and the allocation preview were reviewed: each uses the existing access rules, managers-only routes return 403 to others, and list sizes are capped. | `server/index.mjs`, `worker/modules/ops-client.js`, `worker/modules/workbench-client.js` |
+| Migration check | `node server/store-admin.mjs v3-check` reads the live state (read-only) and reports: counts of every kept collection, whether every review reads through the 3.0 contract (and which do not, by rule), workflow states and inconsistencies, whether the saved QC policy is valid, and flags stored that no release knows. Exit code 1 when anything fails. | `worker/modules/v3-check.js`, `server/store-admin.mjs` |
+| Restore drill | A test backs up the SQLite store, keeps working (more decisions, a policy change), restores, and checks that the state, the QC policy, the workflow events and the flags are exactly as at the backup, the integrity check passes, the migration check passes and the 3.0 routes answer. | `test/v3-stable.test.mjs` |
+
+### Speed after Stable (same machine and data as the Alpha baseline)
+
+| Articles | `GET /api/state` (manager), Alpha | Stable, repeat load | Stable, first load after a restart | One review save |
+|---|---|---|---|---|
+| 1,000 | 124 ms | 26 ms | 137 ms | 18 ms |
+| 5,000 | 611 ms | 102 ms | 373 ms | 65 ms |
+| 20,000 | 2,410 ms | 425 ms | 1,352 ms | 246 ms |
+
+The first load after a restart computes the hints once; later loads reuse them. A save still rewrites the whole state document, so it grows with the archive (about 250 ms at 20,000 articles); splitting the document is a storage change for a later release.
+
+### Tests
+`npm test`: every suite passes, including 5 new Stable tests (`test/v3-stable.test.mjs`).
+
+### Not in Stable
+- **Strict script policy.** The page still allows inline script. It has 109 inline event handlers (`onclick="..."`) in the 2.x page; a policy without `'unsafe-inline'` needs every one moved to listeners first. That is a large change to the oldest screens and is listed as the next hardening step.
+- **Browser end-to-end tests.** This build environment cannot run a browser, so the screens are tested by running their scripts against a stub page, and the live site is checked signed out. Signed-in checks of the scheduler, the workflow lanes and the new screens need a person signed in.
+- **PDF annotation** (PDF.js) needs a decision on adding a dependency. **The Surveillance Hub screen** waits for the search engine work. **Drafts on the disposition and case forms** are not started.
+
+### Migration and rollback
+- Migration: none. Before the merge, and once after it, run `node server/store-admin.mjs backup` then `node server/store-admin.mjs v3-check` on the server; both read the data, and the check writes nothing.
+- Rollback: revert the merge. The caches live in memory only, so nothing needs cleaning up.

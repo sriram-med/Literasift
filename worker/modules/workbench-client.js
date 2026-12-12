@@ -212,7 +212,7 @@ export function workbenchClient() {
     { id:"published", label:"Published", w:"104px", get:r => E(r.published || "") },
     { id:"journal", label:"Journal", w:"minmax(120px,1fr)", get:r => E(r.journal || "") },
     { id:"dueAt", label:"Due", w:"104px", get:r => E(String(r.dueAt || "").slice(0, 10)) },
-    { id:"qcRounds", label:"QC rounds", w:"84px", get:r => r.qcRounds ? String(r.qcRounds) : "" },
+    { id:"qcRounds", label:"QC rounds", w:"84px", get:r => r.qcRounds ? E(String(r.qcRounds)) : "" },
     { id:"signed", label:"Signed", w:"70px", get:r => r.signed ? "Yes" : "" },
   ];
   const DEFAULT_COLS = ["pmid", "title", "client", "state", "owner", "decision", "added"];
