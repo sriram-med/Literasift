@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 
 const bridge = fileURLToPath(new URL("./synchrony_tools.py", import.meta.url));
 
-export function synchronyTools(env) {
+export function synchronyTools(env, reportPdfFailure) {
   const tools = {};
   if (env.SYNCHRONY_NODE_DIR) {
     try {
@@ -23,7 +23,7 @@ export function synchronyTools(env) {
       if (extracting) return "";
       extracting = true;
       try {
-        return await run(env.DOCLING_PYTHON, "pdf", bytes, 120_000);
+        return await run(env.DOCLING_PYTHON, "pdf", bytes, 120_000, reportPdfFailure);
       } finally {
         extracting = false;
       }
@@ -34,12 +34,15 @@ export function synchronyTools(env) {
   return tools;
 }
 
-function run(python, operation, input, timeout) {
+function run(python, operation, input, timeout, reportFailure) {
   return new Promise((resolve, reject) => {
     const child = execFile(python, [bridge, operation], {
       encoding: "utf8", timeout, maxBuffer: 8 * 1024 * 1024, windowsHide: true,
-    }, (error, stdout) => {
-      if (error) reject(new Error("Synchrony " + operation + " adapter failed."));
+    }, (error, stdout, stderr) => {
+      if (error) {
+        reportFailure?.(stderr.slice(-4000));
+        reject(new Error("Synchrony " + operation + " adapter failed."));
+      }
       else resolve(stdout);
     });
     child.stdin.on("error", () => {});
