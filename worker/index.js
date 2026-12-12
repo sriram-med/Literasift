@@ -4,8 +4,8 @@ import { esummaryDates, completenessRows, completenessTotals, completenessCsv } 
 import { articleClinical, caseClinical, combinationParts, routesIn, ttoBucket, TEMPORAL_CATEGORIES, ROUTE_TERMS } from "./modules/clinical-context.js";
 import { insightsOf } from "./modules/insights.js";
 import { uidPartition, discover, discoverStrategy, setDiff, lastCompleteSourceDay, ESEARCH_MAX } from "./modules/search-engine.js";
-import { inspectTranslation } from "./modules/query-compiler.js";
-import { OVERLAP_DEFAULTS, overlapDays, manifestOf, gzipJson } from "./modules/surveillance.js";
+import { inspectTranslation, branchDiagnostics, regressionCheck, validateQuery } from "./modules/query-compiler.js";
+import { OVERLAP_DEFAULTS, overlapDays, manifestOf, gzipJson, heatmap, gapIntervals, freshness, portfolioCoverage, classifyExternal, reconcileSummary, parseExternalList, dailyReport, DISCREPANCY } from "./modules/surveillance.js";
 import { controller as ncbiController, buildRequest as buildNcbiRequest, parseRetryAfter, NcbiError, backoffMs as ncbiBackoff } from "./modules/ncbi-controller.js";
 import { labelIndicationCheck, bestStatus, IND_STATUS } from "./modules/indication.js";
 import { citationRow, citationSearchFields, citationMatches, citationFacets, citationTable, CITATION_PREFIXES } from "./modules/citation-fields.js";
@@ -925,6 +925,134 @@ async function lookbackSweep(env, cfg, st, w, through) {
     await write(env, data => { for (const id of batch) { const a = data.articles[id]; if (!a) continue; a.discovery = { routes:uniq([...(a.discovery?.routes || []), ...(routes.get(id) || [])]), by:"lookback", at:new Date().toISOString(), window:from + " to " + to }; } });
   }
   return { from, to, fields, found:fresh.length, added, recovered, remaining:Math.max(0, fresh.length - batch.length), incomplete };
+}
+// ---- Search engine tools (/api/se/*): coverage heatmap and gaps, external list reconciliation, strategy comparison, branch diagnostics,
+// retrieval manifests and the daily report. Managers only. Every answer states what was searched; nothing here claims complete coverage.
+const SE_BATCH = 200;
+async function seMembership(cfg, ids, prefix) {
+  // Which of these PMIDs the term finds, checked in batches of PMIDs ([uid]) so the answer never depends on the 10,000 cap.
+  const out = new Set();
+  for (let i = 0; i < ids.length; i += SE_BATCH) {
+    const part = ids.slice(i, i + SE_BATCH), uid = "(" + part.map(id => id + "[uid]").join(" OR ") + ")", term = prefix ? "(" + prefix + ") AND " + uid : uid;
+    const r = await withRetry(cfg, () => pubmed(cfg, "esearch", { term, retmode:"json", retmax:String(SE_BATCH) })).then(x => x.esearchresult);
+    if (r?.count === undefined) throw new Error("PubMed gave no answer to a membership check");
+    for (const id of r.idlist || []) out.add(String(id));
+  }
+  return out;
+}
+function seCoverageRows(state, { client = "", days = 30 } = {}) {
+  const through = pullThrough(state), from = addDays(through, -(Math.max(1, Math.min(366, days)) - 1)), list = daysIn(from, through);
+  const names = new Map((state.clients || []).map(c => [c.id, c.name]));
+  const rows = state.watches.filter(w => w.molecule && (!client || (client === "none" ? !w.client : w.client === client))).map(w => {
+    const field = fieldFor(state, w), ledger = ledgerFor(state, w, field);
+    return { key:watchKey(w), client:names.get(w.client) || "", molecule:w.molecule, field:queryFieldFor(state, w), ledger, gaps:gapIntervals(ledger, list), freshness:freshness(ledger, through) };
+  });
+  return { through, from, list, rows };
+}
+async function seExternalReconcile(env, state, cfg, { ids, watches, from, to }) {
+  const out = [], ledger = new Map();
+  for (const r of state.runs || []) for (const id of r.discovered || r.ids || []) (ledger.get(String(id)) || ledger.set(String(id), new Set()).get(String(id))).add(r.portfolio + "|" + (r.molecule || ""));
+  const inPubmed = await seMembership(cfg, ids, "");
+  const per = [];
+  for (const w of watches) {
+    const spec = searchSpec(state, w, {}), own = queryFieldFor(state, w), present = ids.filter(id => inPubmed.has(id));
+    const inQuery = await seMembership(cfg, present, spec.query), named = await seMembership(cfg, present, '"' + String(w.molecule).replaceAll('"', "") + '"[all fields]');
+    const dates = {};
+    for (const f of ["crdt", "edat", "pdat", "mhda"]) { const tag = DATE_FIELDS[f].tag, hits = [...inQuery]; dates[f] = hits.length ? await seMembership(cfg, hits, from.replaceAll("-", "/") + "[" + tag + "]:" + to.replaceAll("-", "/") + "[" + tag + "]") : new Set(); }
+    per.push({ w, own:own === "any" ? ["crdt", "pdat"] : [own], inQuery, named, dates });
+  }
+  for (const id of ids) {
+    const art = state.articles[id], hits = per.filter(p => p.inQuery.has(id)), best = hits[0] || per.find(p => p.named.has(id)) || per[0];
+    const w = best?.w, links = state.assignments.filter(a => a.pmid === id), mine = w ? links.filter(a => samePf(w, a.portfolio) && (a.molecules || []).includes(w.molecule)) : [];
+    const ev = { inPubmed:inPubmed.has(id), inQuery:hits.length > 0, moleculeElsewhere:!hits.length && links.some(a => !w || !(a.molecules || []).includes(w.molecule)),
+      inScope:per.some(p => p.inQuery.has(id) || p.named.has(id)), scopeNote:"No molecule of this list is named anywhere in the record",
+      dateFields:best ? Object.fromEntries(Object.entries(best.dates).map(([f, set]) => [f, set.has(id)])) : {}, strategyFields:best?.own || [],
+      stored:Boolean(art), metadata:Boolean(art?.title), linked:mine.length > 0, assignment:mine.length > 0, duplicateOf:art?.duplicateOf || "" };
+    const c = classifyExternal(ev);
+    out.push({ pmid:id, client:(state.clients || []).find(x => x.id === w?.client)?.name || "", portfolio:w?.portfolio || "", molecule:w?.molecule || "", class:c.class, detail:c.detail,
+      dateFields:Object.entries(ev.dateFields).filter(([, v]) => v).map(([k]) => k), discoveredBy:[...(ledger.get(id) || [])].map(k => k.split("|")[1]).filter(Boolean) });
+  }
+  return out;
+}
+async function seApi(env, state, cfg, op, body, email) {
+  if (op === "coverage") {
+    const { through, from, list, rows } = seCoverageRows(state, { client:String(body.client || ""), days:Number(body.days) || 30 });
+    const map = heatmap(rows, list);
+    return json({ through, from, heatmap:{ ...map, rows:map.rows.map((r, i) => ({ ...r, gaps:rows[i].gaps, freshness:rows[i].freshness })) }, portfolio:portfolioCoverage(state),
+      note:"A day is verified only when a pull searched it with the molecule's own query and retrieved every PMID PubMed counted. This is not a claim that PubMed or any other source is complete." });
+  }
+  if (op === "report") {
+    const { through, list, rows } = seCoverageRows(state, { days:Number(body.days) || 30 }), map = heatmap(rows, list);
+    const r = dailyReport({ date:day(), through, rows:rows.map((x, i) => ({ ...x, verified:map.rows[i].verified, days:list.length })), recoveries:(state.lookbackLog || []).slice(0, 7), failures:rows.flatMap(x => x.gaps.filter(g => g.state === "failed" || g.state === "query_defect").map(g => ({ molecule:x.molecule, ...g }))), portfolio:portfolioCoverage(state) });
+    return json(r);
+  }
+  if (op === "manifest") {
+    const run = state.runs.find(r => r.id === String(body.runId || "")); if (!run) return json({ error:"No such run." }, 404);
+    const stored = run.manifest?.key ? await env.BUCKET.get(run.manifest.key) : null;
+    return json({ stored:run.manifest || null, manifest:stored ? JSON.parse(new TextDecoder().decode(await gunzipBytes(new Uint8Array(await stored.arrayBuffer())))) : manifestOf(run) });
+  }
+  if (op === "branches") {
+    // One OR branch per synonym (or a list given by the caller), each run over the same dates and date field; ids gathered whole (date and PMID splits).
+    const w = state.watches.find(x => watchKey(x) === String(body.watch || "")); if (!w && !Array.isArray(body.branches)) return json({ error:"Choose a molecule." }, 400);
+    const field = DATE_FIELDS[body.dateField] ? body.dateField : w ? queryFieldFor(state, w) : "crdt", to = isDate(body.to) ? body.to : pullThrough(state), from = isDate(body.from) ? body.from : addDays(to, -29);
+    const branches = Array.isArray(body.branches) ? body.branches.map(String).filter(Boolean).slice(0, 30) : uniq([w.molecule, ...(w.synonyms || w.names || [])].map(String).filter(Boolean)).slice(0, 30).map(n => '"' + n.replaceAll('"', "") + '"[tiab]');
+    const res = [];
+    for (const b of branches) { const got = await findAllIds(cfg, b, field, from, to); res.push({ label:b, ids:got.ids, incomplete:got.unresolved.length > 0 }); }
+    const d = branchDiagnostics(res);
+    return json({ from, to, field, ...d, branches:d.branches.map((x, i) => ({ ...x, incomplete:res[i].incomplete })) });
+  }
+  if (op === "compare") {
+    // Two strategies over the same dates and field: complete PMID sets (no 500 or 10,000 cut), what each finds alone, and a regression check against reference PMIDs.
+    const a = String(body.queryA || "").trim(), b = String(body.queryB || "").trim(); if (!a || !b) return json({ error:"Give both searches." }, 400);
+    for (const q of [a, b]) { const v = validateQuery(q); if (!v.ok) return json({ error:"Search is not valid: " + v.errors.join("; ") }, 400); }
+    const field = DATE_FIELDS[body.dateField] ? body.dateField : "crdt", to = isDate(body.to) ? body.to : pullThrough(state), from = isDate(body.from) ? body.from : addDays(to, -29);
+    const A = await findAllIds(cfg, a, field, from, to), B = await findAllIds(cfg, b, field, from, to), sa = new Set(A.ids), sb = new Set(B.ids);
+    const onlyA = A.ids.filter(x => !sb.has(x)), onlyB = B.ids.filter(x => !sa.has(x));
+    const reference = parseExternalList(Array.isArray(body.reference) ? body.reference.join("\n") : String(body.reference || ""));
+    return json({ from, to, field, a:{ count:sa.size, incomplete:A.unresolved.length, warnings:A.warnings }, b:{ count:sb.size, incomplete:B.unresolved.length, warnings:B.warnings },
+      both:A.ids.filter(x => sb.has(x)).length, onlyA:onlyA.slice(0, 500), onlyB:onlyB.slice(0, 500), onlyACount:onlyA.length, onlyBCount:onlyB.length,
+      regression:reference.length ? regressionCheck(reference, B.ids, Array.isArray(body.approvedLosses) ? body.approvedLosses : []) : null });
+  }
+  if (op === "reconcile") {
+    // An external trigger list (a client's alert, a vendor feed, a plain PMID list): each PMID is placed in one of the discrepancy classes.
+    // The list is evidence to review, not the reference standard; only "missing article" rows are imported, and only when a manager asks.
+    let ids = [];
+    if (body.base64) { try { const sheets = await readXlsx(Uint8Array.from(atob(String(body.base64)), c => c.charCodeAt(0)).buffer); ids = parseExternalList((sheets[0]?.rows || []).map(r => r.map(c => String(c ?? "").includes(",") ? '"' + String(c).replaceAll('"', '""') + '"' : String(c ?? "")).join(",")).join("\n")); } catch (error) { return json({ error:"Could not read that workbook: " + error.message }, 400); } }
+    else ids = parseExternalList(body.text);
+    if (!ids.length) return json({ error:"No PMIDs found in that list." }, 400);
+    if (ids.length > 5000) return json({ error:"The list has " + ids.length + " PMIDs; reconcile at most 5,000 at a time." }, 400);
+    const client = String(body.client || ""), only = String(body.molecule || "");
+    const watches = state.watches.filter(w => w.molecule && (client ? w.client === client : true) && (!only || watchKey(w) === only || w.molecule === only)).slice(0, 25);
+    if (!watches.length) return json({ error:"Choose a client or molecule with a saved search." }, 400);
+    const to = isDate(body.to) ? body.to : pullThrough(state), from = isDate(body.from) ? body.from : addDays(to, -6);
+    const rows = await seExternalReconcile(env, state, cfg, { ids, watches, from, to }), summary = reconcileSummary(rows);
+    let recovered = null;
+    if (body.recover === true) {
+      recovered = [];
+      for (const w of watches) { const list = rows.filter(r => r.class === "missing article" && r.molecule === w.molecule && r.portfolio === w.portfolio).map(r => r.pmid);
+        if (list.length) { const got = await importPmidList(env, list.map(pmid => ({ pmid })), w.portfolio, w.molecule, "", w.client || ""); recovered.push({ molecule:w.molecule, requested:list.length, added:got.added.length }); } }
+    }
+    await audit(env, { by:email, action:"se.reconcile", target:(client || "all clients") + " " + from + " to " + to, detail:{ pmids:ids.length, byClass:summary.byClass, recovered } });
+    if (body.export === "csv") return new Response("﻿" + [["PMID", "Client", "Molecule", "Class", "Detail", "In dates by", "Found by"], ...rows.map(r => [r.pmid, r.client, r.molecule, r.class, r.detail, r.dateFields.join(" "), r.discoveredBy.join("; ")])].map(r => r.map(csvCell).join(",")).join("\r\n") + "\r\n",
+      { headers:{ "Content-Type":"text/csv; charset=utf-8", "Content-Disposition":'attachment; filename="external-reconciliation-' + day() + '.csv"' } });
+    return json({ from, to, classes:DISCREPANCY, summary, rows, recovered,
+      note:"The external list is compared as evidence. A row outside the client's scope or missing from PubMed is a finding to review, not an import." });
+  }
+  return json({ error:"Unknown search engine tool." }, 404);
+}
+async function gunzipBytes(bytes) { return new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer()); }
+// Retrieval manifests: when every window of a run is final, what it executed and found is written once, gzip-compressed, to manifests/<runId>.json.gz
+// with its SHA-256 on the run. An existing manifest is never overwritten.
+async function writeManifests(env, limit = 20) {
+  const st = (await load(env)).state, final = r => (r.windows || []).length && r.windows.every(w => !["pending", "running"].includes(w.state));
+  const todo = (st.runs || []).filter(r => !r.manifest && final(r)).slice(-limit), done = [];
+  for (const run of todo) {
+    const key = "manifests/" + run.id + ".json.gz";
+    if (!(await (env.BUCKET.head ? env.BUCKET.head(key) : env.BUCKET.get(key)))) { const bytes = await gzipJson(manifestOf(run)); await env.BUCKET.put(key, bytes, { httpMetadata:{ contentType:"application/gzip" } }); done.push({ id:run.id, key, sha256:await sha256Hex(bytes), bytes:bytes.length }); }
+    else done.push({ id:run.id, key, existing:true });
+  }
+  if (done.length) await write(env, data => { for (const d of done) { const r = data.runs.find(x => x.id === d.id); if (r && !r.manifest) r.manifest = { key:d.key, sha256:d.sha256 || "", bytes:d.bytes || 0, at:new Date().toISOString() }; } });
+  return done.length;
 }
 async function runImport(env, runId, budget = 12, { respectBackoff = false } = {}) {
   env = withSettings(env, (await load(env)).state);
@@ -9367,6 +9495,11 @@ async function apiCore(request, env, path) {
     const rows = libraryTrace(state, String(body.client || "")); if (!rows) return json({ error:"Choose a client." }, 400);
     return json({ client:(state.clients || []).find(c => c.id === body.client).name, molecules:rows });
   }
+  if (path.startsWith("/api/se/") && viewer) {
+    if (!(manager || viewer.canManageClients === true)) return json({ error:"Manager access required." }, 403);
+    try { return await seApi(env, state, withSettings(env, state), path.slice(8), body, email); }
+    catch (error) { return json({ error:String(error.message || error) }, 502); }
+  }
   if (path === "/api/run-summary" && viewer) {
     // One run explained: the exact search of every window, the date basis and dates, what PubMed expected, what was retrieved, what was new and what the app already
     // held, and every unresolved difference with the action that retries it. Read-only.
@@ -11461,6 +11594,10 @@ async function apiCore(request, env, path) {
           molecules:swept.filter(x => x.added || x.error || x.remaining || x.incomplete).map(x => ({ client:x.portfolio, molecule:x.molecule, from:x.from, to:x.to, fields:x.fields, found:x.found || 0, added:x.added || 0, remaining:x.remaining || 0, incomplete:x.incomplete || 0, error:x.error || "", recovered:(x.recovered || []).slice(0, 50) })).slice(0, 40) }, ...(data.lookbackLog || [])].slice(0, 60); });
       for (const x of swept) if (x.added || x.error) results.push({ portfolio:x.portfolio, molecule:x.molecule, sweep:true, added:x.added || 0, error:x.error });
     }
+    // Retrieval manifests for runs that have finished, and once a day a machine-readable surveillance report under reports/. Neither can fail the tick.
+    await writeManifests(env).catch(error => console.error("Manifests:", error.message));
+    if (st.seReportDay !== day()) await (async () => { const st2 = (await load(env)).state, r = await seApi(env, st2, null, "report", {}, "").then(x => x.json());
+      await env.BUCKET.put("reports/" + day() + ".json", JSON.stringify(r), { httpMetadata:{ contentType:"application/json" } }); await write(env, data => { data.seReportDay = day(); }); })().catch(error => console.error("Daily report:", error.message));
     if (autoOn && body.force !== true) {
       const left = new Set(plan.slice(maxWatchesPerRun).map(x => clientOf(x.watch)));
       const finished = [...dueGroups].filter(g => !left.has(g));

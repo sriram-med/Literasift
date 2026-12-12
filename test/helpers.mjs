@@ -18,9 +18,11 @@ export function fakeNcbi(records, options = {}) {
     const op = u.pathname.split("/").pop();
     if (op === "esearch.fcgi") {
       const term = u.searchParams.get("term") || "", m = /(\d{4}\/\d{2}\/\d{2})\[(crdt|dp|mhda|edat)\]:(\d{4}\/\d{2}\/\d{2})\[(?:crdt|dp|mhda|edat)\]/.exec(term);
-      const from = m[1].replaceAll("/", "-"), to = m[3].replaceAll("/", "-"), tag = m[2], dateOf = r => (r.dates && tag in r.dates) ? r.dates[tag] : r.date;
-      if (fails.get(from) > 0) { fails.set(from, fails.get(from) - 1); return new Response("busy", { status: options.failStatus || 500 }); }
-      const uid = /(\d+):(\d+)\[uid\]/.exec(term), ids = records.filter(r => dateOf(r) && dateOf(r) >= from && dateOf(r) <= to && (!uid || (Number(r.pmid) >= Number(uid[1]) && Number(r.pmid) <= Number(uid[2])))).map(r => r.pmid);
+      // A date clause is optional (PMID-list membership checks have none); "12[uid] OR 34[uid]" limits to those PMIDs; options.matches(term, record) models the query itself.
+      const from = m ? m[1].replaceAll("/", "-") : "0000-00-00", to = m ? m[3].replaceAll("/", "-") : "9999-99-99", tag = m ? m[2] : "crdt", dateOf = r => (r.dates && tag in r.dates) ? r.dates[tag] : r.date;
+      if (m && fails.get(from) > 0) { fails.set(from, fails.get(from) - 1); return new Response("busy", { status: options.failStatus || 500 }); }
+      const listed = [...term.matchAll(/(?<![\d:])(\d+)\[uid\]/g)].map(x => x[1]), only = listed.length ? new Set(listed) : null, match = typeof options.matches === "function" ? options.matches : () => true;
+      const uid = /(\d+):(\d+)\[uid\]/.exec(term), ids = records.filter(r => (!m || (dateOf(r) && dateOf(r) >= from && dateOf(r) <= to)) && (!only || only.has(r.pmid)) && match(term, r) && (!uid || (Number(r.pmid) >= Number(uid[1]) && Number(r.pmid) <= Number(uid[2])))).map(r => r.pmid);
       const extra = typeof options.answer === "function" ? options.answer(term) || {} : {};
       return new Response(JSON.stringify({ esearchresult: { count: String(ids.length), idlist: u.searchParams.get("retmax") === "0" ? [] : ids.slice(0, Math.min(cap, Number(u.searchParams.get("retmax") || cap))), ...extra } }), { status: 200 });
     }

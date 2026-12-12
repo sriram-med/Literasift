@@ -97,13 +97,13 @@ test("with the eastern-day flag on, a pull at 06:00 IST does not search a US day
   t0.mock.timers.enable({ apis:["Date"], now:Date.parse("2026-11-09T00:30:00Z") }); // Monday 06:00 IST = Sunday 19:30 US Eastern
   try {
     const t = await setup(); const s = await t.state(); s.settings = { ...(s.settings || {}), pullWeek:"off" }; await t.BUCKET.put("bench.json", JSON.stringify(s));
-    let r = await t.call(MANAGER, "/api/scheduler-status", {}, "GET");
+    let r = await t.call(MANAGER, "/api/scheduler-status", {});
     assert.equal(r.body.expectedThrough, "2026-11-08", "flag off: yesterday in IST");
     s.settings.flags = { eastern_day_boundary:true }; await t.BUCKET.put("bench.json", JSON.stringify(s));
-    r = await t.call(MANAGER, "/api/scheduler-status", {}, "GET");
+    r = await t.call(MANAGER, "/api/scheduler-status", {});
     assert.equal(r.body.expectedThrough, "2026-11-07", "flag on: Sunday 8 Nov has not ended in US Eastern time");
     s.settings.pullWeek = "on"; await t.BUCKET.put("bench.json", JSON.stringify(s));
-    r = await t.call(MANAGER, "/api/scheduler-status", {}, "GET");
+    r = await t.call(MANAGER, "/api/scheduler-status", {});
     assert.equal(r.body.expectedThrough, "2026-11-01", "weekly: the last full week that has ended in US Eastern time");
   } finally { t0.mock.timers.reset(); }
 });
