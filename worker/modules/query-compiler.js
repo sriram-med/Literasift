@@ -63,7 +63,7 @@ export const PUBMED_TAGS = new Set(["ad", "affiliation", "all", "all fields", "a
   "lastau", "last author name", "lid", "location id", "mhda", "date - mesh", "majr", "mesh major topic", "sh", "mesh subheading", "subheading", "mh", "mesh", "mesh terms", "lr", "date - modification", "nm",
   "supplementary concept", "substance name", "ot", "other term", "pg", "pagination", "ps", "personal name as subject", "pa", "pharmacological action", "pl", "place of publication", "pmid", "uid",
   "dp", "pdat", "date - publication", "pt", "publication type", "pubn", "publisher", "pb", "rn", "ec/rn number", "si", "secondary source id", "gr", "grant number", "tiab", "title/abstract", "tt",
-  "transliterated title", "ti", "title", "tw", "text word", "vi", "volume", "mh:noexp", "mesh:noexp", "majr:noexp", "sh:noexp", "mesh terms:noexp", "mesh major topic:noexp", "pmcid", "doi", "aid", "conflict of interest statements"]);
+  "transliterated title", "ti", "title", "tw", "text word", "vi", "volume", "mh:noexp", "mesh:noexp", "majr:noexp", "sh:noexp", "mesh terms:noexp", "mesh major topic:noexp", "pmcid", "doi", "aid", "conflict of interest statements", "conflict of interest statement", "jid", "nlm unique id", "text words", "publication date", "entry date", "create date", "mesh date", "ptyp", "pubmed pmcid", "auid", "ti:~", "tiab:~"]);
 export function tagsIn(query) { return [...String(query || "").matchAll(/\[([^\]]+)\]/g)].map(m => m[1]); }
 export function validateQuery(query) {
   const q = String(query || ""), errors = [], warnings = [];

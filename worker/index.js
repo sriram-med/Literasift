@@ -3,6 +3,9 @@ import { FLAGS, flagOn, flagList } from "./modules/flags.js";
 import { esummaryDates, completenessRows, completenessTotals, completenessCsv } from "./modules/completeness.js";
 import { articleClinical, caseClinical, combinationParts, routesIn, ttoBucket, TEMPORAL_CATEGORIES, ROUTE_TERMS } from "./modules/clinical-context.js";
 import { insightsOf } from "./modules/insights.js";
+import { uidPartition, discover, discoverStrategy, setDiff, lastCompleteSourceDay, ESEARCH_MAX } from "./modules/search-engine.js";
+import { inspectTranslation } from "./modules/query-compiler.js";
+import { OVERLAP_DEFAULTS, overlapDays, manifestOf, gzipJson } from "./modules/surveillance.js";
 import { controller as ncbiController, buildRequest as buildNcbiRequest, parseRetryAfter, NcbiError, backoffMs as ncbiBackoff } from "./modules/ncbi-controller.js";
 import { labelIndicationCheck, bestStatus, IND_STATUS } from "./modules/indication.js";
 import { citationRow, citationSearchFields, citationMatches, citationFacets, citationTable, CITATION_PREFIXES } from "./modules/citation-fields.js";
@@ -509,7 +512,7 @@ const canEditCase = (state, viewer, c) => Boolean(viewer && c && (viewer.role ==
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 // Times printed on screenshots, snapshots and PDF exports are Indian Standard Time (UTC+05:30), never UTC. Stored timestamps stay ISO UTC.
 const istStamp = iso => { const d = new Date(iso); if (!iso || Number.isNaN(d.getTime())) return ""; const x = new Date(d.getTime() + 19800000).toISOString(); return x.slice(0, 10) + " " + x.slice(11, 16) + " IST"; };
-const DATE_FIELDS = { crdt:{ label:"Create Date", tag:"crdt" }, pdat:{ label:"Publication Date", tag:"dp" }, any:{ label:"Any date (created or published)", tag:"crdt" }, alert:{ label:"Like a PubMed saved-search alert", tag:"mhda" } };
+const DATE_FIELDS = { crdt:{ label:"Create Date", tag:"crdt" }, pdat:{ label:"Publication Date", tag:"dp" }, edat:{ label:"Entry Date", tag:"edat" }, mhda:{ label:"MeSH Date", tag:"mhda" }, any:{ label:"Any date (created or published)", tag:"crdt" }, alert:{ label:"Like a PubMed saved-search alert", tag:"mhda" } };
 // The search a PubMed saved-search alert runs (My NCBI "What's new"): records whose MeSH date [mhda] falls in the dates, minus those whose title or abstract
 // already matched before the dates began ([edat] before the start), because an earlier alert already sent them. A record that is not indexed yet has its
 // MeSH date set to its entry date, so new records are included; an old record that is indexed now and matched only on its MeSH terms is included once.
@@ -659,8 +662,14 @@ async function processWindow(env, runId, index) {
     if (!claimed) return { busy:true };
     const { esearchresult: result } = await withRetry(env, () => pubmed(env, "esearch", { term:win.term, retmode:"json", retmax:"9999" }));
     if (!Array.isArray(result?.idlist) || pubmedCount(result) === null) throw new Error("PubMed search answer incomplete.");
-    await write(env, data => { const r = data.runs.find(x => x.id === runId), w = r && winOf(r); if (w) { w.translation = String(result.querytranslation || ""); w.warnings = warnList(result); } });
-    const expected = pubmedCount(result), ids = uniq(result.idlist.map(String)).filter(id => /^\d+$/.test(id)), fetchMax = Math.max(50, Number(env.WINDOW_FETCH_MAX || 1000));
+    // PubMed's own reading of the query. A field tag it does not know, or a field it could not find, means part of a validated search was dropped
+    // silently: the window is kept as a visible query defect, not counted as reconciled and not retried until the search is corrected.
+    const insp = inspectTranslation(win.query || "", result, { mode:"pubmed" }), errs = result.errorlist || {}, warns = result.warninglist || {};
+    const dropped = (errs.phrasesnotfound || []).length + (warns.quotedphrasesnotfound || []).length;
+    const defect = insp.issues.filter(i => i.kind === "field not found" || (i.kind === "invalid field tag" && dropped > 0)).map(i => i.kind + ": " + i.detail);
+    await write(env, data => { const r = data.runs.find(x => x.id === runId), w = r && winOf(r); if (w) { w.translation = String(result.querytranslation || ""); w.warnings = warnList(result); w.queryIssues = insp.issues.filter(i => i.severity !== "info").slice(0, 20); } });
+    let expected = pubmedCount(result), ids = uniq(result.idlist.map(String)).filter(id => /^\d+$/.test(id)), partitions = 0;
+    const countAtStart = expected, fetchMax = Math.max(50, Number(env.WINDOW_FETCH_MAX || 1000));
     // A molecule with very many articles: a window is also split when it holds more than about a thousand, so each part is fetched and saved in a few minutes
     // (a week of thousands in one go outlived its claim, and its work was thrown away).
     if ((expected > ids.length || ids.length > fetchMax) && win.from < win.to) {
@@ -672,7 +681,15 @@ async function processWindow(env, runId, index) {
         r.windows.splice(i, 1, left, right); summarizeRun(r); });
       return { split:true };
     }
-    if (expected > ids.length) throw new Error("A single day has more than 9,999 records. Narrow the query.");
+    if (expected > ids.length) {
+      // One day holds more than one search can return: split it by PMID range ([uid] intervals are disjoint, so the union is exact). Nothing is truncated.
+      const esearch = (term, { retmax }) => withRetry(env, () => pubmed(env, "esearch", { term, retmode:"json", retmax:String(retmax) })).then(x => x.esearchresult);
+      const part = await uidPartition({ esearch, term:win.term, limit:Math.min(ESEARCH_MAX, Number(env.ESEARCH_LIMIT || ESEARCH_MAX)) });
+      if (!part.complete) throw new Error("A single day has more than 9,999 records and " + part.unresolved.length + " PMID range(s) could not be verified; it will be tried again.");
+      ids = part.ids; expected = part.expected; partitions = part.parts.length;
+    }
+    // Stage one is durable: the PMIDs PubMed returned are saved before any citation is fetched, so an interrupted or failed fetch never loses what was found.
+    await write(env, data => { const r = data.runs.find(x => x.id === runId), w = r && winOf(r); if (!w || w.claim !== claim) return; w.discovered = ids; w.discoveredAt = new Date().toISOString(); w.countAtStart = countAtStart; if (partitions) w.partitions = partitions; r.discovered = uniq([...(r.discovered || []), ...ids]); });
     // The claim lasts as long as fetching this many citations can take (two PubMed calls per hundred, with the pause between calls).
     if (ids.length > 200) await write(env, data => { const r = data.runs.find(x => x.id === runId), w = r && winOf(r); if (w && w.claim === claim) w.claimUntil = new Date(Date.now() + 180000 + ids.length * 600).toISOString(); });
     const fetched = ids.length ? await fetchCitations(env, ids) : { articles:{}, missing:[], xml:{}, unavailable:[] };
@@ -703,7 +720,7 @@ async function processWindow(env, runId, index) {
         allocate(data, item); data.assignments.push(item);
       }
       r.ids = uniq([...(r.ids || []), ...ids.filter(id => data.articles[id])]);
-      Object.assign(w, { expected, retrieved:ids.length, pmids:ids, imported, missing, unavailable, state:expected === 0 ? "zero_results" : reconciled ? "reconciled" : "partial", error:"", claim:undefined, claimUntil:undefined, completedAt:new Date().toISOString() });
+      Object.assign(w, { expected, retrieved:ids.length, pmids:ids, imported, missing, unavailable, state:defect.length ? "query_defect" : expected === 0 ? "zero_results" : reconciled ? "reconciled" : "partial", error:defect.length ? "Query defect: " + defect.join("; ").slice(0, 260) : "", claim:undefined, claimUntil:undefined, completedAt:new Date().toISOString() });
       summarizeRun(r);
     });
     return { done:true };
@@ -858,21 +875,56 @@ async function continuousPass(env, { limit = 10 } = {}) {
     try {
       const rng = pullRange(state, w), from = [addDays(today, -2), rng.from].filter(isDate).sort().pop(), to = rng.until && rng.until < today ? rng.until : today;
       if (from > to) { out.push({ k, w, at, found:0, added:0, skipped:true }); continue; }
-      const spec = searchSpec(state, w, {}), term = searchTerm(spec.query, from, to, queryFieldFor(state, w));
-      const { esearchresult: r } = await withRetry(cfg, () => pubmed(cfg, "esearch", { term, retmode:"json", retmax:"10000" }));
-      if (spec.mode === "pubmed" && looseNames(spec, warnList(r)).length) { out.push({ k, w, at, found:0, added:0, error:looseError(looseNames(spec, warnList(r))).slice(0, 200) }); continue; }
+      // Every PMID the search finds (split so nothing is cut at 10,000); 500 are imported per pass and the rest stay due for the next pass.
+      const spec = searchSpec(state, w, {}), got = await findAllIds(cfg, spec.query, queryFieldFor(state, w), from, to), names = spec.mode === "pubmed" ? looseNames(spec, got.warnings) : [];
+      if (names.length) { out.push({ k, w, at, found:0, added:0, error:looseError(names).slice(0, 200) }); continue; }
       const cur = (await load(env)).state, held = new Set(cur.assignments.filter(a => samePf(w, a.portfolio) && (a.molecules || []).includes(w.molecule) && cur.articles[a.pmid]).map(a => a.pmid));
-      const fresh = uniq((r?.idlist || []).map(String)).filter(id => /^\d+$/.test(id) && !held.has(id)).slice(0, 500);
-      let added = 0; if (fresh.length) { const got = await importPmidList(env, fresh.map(pmid => ({ pmid })), w.portfolio, w.molecule, "", w.client || ""); added = got.added.length; }
-      out.push({ k, w, at, found:fresh.length, added, from, to });
+      const all = got.ids.filter(id => /^\d+$/.test(id) && !held.has(id)), fresh = all.slice(0, 500);
+      let added = 0; if (fresh.length) { const imp = await importPmidList(env, fresh.map(pmid => ({ pmid })), w.portfolio, w.molecule, "", w.client || ""); added = imp.added.length; }
+      out.push({ k, w, at, found:all.length, added, from, to, remaining:all.length - fresh.length, incomplete:got.unresolved.length });
     } catch (error) { out.push({ k, w, at, found:0, added:0, error:String(error.message || error).slice(0, 200) }); }
   }
   if (out.length) await write(env, data => {
-    data.continuous ||= {}; for (const x of out) data.continuous[x.k] = { at:x.at, found:x.found, added:x.added, ...(x.error ? { error:x.error } : {}) };
+    // A pass that left PMIDs to import (or a part it could not verify) is not stamped as done, so the molecule is due again at once.
+    data.continuous ||= {}; for (const x of out) data.continuous[x.k] = { at:x.remaining || x.incomplete ? new Date(Date.parse(x.at) - CONTINUOUS_EVERY_MS).toISOString() : x.at, found:x.found, added:x.added, ...(x.remaining ? { remaining:x.remaining } : {}), ...(x.incomplete ? { incomplete:x.incomplete } : {}), ...(x.error ? { error:x.error } : {}) };
     const keep = new Set(data.watches.map(watchKey)); for (const k of Object.keys(data.continuous)) if (!keep.has(k)) delete data.continuous[k];
     data.continuousLog = [{ at:new Date().toISOString(), checked:out.length, added:out.reduce((n, x) => n + x.added, 0), errors:out.filter(x => x.error).length, molecules:out.filter(x => x.added).map(x => ({ client:x.w.portfolio, molecule:x.w.molecule, added:x.added })).slice(0, 20) }, ...(data.continuousLog || [])].slice(0, 50);
   });
   return { checked:out.length, added:out.reduce((n, x) => n + x.added, 0), errors:out.filter(x => x.error).map(x => ({ portfolio:x.w.portfolio, molecule:x.w.molecule, error:x.error })), remaining:Math.max(0, continuousDue((await load(env)).state).length) };
+}
+// Every PMID a fixed search finds over a date range, with no silent cap: a count first, then date halves and, for a single crowded day, PMID ranges,
+// each part checked so the identifiers returned match PubMed's count. Unverified parts are reported, never hidden.
+async function findAllIds(cfg, query, field, from, to) {
+  const esearch = (term, { retmax }) => withRetry(cfg, () => pubmed(cfg, "esearch", { term, retmode:"json", retmax:String(retmax) })).then(x => x.esearchresult);
+  const termFor = (a, b, uid) => searchTerm(query, a, b, field) + (uid ? " AND (" + uid[0] + ":" + uid[1] + "[uid])" : "");
+  const r = await discover({ esearch, termFor, from, to, field, limit:Math.min(ESEARCH_MAX, Number(cfg.ESEARCH_LIMIT || ESEARCH_MAX)) });
+  return { ids:r.ids, unresolved:r.unresolved, parts:r.parts, warnings:uniq(r.parts.concat(r.unresolved).flatMap(p => warnList({ warninglist:p.warnings || {}, errorlist:p.errors || {} }))) };
+}
+const LOOKBACK_FIELDS = ["crdt", "edat", "mhda", "pdat"];
+async function lookbackSweep(env, cfg, st, w, through) {
+  const c = (st.clients || []).find(x => x.id === w.client), every = flagOn(st, "continuous_surveillance") ? "continuous" : scheduleOf(groupSchedule(st, w.client || "")).every;
+  const own = queryFieldFor(st, w), days = Math.max(own === AUTO_FIELD ? SWEEP_DAYS : 0, Number(c?.lookbackDays) || overlapDays({ overlap:st.settings?.lookback }, every));
+  const rng = pullRange(st, w), from = [addDays(through, -days), rng.from].filter(isDate).sort().pop(), to = rng.until && rng.until < through ? rng.until : through;
+  if (from > to) return { from, to, found:0, added:0 };
+  const spec = searchSpec(st, w, {}), fields = flagOn(st, "multi_date_lookback") ? uniq([own, ...LOOKBACK_FIELDS].filter(f => DATE_FIELDS[f] || f === "any")) : [own];
+  const routes = new Map(); let incomplete = 0;
+  for (const f of fields) {
+    const got = await findAllIds(cfg, spec.query, f, from, to);
+    if (spec.mode === "pubmed" && looseNames(spec, got.warnings).length) return { from, to, fields, found:0, added:0, error:"names PubMed does not recognise; look-back skipped" };
+    incomplete += got.unresolved.length;
+    for (const id of got.ids) (routes.get(id) || routes.set(id, []).get(id)).push(f);
+  }
+  const cur = (await load(env)).state, held = new Set(cur.assignments.filter(a => samePf(w, a.portfolio) && (a.molecules || []).includes(w.molecule) && cur.articles[a.pmid]).map(a => a.pmid));
+  // A PMID a run of this molecule already discovered is on that run's ledger (and its retry list if metadata failed), so it is not imported twice.
+  for (const r of cur.runs || []) if (samePf(w, r.portfolio) && r.molecule === w.molecule) for (const id of r.discovered || []) held.add(String(id));
+  const fresh = [...routes.keys()].filter(id => /^\d+$/.test(id) && !held.has(id)), batch = fresh.slice(0, Number(env.LOOKBACK_BATCH || 500));
+  let added = 0, recovered = [];
+  if (batch.length) {
+    const got = await importPmidList(env, batch.map(pmid => ({ pmid })), w.portfolio, w.molecule, "", w.client || ""); added = got.added.length; recovered = batch;
+    // Which date field found each recovered article, kept on the article for the coverage report.
+    await write(env, data => { for (const id of batch) { const a = data.articles[id]; if (!a) continue; a.discovery = { routes:uniq([...(a.discovery?.routes || []), ...(routes.get(id) || [])]), by:"lookback", at:new Date().toISOString(), window:from + " to " + to }; } });
+  }
+  return { from, to, fields, found:fresh.length, added, recovered, remaining:Math.max(0, fresh.length - batch.length), incomplete };
 }
 async function runImport(env, runId, budget = 12, { respectBackoff = false } = {}) {
   env = withSettings(env, (await load(env)).state);
@@ -938,7 +990,10 @@ const asOfTerm = (term, asOf) => isDate(asOf) ? "(" + term + ") AND (1800/01/01[
 // its own time, for the complete Monday-to-Sunday week that has just ended, in Monday-to-Sunday windows; the current, unfinished week waits for its Monday.
 const weekMode = state => state?.settings?.pullWeek !== "off";
 const lastSunday = d => addDays(d, -(weekdayOf(d) % 7));
-const pullThrough = state => weekMode(state) ? lastSunday(addDays(day(), -1)) : addDays(day(), -1);
+// With "eastern_day_boundary" on, the last day pulled is also no later than the last day that has fully ended in PubMed's own time zone
+// (US Eastern, with a 2-hour margin), so a pull at 06:00 IST does not search a Sunday that is still running in the US.
+const pullBase = (state, now = new Date()) => { const d = addDays(day(), -1); if (!flagOn(state, "eastern_day_boundary")) return d; const e = lastCompleteSourceDay(now); return e < d ? e : d; };
+const pullThrough = state => weekMode(state) ? lastSunday(pullBase(state)) : pullBase(state);
 // A date range cut at the week boundaries: Monday to Sunday pieces (the first and last may be shorter when the range starts or ends mid-week).
 function weekPieces(from, to) { const out = []; let a = from; while (a <= to) { const b = [addDays(a, 7 - weekdayOf(a)), to].sort()[0]; out.push({ from:a, to:b }); a = addDays(b, 1); } return out; }
 const groupSchedule = (state, clientId) => { const sc = (clientId ? (state.clients || []).find(c => c.id === clientId)?.schedule : state.settings?.autoSchedule) || state.settings?.defaultSchedule;
@@ -11387,26 +11442,23 @@ async function apiCore(request, env, path) {
       }
       catch (error) { results.push({ portfolio:watch.portfolio, molecule:watch.molecule || "", from:m.from, to:m.to, error:error.message }); tries.set(watchKey(watch), String(error.message || error)); se.windowsDone++; se.error = String(error.message || error).slice(0, 160); }
     }
-    // Late-arrival sweep, once a day per molecule: everything published in the last 60 days that the saved search finds and that is not stored and linked
-    // to the molecule yet is fetched now (only those PMIDs). An article indexed weeks after its publication date is therefore still pulled.
+    // Look-back reconciliation, once a day per molecule (flag lookback_reconciliation; before it, only publication-date clients had a 60-day sweep).
+    // The saved search is run again over a look-back window on the client's own date basis, split by date and PMID range so no answer is cut at
+    // 10,000, and every PMID not stored and linked to the molecule yet is imported. Articles PubMed dates late (crdt clients included) are still pulled.
+    // Imports go 500 PMIDs at a time; a remainder is carried to the next tick (the molecule is not marked done), never dropped.
     if (autoOn) {
-      const today = day(), cfgS = withSettings(env, st), done = { ...(st.sweeps || {}) }, swept = [];
-      const due = st.watches.filter(w => w.molecule && isDue(clientOf(w)) && !(only && (only === "none" ? clientOf(w) : clientOf(w) !== only)) && !((w.auto === false || clientPaused(w)) && body.force !== true) && done[watchKey(w)] !== today && fieldFor(st, w) === AUTO_FIELD).slice(0, Number(env.SWEEP_PER_TICK || 25));
+      const today = day(), cfgS = withSettings(env, st), done = { ...(st.sweeps || {}) }, swept = [], lookback = flagOn(st, "lookback_reconciliation");
+      const due = st.watches.filter(w => w.molecule && isDue(clientOf(w)) && !(only && (only === "none" ? clientOf(w) : clientOf(w) !== only)) && !((w.auto === false || clientPaused(w)) && body.force !== true) && done[watchKey(w)] !== today && (lookback || fieldFor(st, w) === AUTO_FIELD)).slice(0, Number(env.SWEEP_PER_TICK || 25));
       for (const w of due) {
         try {
-          // Within the molecule's own start and stop dates only.
-          const rng = pullRange(st, w), sFrom = [addDays(through, -SWEEP_DAYS), rng.from].filter(isDate).sort().pop(), sTo = rng.until && rng.until < through ? rng.until : through;
-          if (sFrom > sTo) { done[watchKey(w)] = today; continue; }
-          const spec = searchSpec(st, w, {}), term = searchTerm(spec.query, sFrom, sTo, queryFieldFor(st, w));
-          const { esearchresult: r } = await withRetry(cfgS, () => pubmed(cfgS, "esearch", { term, retmode:"json", retmax:"10000" }));
-          if (spec.mode === "pubmed" && looseNames(spec, warnList(r)).length) { done[watchKey(w)] = today; continue; }
-          const cur = (await load(env)).state, held = new Set(cur.assignments.filter(a => samePf(w, a.portfolio) && (a.molecules || []).includes(w.molecule) && cur.articles[a.pmid]).map(a => a.pmid));
-          const fresh = uniq((r?.idlist || []).map(String)).filter(id => /^\d+$/.test(id) && !held.has(id)).slice(0, 500);
-          let added = 0; if (fresh.length) { const got = await importPmidList(env, fresh.map(pmid => ({ pmid })), w.portfolio, w.molecule, "", w.client || ""); added = got.added.length; }
-          done[watchKey(w)] = today; swept.push({ molecule:w.molecule, portfolio:w.portfolio, found:fresh.length, added });
+          const r0 = await lookbackSweep(env, cfgS, st, w, through);
+          if (!r0.remaining) done[watchKey(w)] = today;
+          swept.push({ molecule:w.molecule, portfolio:w.portfolio, ...r0 });
         } catch (error) { swept.push({ molecule:w.molecule, portfolio:w.portfolio, error:String(error.message || error).slice(0, 120) }); }
       }
-      if (due.length) await write(env, data => { data.sweeps = Object.fromEntries(Object.entries({ ...(data.sweeps || {}), ...done }).filter(([, d]) => d >= addDays(today, -7))); });
+      if (due.length) await write(env, data => { data.sweeps = Object.fromEntries(Object.entries({ ...(data.sweeps || {}), ...done }).filter(([, d]) => d >= addDays(today, -7)));
+        data.lookbackLog = [{ at:new Date().toISOString(), checked:swept.length, found:swept.reduce((n, x) => n + (x.found || 0), 0), added:swept.reduce((n, x) => n + (x.added || 0), 0), remaining:swept.reduce((n, x) => n + (x.remaining || 0), 0), errors:swept.filter(x => x.error).length,
+          molecules:swept.filter(x => x.added || x.error || x.remaining || x.incomplete).map(x => ({ client:x.portfolio, molecule:x.molecule, from:x.from, to:x.to, fields:x.fields, found:x.found || 0, added:x.added || 0, remaining:x.remaining || 0, incomplete:x.incomplete || 0, error:x.error || "", recovered:(x.recovered || []).slice(0, 50) })).slice(0, 40) }, ...(data.lookbackLog || [])].slice(0, 60); });
       for (const x of swept) if (x.added || x.error) results.push({ portfolio:x.portfolio, molecule:x.molecule, sweep:true, added:x.added || 0, error:x.error });
     }
     if (autoOn && body.force !== true) {

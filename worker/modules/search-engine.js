@@ -58,12 +58,12 @@ export function exactIds(r) {
 // Adaptive partitioned discovery for one query, one date field and one date range.
 // esearch(term, { retmax }) must return PubMed's esearchresult. Returns every PMID found, one record per executed part, and the parts that could not be
 // verified (never dropped silently). Options: limit (records per part), maxUid (top of the PMID range used for single-day splitting), maxParts.
-export async function discover({ esearch, query, field, from, to, limit = ESEARCH_MAX, maxUid = 99999999, maxParts = 4000, onPart = null }) {
+export async function discover({ esearch, query, field, from, to, limit = ESEARCH_MAX, maxUid = 99999999, maxParts = 4000, onPart = null, termFor = null }) {
   const ids = new Set(), parts = [], unresolved = []; let calls = 0;
   const stack = [{ from, to, uid:null }];
   while (stack.length) {
     if (parts.length + unresolved.length >= maxParts) { for (const p of stack.splice(0)) unresolved.push({ ...p, field, reason:"Too many parts in one discovery; resume from here" }); break; }
-    const p = stack.shift(), term = windowTerm(query, { field, from:p.from, to:p.to, uid:p.uid });
+    const p = stack.shift(), term = termFor ? termFor(p.from, p.to, p.uid) : windowTerm(query, { field, from:p.from, to:p.to, uid:p.uid });
     const pre = await esearch(term, { retmax:0 }); calls++;
     const expected = countOf(pre);
     if (expected === null) { unresolved.push({ ...p, field, term, reason:"PubMed gave no count" }); continue; }
@@ -136,3 +136,26 @@ export function easternDay(date = new Date()) {
   return f.format(date);
 }
 export function lastCompleteSourceDay(now = new Date(), marginHours = 2) { return addDays(easternDay(new Date(now.getTime() - marginHours * 3600000)), -1); }
+
+// A fixed search term (any date logic already in it) split by PMID range until every part fits in one ESearch answer. Used when a single
+// day holds more than 9,999 records: the [uid] ranges are disjoint, so the union of the verified parts is exactly the term's result.
+export async function uidPartition({ esearch, term, limit = ESEARCH_MAX, maxUid = 99999999, maxParts = 400 }) {
+  const ids = new Set(), parts = [], unresolved = []; let calls = 0;
+  const stack = [[1, maxUid]];
+  while (stack.length) {
+    if (parts.length + unresolved.length >= maxParts) { for (const u of stack.splice(0)) unresolved.push({ uid:u, reason:"Too many parts" }); break; }
+    const [lo, hi] = stack.shift(), t = "(" + term + ") AND (" + lo + ":" + hi + "[uid])";
+    const pre = await esearch(t, { retmax:0 }); calls++;
+    const expected = countOf(pre);
+    if (expected === null) { unresolved.push({ uid:[lo, hi], term:t, reason:"PubMed gave no count" }); continue; }
+    if (expected > limit) { if (hi > lo) { const m = Math.floor((lo + hi) / 2); stack.unshift([lo, m], [m + 1, hi]); } else unresolved.push({ uid:[lo, hi], term:t, expected, reason:"One PMID still exceeds the limit" }); continue; }
+    let got = [], verified = expected === 0;
+    for (let attempt = 0; attempt < 3 && !verified && expected > 0; attempt++) {
+      const r = await esearch(t, { retmax:Math.min(limit, expected + 50) }); calls++;
+      const exact = exactIds(r); if (exact && countOf(r) <= limit) { got = exact; verified = true; } else got = (r?.idlist || []).map(String).filter(id => /^[1-9]\d*$/.test(id));
+    }
+    got.forEach(id => ids.add(id));
+    (verified ? parts : unresolved).push({ uid:[lo, hi], term:t, expected, retrieved:got.length, ...(verified ? {} : { reason:"Identifiers returned did not match PubMed's count" }) });
+  }
+  return { ids:[...ids], parts, unresolved, complete:unresolved.length === 0, expected:parts.reduce((n, p) => n + (p.expected || 0), 0), calls };
+}
