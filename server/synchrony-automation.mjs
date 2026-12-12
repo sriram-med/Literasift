@@ -42,7 +42,12 @@ export async function startSidequest(config, dataDir, prepareExports) {
     const enqueue = () => Sidequest.build(SynchronyQueueJob).queue("synchrony-exports")
       .maxAttempts(3).unique(true).enqueue();
     await enqueue();
-    setInterval(() => enqueue().catch(() => console.error("Synchrony export enqueue failed.")), 60_000).unref();
+    const timer = setInterval(() => enqueue().catch(() => console.error("Synchrony export enqueue failed.")), 60_000).unref();
+    return async () => {
+      clearInterval(timer);
+      await Sidequest.stop();
+      bridge.close();
+    };
   } catch (error) {
     bridge.close();
     await Sidequest.stop();

@@ -1,0 +1,58 @@
+name: literasift-temporal
+
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: temporal
+      POSTGRES_PASSWORD: ${TEMPORAL_DB_PASSWORD:?missing database password}
+    volumes:
+      - temporal-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "temporal"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  schema:
+    image: temporalio/admin-tools:1.32.2
+    user: "0:0"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SQL_PASSWORD: ${TEMPORAL_DB_PASSWORD:?missing database password}
+    volumes:
+      - temporal-schema:/schema-state
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        [ ! -f /schema-state/ready-1.32.2 ] || exit 0
+        for db in temporal temporal_visibility; do
+          temporal-sql-tool --plugin postgres12 --ep postgres -u temporal --db "$$db" create
+          temporal-sql-tool --plugin postgres12 --ep postgres -u temporal --db "$$db" setup-schema -v 0.0
+        done
+        temporal-sql-tool --plugin postgres12 --ep postgres -u temporal --db temporal update-schema -d /etc/temporal/schema/postgresql/v12/temporal/versioned
+        temporal-sql-tool --plugin postgres12 --ep postgres -u temporal --db temporal_visibility update-schema -d /etc/temporal/schema/postgresql/v12/visibility/versioned
+        touch /schema-state/ready-1.32.2
+
+  temporal:
+    image: temporalio/server:1.32.2
+    restart: unless-stopped
+    depends_on:
+      schema:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:7233:7233"
+    environment:
+      DB: postgres12
+      DB_PORT: 5432
+      POSTGRES_SEEDS: postgres
+      POSTGRES_USER: temporal
+      POSTGRES_PWD: ${TEMPORAL_DB_PASSWORD:?missing database password}
+      BIND_ON_IP: 0.0.0.0
+
+volumes:
+  temporal-data:
+  temporal-schema:

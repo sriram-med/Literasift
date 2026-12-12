@@ -7958,7 +7958,7 @@ async function api(request, env, path) {
 async function apiCore(request, env, path) {
   const email = request.headers.get("oai-authenticated-user-email")?.toLowerCase();
   const service = env.RUN_TOKEN && request.headers.get("Authorization") === "Bearer " + env.RUN_TOKEN;
-  if (!email && !(service && ["/api/scheduled","/api/synchrony-tick"].includes(path))) return json({ error:"Sign-in required." }, 401);
+  if (!email && !(service && ["/api/scheduled","/api/synchrony-tick","/api/synchrony-stage"].includes(path))) return json({ error:"Sign-in required." }, 401);
   const { state } = await load(env);
   // The owner initializes the first profile while the Site is owner-private.
   if (email && state.profiles.length === 0) {

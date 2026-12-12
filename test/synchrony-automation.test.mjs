@@ -80,7 +80,26 @@ test("a current approval and signature produce one reusable package with an audi
   const pre=(await t.call(MANAGER,"/api/sign-preview",{kind:"case",id:c.id,meaning:"case_approve"})).body;
   const signed=await t.call(MANAGER,"/api/sign",{kind:"case",id:c.id,meaning:"case_approve",expected_content_sha256:pre.content_sha256,reviewed_evidence_sha256:pre.evidence_sha256},{"x-esign-reauth":"1"});
   assert.equal(signed.status,200,JSON.stringify(signed.body));
-  const run=await t.call(MANAGER,"/api/synchrony",{action:"run"});
+  let run;
+  if (process.env.LITERASIFT_TEST_SIDEQUEST === "1") {
+    const { startSidequest } = await import("../server/synchrony-automation.mjs");
+    process.env.RUN_TOKEN = t.env.RUN_TOKEN;
+    let finish;
+    const finished = new Promise(resolve => { finish = resolve; });
+    const stop = await startSidequest(process.env, t.dir, async () => {
+      finish(await t.call("", "/api/synchrony-stage", { stage: "exports" }, { Authorization: "Bearer " + t.env.RUN_TOKEN }));
+    });
+    const timeout = AbortSignal.timeout(20_000);
+    try {
+      run = await Promise.race([finished, new Promise((_, reject) => {
+        timeout.addEventListener("abort", () => reject(new Error("Sidequest export timed out.")), { once: true });
+      })]);
+    } finally {
+      await stop();
+    }
+  } else {
+    run=await t.call(MANAGER,"/api/synchrony",{action:"run"});
+  }
   assert.equal(run.body.packages,1,JSON.stringify(run.body));
   const pack=await t.raw(MANAGER,"/api/synchrony",{action:"package",id:c.id});
   assert.equal(pack.status,200);
