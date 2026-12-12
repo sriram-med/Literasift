@@ -14,6 +14,7 @@ import { recordRev } from "./modules/models.js";
 import { v3Api } from "./modules/v3-api.js";
 import { qcPolicyFor, sampledReason, normalizeQcPolicy, qcPolicyReport } from "./modules/qc-policy.js";
 import { OPS_SCRIPT, OPS_CSS } from "./modules/ops-client.js";
+import { boundedMemo, memoByArticle } from "./modules/memo.js";
 import { WORKBENCH_SCRIPT, WORKBENCH_CSS } from "./modules/workbench-client.js";
 import { tokensCss } from "./modules/design-tokens.js";
 import * as CO from "./modules/closeout.js";
@@ -23,7 +24,10 @@ const indKey = (drugs, indication) => [...drugs].map(d => String(d).toLowerCase(
 const INDICATION_NOTE = "Checked against the Indications and Usage section of the US label (openFDA). A use the label does not name may be off-label (an E2B special situation) or worded differently; confirm against the label, and against the EU SmPC or local label for other markets.";
 const KEY = "bench.json";
 const blank = () => ({ profiles: [], watches: [], articles: {}, assignments: [], runs: [], cases: [] });
-const day = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
+// Today's date in India. Building an Intl formatter is slow (it dominated GET /api/state at 20,000 articles), so one is kept and the answer is reused within the same second.
+const DAY_FMT = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" });
+let dayCache = { sec:-1, value:"" };
+const day = () => { const sec = Math.floor(Date.now() / 1000); if (sec !== dayCache.sec) dayCache = { sec, value:DAY_FMT.format(new Date(sec * 1000)) }; return dayCache.value; };
 const json = (data, status = 200) => Response.json(data, { status, headers: { "Cache-Control":"no-store" } });
 async function load(env) {
   const object = await env.BUCKET.get(KEY);
@@ -174,9 +178,14 @@ const TL_DEFAULT = { screenDays:2, qcDays:2, medicalDays:3, holidays:[], weekend
 const timelines = state => { const t = state.settings?.timelines || {}; return { ...TL_DEFAULT, ...t, holidays:Array.isArray(t.holidays) ? t.holidays : [], weekend:Array.isArray(t.weekend) ? t.weekend : TL_DEFAULT.weekend }; };
 const isWorkDay = (iso, tl) => !tl.weekend.includes(new Date(iso + "T00:00:00Z").getUTCDay()) && !tl.holidays.includes(iso);
 function addWorkingDays(iso, n, tl) { let d = String(iso).slice(0, 10), left = Math.max(0, Math.round(Number(n) || 0)); while (left > 0) { d = new Date(Date.parse(d) + 86400000).toISOString().slice(0, 10); if (isWorkDay(d, tl)) left--; } return d; }
+// The same few dates are counted thousands of times when the page loads, so answers are remembered (the count depends only on the two dates, the weekend and the holidays).
+const WDB_CACHE = new Map();
 function workingDaysBetween(from, to, tl) { // working days from `from` (not counted) up to `to` (counted); negative when `to` is earlier
   let a = String(from).slice(0, 10), b = String(to).slice(0, 10), sign = 1; if (b < a) { [a, b] = [b, a]; sign = -1; }
-  let n = 0, d = a; for (let i = 0; i < 400 && d < b; i++) { d = new Date(Date.parse(d) + 86400000).toISOString().slice(0, 10); if (isWorkDay(d, tl)) n++; } return sign * n;
+  const key = a + "|" + b + "|" + tl.weekend.join(",") + "|" + tl.holidays.join(","), hit = WDB_CACHE.get(key);
+  if (hit !== undefined) return sign * hit;
+  let n = 0, d = a; for (let i = 0; i < 400 && d < b; i++) { d = new Date(Date.parse(d) + 86400000).toISOString().slice(0, 10); if (isWorkDay(d, tl)) n++; }
+  if (WDB_CACHE.size > 20000) WDB_CACHE.clear(); WDB_CACHE.set(key, n); return sign * n;
 }
 const watchFor = (state, portfolio, molecule) => state.watches.find(w => w.portfolio === portfolio && molecule && (w.molecule || "") === molecule) || state.watches.find(w => w.portfolio === portfolio && w.molecule && molecule && String(molecule).split(/,\s*/).includes(w.molecule)) || state.watches.find(w => w.portfolio === portfolio && !w.molecule) || null;
 const daysFor = (state, watch, which) => { const v = watch?.sla?.[which + "Days"]; return Number.isFinite(Number(v)) && v !== "" && v !== null && v !== undefined ? Number(v) : timelines(state)[which + "Days"]; };
@@ -7125,6 +7134,12 @@ async function smpcAuto(env, article, molecules) {
   return { overall, source, at:new Date().toISOString(), checks, note:"US label used as a proxy for the EU SmPC; confirm section 4.8" };
 }
 // The tags shown on every screening row: serious or non-serious (from the detected events and their sentences, never invented), the IME terms, and the stored automatic SmPC check.
+// What the page shows beside each article in its list (score, suggested decision, manual-review hint, seriousness tag). These are pure functions of the
+// article and its molecules, and recomputing them for every article on every page load was a third of GET /api/state, so results are remembered by content.
+const SCREEN_MEMO = boundedMemo(60000);
+function screenFieldsFor(article, molecules, undecided) {
+  return memoByArticle(SCREEN_MEMO, undecided ? "open" : "decided", article, molecules, (art, mols) => ({ ...scoreArticle(art, mols), ...(undecided ? (sg => ({ suggest:sg, ...(sg ? {} : { manual:manualReview(art, mols, sg) || undefined }), tag:screenTag(art) }))(suggestDecision(art, mols)) : {}) }));
+}
 function screenTag(article) {
   const a = article || {}, events = (a.events || []).filter(e => e && (e.term || e.verbatim));
   if (!events.length) return { ser:"none", why:"No adverse event detected", ime:[], smpc:a.smpc ? { overall:a.smpc.overall, terms:(a.smpc.checks || []).slice(0, 4).map(c => [c.term, c.listedness]) } : null };
@@ -8362,7 +8377,7 @@ async function apiCore(request, env, path) {
     const missedAlerts = (state.missedAlerts || []).filter(x => manager || state.watches.some(w => w.client === x.client && myPf.includes(w.portfolio))).map(x => ({ ...x, clientName:(state.clients || []).find(c => c.id === x.client)?.name || "" }));
     const visibleCases = (state.cases || []).filter(c => caseVisible(state, viewer, c));
     const byPmid = new Map(); for (const x of state.assignments) { if (!byPmid.has(x.pmid)) byPmid.set(x.pmid, []); byPmid.get(x.pmid).push(x); }
-    const assignments = state.assignments.filter(a => !a.archived && mayAccess(state, viewer, a)).map(a => ({ ...((byPmid.get(a.pmid) || []).length > 1 ? { others:sameArticleElsewhere(state, a, byPmid) } : {}), ...a, ird:irdOf(state, a), wdLeft:a.dueAt ? workingDaysBetween(day(), a.dueAt, timelines(state)) : null, ...(a.synchrony ? { synchrony:{ status:a.synchrony.status, mode:a.synchrony.mode, at:a.synchrony.at, issues:a.synchrony.issues, patients:a.synchrony.patients, created:a.synchrony.created, ai:a.synchrony.ai, shadowCount:a.synchrony.shadowCount, error:a.synchrony.error } } : {}), ...scoreArticle(state.articles[a.pmid], a.molecules), ...(!a.disposition ? (sg => ({ suggest:sg, ...(sg ? {} : { manual:manualReview(state.articles[a.pmid], a.molecules, sg) || undefined }), tag:screenTag(state.articles[a.pmid]) }))(suggestDecision(state.articles[a.pmid], a.molecules)) : {}), client:clientIdFor(state, a), ...((a.molecules || []).length > 1 ? { countedUnder:primaryMolecule(a.molecules), overlap:overlapOf(state, clientIdFor(state, a)) } : {}) }));
+    const assignments = state.assignments.filter(a => !a.archived && mayAccess(state, viewer, a)).map(a => ({ ...((byPmid.get(a.pmid) || []).length > 1 ? { others:sameArticleElsewhere(state, a, byPmid) } : {}), ...a, ird:irdOf(state, a), wdLeft:a.dueAt ? workingDaysBetween(day(), a.dueAt, timelines(state)) : null, ...(a.synchrony ? { synchrony:{ status:a.synchrony.status, mode:a.synchrony.mode, at:a.synchrony.at, issues:a.synchrony.issues, patients:a.synchrony.patients, created:a.synchrony.created, ai:a.synchrony.ai, shadowCount:a.synchrony.shadowCount, error:a.synchrony.error } } : {}), ...screenFieldsFor(state.articles[a.pmid], a.molecules, !a.disposition), client:clientIdFor(state, a), ...((a.molecules || []).length > 1 ? { countedUnder:primaryMolecule(a.molecules), overlap:overlapOf(state, clientIdFor(state, a)) } : {}) }));
     return json({ viewer, clients:(state.clients || []).map(c => ({ ...c, portal:c.portal ? { createdAt:c.portal.createdAt, expires:c.portal.expires, views:c.portal.views || 0, lastView:c.portal.lastView || "" } : undefined, molecules:state.watches.filter(w => w.client === c.id).map(w => ({ portfolio:w.portfolio, molecule:w.molecule || "", ...(w.overlap ? { overlap:w.overlap } : {}) })) })), library:manager ? libraryLayout(state) : (() => { const ok = new Set(state.assignments.filter(a => mayAccess(state, viewer, a)).map(a => a.pmid)); return libraryLayout(state).filter(e => ok.has(e.pmid)); })(),
       cases:await Promise.all(visibleCases.map(async c => { const a = localAssessment(c.data); return { ...c, evidenceReviewPending:caseEvidenceDelta(state, c).changes.length>0, canEdit:canEditCase(state, viewer, c), signature_intact:await signatureIntact("case", c, state.articles[c.pmid]), assessment:{ valid:a.validity.valid_icsr, missing:a.validity.missing, score:a.qc.score, ready:a.qc.ready_for_medical_review } }; })),
       routing, archivedArticles, missedAlerts, missedCheck:state.missedCheck || null, dictionaries:manager ? (state.dictionaries || {}) : {}, memberships:manager ? (state.memberships || []) : [], meddraInfo:state.meddra || null, stages:STAGE_LABEL, caseMeta:Object.fromEntries(visibleCases.map(c => [c.id, { timeline:caseTimeline(state, c), clinical:clinicalSummary(c), triage:triageFor(state, c), ird:caseIrd(state, c), stageDue:caseStageDue(state, c), wdLeft:(() => { const d = caseStageDue(state, c); return d ? workingDaysBetween(day(), d, timelines(state)) : null; })(), client:watchFor(state, c.portfolio, c.molecule || "")?.client || "" }])), assignmentStages:Object.fromEntries(state.assignments.filter(a => mayAccess(state, viewer, a)).map(a => [a.id, stageOf(a)])), caseFolders:state.caseFolders || [], standardTags:STANDARD_TAGS, archiveReasons:ARCHIVE_REASONS, deletedCases:manager ? (state.deletedCases || []).slice(-200) : [], viewerRoles:[...new Set([...(state.memberships || []).filter(m => m.email === viewer?.email).map(m => m.role), ...(state.profiles.find(p => p.email === viewer?.email && p.role === "reviewer" && !p.roles && legacyScreens(state, p)) ? ["screener"] : [])])],
