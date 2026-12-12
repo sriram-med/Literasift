@@ -1,6 +1,7 @@
 // Node host for worker/index.js: file storage, accounts (invite / sign-in / password reset), and an in-process scheduler.
 import http from "node:http";
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { cspFor } from "./csp.mjs";
 import { Readable } from "node:stream";
 import { gzipSync } from "node:zlib";
 import { readFile } from "node:fs/promises";
@@ -79,7 +80,8 @@ function readSession(req) {
 const cookieFor = (email, v) => "ls=" + makeSession(email, v) + "; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800" + (secureCookie ? "; Secure" : "");
 const security = { "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY",
   "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
-  "Content-Security-Policy": "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" };
+  // Responses that are not pages run no script. Each HTML page gets its own policy listing the hashes of its scripts (server/csp.mjs).
+  "Content-Security-Policy": "default-src 'self'; script-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" };
 // The worker's own security headers (for example a stored PDF allowed in LiteraSift's own frame) replace the defaults of the same name,
 // whatever their case, so a response never carries two conflicting X-Frame-Options or Content-Security-Policy headers.
 const withSecurity = out => { const own = new Set(Object.keys(out).map(k => k.toLowerCase())), base = {}; for (const [k, v] of Object.entries(security)) if (!own.has(k.toLowerCase())) base[k] = v; return { ...base, ...out }; };
@@ -250,7 +252,8 @@ function sendMaybeGzip(req, res, status, headers, buf) {
   if (buf.length > 1024 && /\bgzip\b/.test(String(req.headers["accept-encoding"] || "")) && !out["content-encoding"]) { buf = gzipSync(buf, { level: 5 }); out["content-encoding"] = "gzip"; out.vary = "Accept-Encoding"; }
   res.writeHead(status, { ...withSecurity(out), "content-length": buf.length }); res.end(buf);
 }
-const send = (res, status, body, headers = {}) => { res.writeHead(status, { ...security, ...headers }); res.end(body); };
+const isHtml = headers => /^text\/html/i.test(String(Object.entries(headers).find(([k]) => k.toLowerCase() === "content-type")?.[1] || ""));
+const send = (res, status, body, headers = {}) => { res.writeHead(status, { ...security, ...(isHtml(headers) && typeof body === "string" ? { "Content-Security-Policy": cspFor(body) } : {}), ...headers }); res.end(body); };
 const reply = (res, status, data) => send(res, status, JSON.stringify(data), json);
 const record = (by, action, target = "", detail = "") => worker.audit(env, { by, action, target, detail }).catch(() => {});
 const asWorker = (email, path, method = "GET", body) => worker.fetch(new Request("http://localhost" + path, { method, headers: { "oai-authenticated-user-email": email, "Content-Type": "application/json" }, body }), env);
@@ -438,6 +441,7 @@ async function handler(req, res) {
     const doc = (await response.text()).replace('<div class="spacer"></div>', '<div class="spacer"></div><form method="post" action="/logout" style="margin:0 10px 10px"><button class="btn outline sm" style="width:100%" type="submit">Sign out</button></form>')
       .replace('<button class="btn outline icon-btn" id="theme"', '<div style="display:flex;gap:8px;align-items:center">' + signOut + '<button class="btn outline icon-btn" id="theme"').replace('title="Toggle dark mode"></button>', 'title="Toggle dark mode"></button></div>');
     delete out["content-length"];
+    if (!Object.keys(out).some(k => k.toLowerCase() === "content-security-policy")) out["content-security-policy"] = cspFor(doc);
     return sendMaybeGzip(req, res, response.status, out, Buffer.from(doc));
   }
   // The JSON the page loads grows with the data (several MB at 10,000 articles), so text responses are compressed when the browser accepts it.

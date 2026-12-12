@@ -124,10 +124,32 @@ The first load after a restart computes the hints once; later loads reuse them. 
 `npm test`: every suite passes, including 5 new Stable tests (`test/v3-stable.test.mjs`).
 
 ### Not in Stable
-- **Strict script policy.** The page still allows inline script. It has 109 inline event handlers (`onclick="..."`) in the 2.x page; a policy without `'unsafe-inline'` needs every one moved to listeners first. That is a large change to the oldest screens and is listed as the next hardening step.
+- **Strict script policy.** The page still allows inline script. This is now done in the script policy release below. (An earlier version of this note said the 2.x page had 109 inline event handlers. That count was wrong: the search matched attribute names such as `option=` and `position=`. The page has none; every handler is set from script.)
 - **Browser end-to-end tests.** This build environment cannot run a browser, so the screens are tested by running their scripts against a stub page, and the live site is checked signed out. Signed-in checks of the scheduler, the workflow lanes and the new screens need a person signed in.
 - **PDF annotation** (PDF.js) needs a decision on adding a dependency. **The Surveillance Hub screen** waits for the search engine work. **Drafts on the disposition and case forms** are not started.
 
 ### Migration and rollback
 - Migration: none. Before the merge, and once after it, run `node server/store-admin.mjs backup` then `node server/store-admin.mjs v3-check` on the server; both read the data, and the check writes nothing.
 - Rollback: revert the merge. The caches live in memory only, so nothing needs cleaning up.
+
+## 3.0 Script policy: only the page's own scripts run
+
+| Item | What changed |
+|---|---|
+| Page policy | Every HTML page now gets its own `Content-Security-Policy` whose `script-src` lists the SHA-256 hash of each inline script on that page, and nothing else: no `'unsafe-inline'`, no `'unsafe-eval'`, and `script-src-attr 'none'`. A `<script>` or an `onclick="..."` that reached the page through stored text would not run. The hashes are taken from the page as it is sent, after the sign-out buttons are added (`server/csp.mjs`). |
+| Non-page responses | JSON, files, redirects and errors now carry `script-src 'none'`. |
+| Kept as they were | The client portal keeps its own stricter policy (`default-src 'none'`), and the inline PDF keeps its `frame-ancestors 'self'`. Styles are unchanged. |
+| Pages covered | The app (three scripts: main, review workspace, operations), the sign-in page (one script, the landing animation), and the reset and invite pages (no script, so `script-src 'none'`). |
+
+### Checks
+- The page has no inline event-handler attributes, no `javascript:` links, no `eval`, `new Function`, string timers, `document.write` or script elements created at run time, so nothing the page does needs `'unsafe-inline'`.
+- `test/v3-csp.test.mjs` (3 tests): the policy builder (one hash per distinct script, external scripts ignored, CR LF read as LF the way browsers do), the rollback switch, and the real server started on a free port: the sign-in page and the signed-in app each carry a policy whose hashes equal the hashes of their scripts, the scripts are byte-for-byte the worker's own (the sign-out insertion lands outside them), the compressed page carries the same policy, `/healthz` and `/api/state` carry `script-src 'none'`, and only one policy is sent.
+- The sign-in page's hash was also checked by hand against a separate SHA-256 of the served script.
+
+### Not checked here
+- This build environment has no browser, so the policy has not been seen running in one before release. After the merge, the live sign-in page is checked in a browser (the landing animation only runs if its script is allowed), and a signed-in person opening the app is the check for the app's three scripts.
+
+### Migration and rollback
+- Migration: none. No data changes.
+- Quick rollback without a deploy: add `LS_SCRIPT_POLICY=relaxed` to `/etc/literasift.env` and restart the service (`systemctl restart literasift`). The pages then go back to the previous policy (`script-src 'unsafe-inline'`).
+- Full rollback: revert the merge.
