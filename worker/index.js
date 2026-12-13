@@ -16,8 +16,10 @@ import { qcPolicyFor, sampledReason, normalizeQcPolicy, qcPolicyReport } from ".
 import { OPS_SCRIPT, OPS_CSS } from "./modules/ops-client.js";
 import { boundedMemo, memoByArticle } from "./modules/memo.js";
 import { WORKBENCH_SCRIPT, WORKBENCH_CSS } from "./modules/workbench-client.js";
+import { P1_SCRIPT, P1_CSS } from "./modules/p1-client.js";
 import { tokensCss } from "./modules/design-tokens.js";
 import * as CO from "./modules/closeout.js";
+import * as P1 from "./modules/p1.js";
 const { liveVersions } = CO;
 const CLINICAL_VERSION = 3;
 const indKey = (drugs, indication) => [...drugs].map(d => String(d).toLowerCase()).sort().join("+") + "#" + String(indication || "").toLowerCase().trim();
@@ -8871,6 +8873,161 @@ async function apiCore(request, env, path) {
     await audit(env, { by:email, action:"alert_email.compare", target:(state.clients.find(c => c.id === clientId) || {}).name, detail:{ files:files.length, matched:saved.length, missing:out.reduce((n, r) => n + (r.missing || []).length, 0) } });
     return json({ client:(state.clients.find(c => c.id === clientId) || {}).name, results:out });
   }
+  // ---- P1 (pilot): independent adjudication, evidence impact, client policy and label history. Each route is behind its own flag (off by default). ----
+  if (["/api/adjudication", "/api/evidence-impact", "/api/client-policy", "/api/label-history", "/api/rsi-approve", "/api/reference-resolve"].includes(path) && viewer) {
+    const mustFlag = { "/api/adjudication":"adjudication", "/api/evidence-impact":"evidence_workspace" }[path] || "client_policy";
+    if (!flagOn(state, mustFlag)) return json({ error:"Switch on the pilot flag " + mustFlag + " in Settings first." }, 409);
+    const at = new Date().toISOString(), people = e => (state.profiles || []).find(p => p.email === e)?.name || e;
+    const articleTitle = pmid => state.articles?.[pmid]?.title || "";
+    const targetOf = (kind, id) => kind === "case" ? (state.cases || []).find(c => c.id === id && caseVisible(state, viewer, c)) : state.assignments.find(a => a.id === id && mayAccess(state, viewer, a));
+    // Seeing a client's packs and disputes needs more than being a screener: an explicit role for that client, or an assignment there the viewer may open.
+    const seesPortfolio = portfolio => manager || (state.memberships || []).some(m => m.email === email && (m.portfolio === "*" || String(m.portfolio).toLowerCase() === String(portfolio || "").toLowerCase())) || state.assignments.some(a => a.portfolio === portfolio && mayAccess(state, viewer, a));
+    if (path === "/api/adjudication") {
+      const action = String(body.action || "list"), all = state.adjudications || [];
+      const eligible = a => P1.mayAdjudicate(a, email) && (manager || ["qc", "medical_reviewer", "manager"].some(r => rolesIn(state, email, a.target.portfolio).has(r)));
+      const visible = a => manager || P1.excludedAdjudicators(a).includes(email) || a.adjudicator === email || a.raisedBy === email || ((a.status === "open") && eligible(a));
+      const view = a => ({ ...a, title:articleTitle(a.target.pmid), mayDecide:(a.status === "open" || a.status === "assigned") && P1.mayAdjudicate(a, email) && (!a.adjudicator || a.adjudicator === email) && (manager || eligible(a)),
+        mayClaim:a.status === "open" && eligible(a), excluded:P1.excludedAdjudicators(a), names:Object.fromEntries([...P1.excludedAdjudicators(a), a.adjudicator, a.decision?.by].filter(Boolean).map(e => [e, people(e)])),
+        candidates:manager && a.status !== "decided" && a.status !== "withdrawn" ? (state.profiles || []).filter(p => p.active && P1.mayAdjudicate(a, p.email)).map(p => ({ email:p.email, name:p.name || p.email })) : undefined });
+      if (action === "list") {
+        const rows = all.filter(visible).filter(a => !body.targetId || a.target.id === body.targetId).slice(-300).reverse().map(view);
+        return json({ fields:P1.DISPUTE_FIELDS, labels:P1.VALUE_LABEL, rows, counts:{ open:rows.filter(a => a.status === "open").length, assigned:rows.filter(a => a.status === "assigned").length, mine:rows.filter(a => a.adjudicator === email && a.status === "assigned").length } });
+      }
+      if (action === "raise") {
+        const kind = body.kind === "case" ? "case" : "screening", rec = targetOf(kind, String(body.id || "")), field = String(body.field || "");
+        if (!rec) return json({ error:"Record not found." }, 404);
+        if (!P1.DISPUTE_FIELDS[field]) return json({ error:"Choose what is disputed." }, 400);
+        if (P1.openDispute(all, kind, rec.id, field)) return json({ error:"This field already has an open dispute." }, 409);
+        const given = Array.isArray(body.positions) ? body.positions : [];
+        let holders, originals;
+        if (kind === "screening") {
+          // The screener's recorded decision against QC's view: the holders come from the record, not from the request.
+          const qcBy = rec.qc?.decidedBy || rec.qc?.reviewer || "";
+          holders = [rec.reviewer || "", qcBy || (rec.reviewer !== email ? email : "")];
+          originals = [rec.reviewer, rec.qc?.reviewer, rec.qc?.decidedBy].filter(Boolean);
+          if (!manager && !holders.includes(email)) return json({ error:"Only the screener, the QC reviewer or a manager can raise a dispute on this article." }, 403);
+        } else {
+          holders = given.slice(0, 2).map(p => String(p?.by || "").trim().toLowerCase());
+          originals = [rec.assignee, rec.createdBy].filter(Boolean);
+          if (holders.some(e => e && !activeEmail(state, e))) return json({ error:"Each position needs an active team member." }, 400);
+          if (!manager && !holders.includes(email) && !rolesIn(state, email, rec.portfolio).has("medical_reviewer")) return json({ error:"Only a holder of a position, a medical reviewer or a manager can raise a dispute on this case." }, 403);
+        }
+        const text = [articleTitle(rec.pmid), state.articles?.[rec.pmid]?.abstract || "", ...(state.articles?.[rec.pmid]?.keyPassages || [])].join("\n").toLowerCase();
+        const positions = [0, 1].map(i => { const p = P1.cleanPosition({ ...given[i], by:holders[i] }, field);
+          if (kind === "screening" && i === 0 && field === "validity" && !p.value) p.value = rec.disposition?.value || "";
+          if (kind === "screening" && i === 0 && !p.rationale) p.rationale = String(rec.disposition?.note || rec.disposition?.reason || "").slice(0, 1500);
+          if (kind === "screening" && i === 1 && !p.rationale) p.rationale = String(rec.qc?.note || "").slice(0, 1500);
+          return { side:i ? "B" : "A", ...p, role:i ? (kind === "screening" ? "QC" : "Reviewer B") : (kind === "screening" ? "Screener" : "Reviewer A"),
+            evidence:{ ...p.evidence, found:p.evidence.quote ? (text.length > 40 ? text.includes(p.evidence.quote.toLowerCase()) : null) : null } }; });
+        const problems = P1.raiseProblems({ field, positions });
+        if (problems.length) return json({ error:problems[0], problems }, 400);
+        const id = "ADJ-" + crypto.randomUUID().slice(0, 8).toUpperCase(), client = clientIdFor(state, rec);
+        const adj = { id, field, status:"open", target:{ kind, id:rec.id, pmid:rec.pmid, portfolio:rec.portfolio, client, number:rec.number || "" }, positions, originals:uniq(originals.map(e => String(e).toLowerCase())),
+          raisedBy:email, raisedAt:at, due:/^\d{4}-\d{2}-\d{2}$/.test(body.due || "") ? body.due : addDays(day(), 3), adjudicator:"", decision:null, history:[{ at, by:email, action:"raised" }] };
+        await write(env, d => { (d.adjudications ||= []).push(adj); const r = kind === "case" ? d.cases.find(c => c.id === rec.id) : d.assignments.find(a => a.id === rec.id);
+          if (r && !activeSignature(r)) (r.history ||= []).push(kind === "case" ? { at, by:email, action:"dispute raised: " + P1.DISPUTE_FIELDS[field].label + " (" + id + ")" } : { status:r.status, note:"Dispute sent to adjudication: " + P1.DISPUTE_FIELDS[field].label + " (" + id + ")", by:email, at }); });
+        await audit(env, { by:email, action:"adjudication.raised", entityType:kind === "case" ? "Case" : "Assignment", entityId:kind === "case" ? rec.number : "PMID " + rec.pmid, detail:{ id, field, positions:positions.map(p => ({ by:p.by, value:p.value })) } });
+        return json({ ok:true, adjudication:view(adj) });
+      }
+      const adj = all.find(a => a.id === body.id);
+      if (!adj || !visible(adj)) return json({ error:"Dispute not found." }, 404);
+      if (action === "assign" || action === "claim") {
+        const who = action === "claim" ? email : String(body.adjudicator || "").trim().toLowerCase();
+        if (action === "assign" && !manager) return json({ error:"Manager access required." }, 403);
+        if (action === "claim" && !eligible(adj)) return json({ error:"You cannot adjudicate this dispute: you hold a position or did the original work, or you have no QC or medical role for this client." }, 403);
+        if (!activeEmail(state, who)) return json({ error:"Choose an active team member." }, 400);
+        if (!P1.mayAdjudicate(adj, who)) return json({ error:"The adjudicator must not be either original reviewer." }, 409);
+        if (adj.status !== "open" && adj.status !== "assigned") return json({ error:"This dispute is already closed." }, 409);
+        await write(env, d => { const a = d.adjudications.find(x => x.id === adj.id); a.adjudicator = who; a.status = "assigned"; a.history.push({ at, by:email, action:(action === "claim" ? "claimed" : "assigned to " + who) }); });
+        await audit(env, { by:email, action:"adjudication." + action, entityId:adj.id, detail:{ adjudicator:who } });
+        return json({ ok:true });
+      }
+      if (action === "withdraw") {
+        if (!manager && adj.raisedBy !== email) return json({ error:"Only the person who raised it or a manager can withdraw it." }, 403);
+        const reason = String(body.reason || "").trim(); if (reason.length < P1.MIN_RATIONALE) return json({ error:"Say why (at least " + P1.MIN_RATIONALE + " characters)." }, 400);
+        if (adj.status === "decided" || adj.status === "withdrawn") return json({ error:"This dispute is already closed." }, 409);
+        await write(env, d => { const a = d.adjudications.find(x => x.id === adj.id); a.status = "withdrawn"; a.history.push({ at, by:email, action:"withdrawn: " + reason.slice(0, 300) }); });
+        await audit(env, { by:email, action:"adjudication.withdrawn", entityId:adj.id, detail:{ reason:reason.slice(0, 300) } });
+        return json({ ok:true });
+      }
+      if (action === "decide") {
+        const value = String(body.value || ""), rationale = String(body.rationale || "").trim().slice(0, 2000);
+        const problems = P1.decideProblems(adj, { by:email, value, rationale });
+        if (!manager && !eligible(adj) && adj.adjudicator !== email) problems.push("You have no QC or medical role for this client.");
+        if (problems.length) return json({ error:problems[0], problems }, 409);
+        let outcome = null;
+        await write(env, d => {
+          const a = d.adjudications.find(x => x.id === adj.id); if (!a || a.status === "decided" || a.status === "withdrawn") throw new Error("This dispute is already closed.");
+          const rec = a.target.kind === "case" ? (d.cases || []).find(c => c.id === a.target.id) : d.assignments.find(x => x.id === a.target.id), sig = rec && activeSignature(rec);
+          a.decision = { value, side:P1.sideOf(a, value), rationale, by:email, at };
+          if (sig) {
+            // A signed version is never changed: the decision becomes a linked follow-up, and the signed record stays as it was signed.
+            const fu = { id:"FU-" + crypto.randomUUID().slice(0, 8).toUpperCase(), kind:a.target.kind, targetId:a.target.id, pmid:a.target.pmid, portfolio:a.target.portfolio, number:a.target.number || "",
+              field:a.field, value, rationale, by:email, at, adjudicationId:a.id, signatureId:sig.id, signedContentSha256:sig.content_sha256 || "", status:"open" };
+            (d.followUps ||= []).push(fu); a.decision.appliedAs = "follow-up"; a.decision.followUpId = fu.id;
+          } else if (rec) {
+            a.decision.appliedAs = "record";
+            if (a.target.kind === "case") { (rec.adjudicated ||= {})[a.field] = { value, by:email, at, id:a.id }; (rec.history ||= []).push({ at, by:email, action:"adjudicated " + P1.DISPUTE_FIELDS[a.field].label + ": " + (P1.VALUE_LABEL[value] || value) + " (" + a.id + ")" }); }
+            else (rec.history ||= []).push({ status:rec.status, note:"Adjudicated " + P1.DISPUTE_FIELDS[a.field].label + ": " + (P1.VALUE_LABEL[value] || value) + " (" + a.id + ")" + (a.field === "validity" && rec.disposition?.value !== value ? ". The screener records this decision before QC can agree." : ""), by:email, at });
+          }
+          a.status = "decided"; a.adjudicator ||= email; a.history.push({ at, by:email, action:"decided: " + value });
+          outcome = a.decision;
+        });
+        await audit(env, { by:email, action:"adjudication.decided", entityType:adj.target.kind === "case" ? "Case" : "Assignment", entityId:adj.target.kind === "case" ? adj.target.number : "PMID " + adj.target.pmid, detail:{ id:adj.id, field:adj.field, value, side:outcome.side, appliedAs:outcome.appliedAs, followUp:outcome.followUpId || "" } });
+        return json({ ok:true, decision:outcome });
+      }
+      return json({ error:"Unknown action." }, 400);
+    }
+    if (path === "/api/evidence-impact") {
+      const pmid = String(body.pmid || ""), art = state.articles?.[pmid];
+      if (!art) return json({ error:"Article not found." }, 404);
+      const canSee = (kind, r) => kind === "assignment" ? mayAccess(state, viewer, r) : kind === "case" ? caseVisible(state, viewer, r) : seesPortfolio(r.portfolio);
+      if (!state.assignments.some(a => a.pmid === pmid && mayAccess(state, viewer, a)) && !(state.cases || []).some(c => c.pmid === pmid && caseVisible(state, viewer, c)) && !manager) return json({ error:"Article not found." }, 404);
+      const impact = P1.evidenceImpact(state, pmid, evidenceRef(art), { canSee });
+      return json({ ...impact, article:{ pmid, title:art.title || "", retraction:art.retractionStatus || "", retractionAck:art.retractionAck || null, evidence:evidenceRef(art) } });
+    }
+    // Client policy and label history (manager edits; anyone who sees a client may read its resolution).
+    if (path === "/api/label-history") return json({ rows:P1.labelHistory(state.rsi || [], String(body.product || "")), types:P1.ASSESSMENT_TYPES, policies:manager ? (state.clientPolicies || []) : undefined,
+      clients:manager ? (state.clients || []).map(c => ({ id:c.id, name:c.name })) : undefined });
+    if (path === "/api/reference-resolve") {
+      const r = P1.resolveReference({ rsi:state.rsi || [], policies:state.clientPolicies || [] }, { client:String(body.client || ""), product:String(body.product || ""), market:String(body.market || ""), assessmentType:P1.ASSESSMENT_TYPES[body.assessmentType] ? body.assessmentType : "listedness", date:/^\d{4}-\d{2}-\d{2}$/.test(body.date || "") ? body.date : day() });
+      return json({ status:r.status, reasons:r.reasons, reference:r.rsi ? { id:r.rsi.id, product:r.rsi.product, market:r.rsi.market, version:r.rsi.version, effectiveDate:r.rsi.effectiveDate || "" } : null,
+        candidates:r.candidates.map(x => ({ id:x.id, market:x.market, version:x.version })), policy:r.policy ? { version:r.policy.version, effectiveFrom:r.policy.effectiveFrom } : null });
+    }
+    if (!manager) return json({ error:"Manager access required." }, 403);
+    if (path === "/api/rsi-approve") {
+      const r = (state.rsi || []).find(x => x.id === body.id); if (!r) return json({ error:"Reference not found." }, 404);
+      const act = body.action === "retire" ? "retired" : "approved";
+      if (act === "approved" && r.status === "approved") return json({ error:"Already approved." }, 409);
+      await write(env, d => { const x = d.rsi.find(y => y.id === r.id); x.status = act; if (act === "approved") { x.approvedBy = email; x.approvedAt = at; if (x.by === email) x.selfApproved = true; } else { x.retiredBy = email; x.retiredAt = at; } });
+      await audit(env, { by:email, action:"rsi." + act, entityType:"Reference data", entityId:r.product + " v" + r.version, detail:{ market:r.market, client:r.client || "", type:r.assessmentType || "listedness", selfApproved:act === "approved" && r.by === email } });
+      return json({ ok:true });
+    }
+    if (path === "/api/client-policy") {
+      const action = String(body.action || "list"), all = state.clientPolicies || [];
+      if (action === "list") return json({ policies:all, clients:(state.clients || []).map(c => ({ id:c.id, name:c.name })) });
+      if (action === "save") {
+        const client = (state.clients || []).find(c => c.id === body.client); if (!client) return json({ error:"Choose a client." }, 400);
+        const effectiveFrom = /^\d{4}-\d{2}-\d{2}$/.test(body.effectiveFrom || "") ? body.effectiveFrom : "";
+        if (!effectiveFrom) return json({ error:"Give the date the policy takes effect." }, 400);
+        const version = Math.max(0, ...all.filter(p => p.client === client.id).map(p => p.version)) + 1;
+        const pol = { id:"POL-" + crypto.randomUUID().slice(0, 8).toUpperCase(), client:client.id, clientName:client.name, version, effectiveFrom, status:"proposed",
+          defaultMarket:String(body.defaultMarket || "").trim().slice(0, 60), globalReferenceApplies:body.globalReferenceApplies === true,
+          rules:String(body.rules || "").trim().slice(0, 4000), by:email, at };
+        await write(env, d => { (d.clientPolicies ||= []).push(pol); });
+        await audit(env, { by:email, action:"client_policy.proposed", target:client.name, detail:{ version, effectiveFrom, defaultMarket:pol.defaultMarket, globalReferenceApplies:pol.globalReferenceApplies } });
+        return json({ ok:true, policy:pol });
+      }
+      if (action === "approve") {
+        const pol = all.find(p => p.id === body.id); if (!pol) return json({ error:"Policy not found." }, 404);
+        if (pol.status !== "proposed") return json({ error:"Only a proposed version can be approved." }, 409);
+        await write(env, d => { const p = d.clientPolicies.find(x => x.id === pol.id); p.status = "approved"; p.approvedBy = email; p.approvedAt = at; if (p.by === email) p.selfApproved = true; });
+        await audit(env, { by:email, action:"client_policy.approved", target:pol.clientName, detail:{ version:pol.version, effectiveFrom:pol.effectiveFrom, selfApproved:pol.by === email } });
+        return json({ ok:true });
+      }
+      return json({ error:"Unknown action." }, 400);
+    }
+  }
   // ---- Closeout (P0): query governance, coverage certificate, exception queue. Every route here is behind a pilot flag that is off by default. ----
   if (["/api/query-change", "/api/coverage-certificate", "/api/coverage-exception", "/api/closeout-policy"].includes(path) && viewer) {
     if (!manager) return json({ error:"Manager access required." }, 403);
@@ -11158,6 +11315,12 @@ async function apiCore(request, env, path) {
       if (item.qc?.status === "pending" && !pm) return json({ error:"This disposition is waiting for QC; it cannot change until QC decides." }, 409);
       const value = String(body.value || ""), reason = String(body.reason || "").trim(), note = String(body.note || "").trim().slice(0, 1000);
       if (!["potential_icsr", "full_text_needed", "aggregate_safety", "excluded"].includes(value)) return json({ error:"Choose potential ICSR, full text needed, aggregate safety relevance, or exclude." }, 400);
+      // P1 adjudication: while the screening decision is disputed it waits for the adjudicator; once decided, the record keeps the adjudicated value.
+      if (flagOn(state, "adjudication")) {
+        const open = P1.openDispute(state.adjudications, "screening", item.id, "validity"), decided = P1.adjudicatedValue(state.adjudications, "screening", item.id, "validity");
+        if (open) return json({ error:"This screening decision is with an adjudicator (" + open.id + "). It cannot change until the dispute is decided or withdrawn.", adjudication:open.id }, 409);
+        if (decided && decided.value !== value) return json({ error:"The adjudicator decided " + (P1.VALUE_LABEL[decided.value] || decided.value) + " (" + decided.id + "). Record that decision, or raise a new dispute.", adjudication:decided.id }, 409);
+      }
       const clientExtra = ((state.clients || []).find(c => c.id === clientIdFor(state, item))?.extraReasons) || [];
       if (value === "excluded" && ((!EXCLUSION_REASONS.includes(reason) && !clientExtra.includes(reason)) || (reason.startsWith("Other") && note.length < 3))) return json({ error:"Choose a reason for the exclusion" + (reason.startsWith("Other") ? " and explain it in the note." : "."), reasons:EXCLUSION_REASONS }, 400);
       // QC sampling: the global settings, or the 3.0 policy for this client and screener where one is set (qc-policy.js; flag qc_policy).
@@ -11189,6 +11352,11 @@ async function apiCore(request, env, path) {
       if (item.qc.reviewer && item.qc.reviewer !== email && !pm) return json({ error:"This QC item is assigned to someone else." }, 403);
       const decision = body.decision === "return" ? "return" : body.decision === "approve" ? "approve" : "", note = String(body.note || "").trim().slice(0, 1000), code = QC_CODES.includes(body.code) ? body.code : "";
       if (!decision || (decision === "return" && note.length < 5)) return json({ error:"Approve, or return with a note of at least 5 characters." }, 400);
+      if (flagOn(state, "adjudication")) {
+        const open = P1.openDispute(state.adjudications, "screening", item.id, "validity"), decided = P1.adjudicatedValue(state.adjudications, "screening", item.id, "validity");
+        if (open) return json({ error:"This screening decision is with an adjudicator (" + open.id + ").", adjudication:open.id }, 409);
+        if (decision === "approve" && decided && item.disposition?.value !== decided.value) return json({ error:"The adjudicator decided " + (P1.VALUE_LABEL[decided.value] || decided.value) + " (" + decided.id + "); the screener's decision does not match it yet.", adjudication:decided.id }, 409);
+      }
       await write(env, data => { const a = data.assignments.find(x => x.id === item.id); (a.history ||= []).push({ status:a.status, note:"QC " + (decision === "approve" ? "approved" : "returned") + (note ? ": " + note : ""), by:email, at });
         a.qc = { ...a.qc, status:decision === "approve" ? "approved" : "returned", decidedBy:email, decidedAt:at, note, ...(decision === "return" && code ? { code } : { code:undefined }), reviewer:a.qc.reviewer || email, evidence:evidenceRef(data.articles[a.pmid]) }; a.status = decision === "approve" ? "Complete" : "QC returned"; delete a.stage;
         // A rejection QC agrees with is finished work: it moves to the Archive (and can be restored from there).
@@ -11314,13 +11482,15 @@ async function apiCore(request, env, path) {
   if (["/api/narrative-generate", "/api/narrative-save", "/api/e2b-validate", "/api/case-review", "/api/case-approve", "/api/rsi-save", "/api/rsi-list", "/api/listedness-suggest", "/api/listedness-decide", "/api/causality-assess", "/api/bert-causality", "/api/phi-scan"].includes(path) && viewer) {
     const at = new Date().toISOString();
     if (path === "/api/rsi-save" || path === "/api/rsi-list") {
-      if (path === "/api/rsi-list") return json({ rsi:(state.rsi || []).map(({ id, product, market, version, effectiveDate, source, hash, at, by }) => ({ id, product, market, version, effectiveDate, source, hash, at, by })) });
+      if (path === "/api/rsi-list") return json({ rsi:(state.rsi || []).map(({ id, product, market, version, effectiveDate, source, hash, at, by, client, assessmentType, status }) => ({ id, product, market, version, effectiveDate, source, hash, at, by, client:client || "", assessmentType:assessmentType || "listedness", status:status || "approved" })) });
       if (!manager) return json({ error:"Manager access required." }, 403);
       const product = String(body.product || "").trim().slice(0, 100), market = String(body.market || "").trim().slice(0, 80), version = String(body.version || "").trim().slice(0, 60), text = String(body.text || ""), source = String(body.source || "").trim().slice(0, 200);
       if (!product || !version || text.length < 100 || text.length > 2_000_000) return json({ error:"Give the product, the version, and the authorised text of the reference safety information (at least 100 characters)." }, 400);
       const id = crypto.randomUUID(), hash = await sha256Hex(text);
       await env.BUCKET.put("rsi/" + id + ".txt", text, { httpMetadata:{ contentType:"text/plain; charset=utf-8" } });
-      await write(env, data => { (data.rsi ||= []).push({ id, product, market, version, effectiveDate:/^\d{4}-\d{2}-\d{2}$/.test(body.effectiveDate || "") ? body.effectiveDate : "", source, hash, at, by:email }); });
+      // P1 client policy: a new reference can name a client and an assessment type, and starts as a draft that a manager approves before use.
+      const p1 = flagOn(state, "client_policy"), rClient = p1 && (state.clients || []).some(c => c.id === body.client) ? body.client : "", rType = p1 && P1.ASSESSMENT_TYPES[body.assessmentType] ? body.assessmentType : "listedness";
+      await write(env, data => { (data.rsi ||= []).push({ id, product, market, version, effectiveDate:/^\d{4}-\d{2}-\d{2}$/.test(body.effectiveDate || "") ? body.effectiveDate : "", source, hash, at, by:email, ...(p1 ? { client:rClient, assessmentType:rType, status:"draft" } : {}) }); });
       await audit(env, { by:email, action:"rsi.saved", entityType:"Reference data", entityId:product + " v" + version, detail:{ market, hash, source } });
       return json({ ok:true, id });
     }
@@ -11383,6 +11553,42 @@ async function apiCore(request, env, path) {
       const issues = validateE2b(rec, state.articles[rec.pmid], profileName, await loadMeddra(env)), xml = e2bBatch([rec], state.articles, { profile:profileName, watermark:"VALIDATION COPY" }), xsd = await structuralXsd(env, xml);
       const errors = issues.filter(i => i.severity === "error").length + xsd.errors.length;
       return json({ profile:{ id:profileName, ...E2B_PROFILES[profileName] }, issues, xsd, ok:errors === 0, errors, warnings:issues.filter(i => i.severity === "warning").length });
+    }
+    // P1 client policy: the reference is the one the client's approved policy resolves for the product, market and date. Missing or ambiguous
+    // references are recorded as unknown; a US label is never used for another market; the rules, reference version and quotation are pinned.
+    if ((path === "/api/listedness-suggest" || path === "/api/listedness-decide") && flagOn(state, "client_policy")) {
+      const index = Number(body.eventIndex), event = rec.data.events?.[index];
+      if (!event) return json({ error:"Choose an event." }, 404);
+      const product = String(body.product || "").trim() || v((rec.data.products || []).find(p => p.role === "suspect" && hasVal(p.name))?.name) || "";
+      const market = String(body.market || "").trim() || v(rec.data.patient?.country) || v(rec.data.reporter?.country) || "";
+      const res = P1.resolveReference({ rsi:state.rsi || [], policies:state.clientPolicies || [] }, { client:clientIdFor(state, rec), product, market, assessmentType:"listedness", date:/^\d{4}-\d{2}-\d{2}$/.test(body.date || "") ? body.date : day() });
+      const chosen = body.rsiId ? (state.rsi || []).find(r => r.id === body.rsiId) : null, use = chosen || (res.status === "resolved" ? res.rsi : null);
+      const resolution = { status:res.status, reasons:res.reasons, product, market, reference:res.rsi ? { id:res.rsi.id, product:res.rsi.product, market:res.rsi.market, version:res.rsi.version } : null, candidates:res.candidates.map(x => ({ id:x.id, market:x.market, version:x.version })), policy:res.policy ? { version:res.policy.version, effectiveFrom:res.policy.effectiveFrom } : null };
+      if (body.rsiId && !chosen) return json({ error:"Reference not found." }, 404);
+      if (chosen && P1.rsiStatus(chosen) !== "approved") return json({ error:"This reference is " + P1.rsiStatus(chosen) + ", not approved. Only an approved reference can be used.", resolution }, 409);
+      if (chosen && P1.rsiType(chosen) !== "listedness") return json({ error:"This document is an indication reference. Listedness is assessed against the reference safety information, not the indication approval.", resolution }, 409);
+      if (chosen && res.status === "resolved" && chosen.id !== res.rsi.id) return json({ error:"The client's policy applies " + res.rsi.product + " " + res.rsi.market + " v" + res.rsi.version + " to " + market + ". Use that reference.", resolution }, 409);
+      if (chosen && res.status === "ambiguous" && res.candidates.length && !res.candidates.some(c => c.id === chosen.id)) return json({ error:"Choose one of the references in force: " + res.candidates.map(c => c.market + " v" + c.version).join(", ") + ".", resolution }, 409);
+      if (chosen && res.status === "missing") return json({ error:res.reasons[0] || "No approved reference applies.", resolution }, 409);
+      const text = use ? await (await env.BUCKET.get("rsi/" + use.id + ".txt"))?.text() || "" : "";
+      if (path === "/api/listedness-suggest") {
+        const terms = uniq([v(event.pt), v(event.verbatim), ...(event.manifestations || []).map(m => m.verbatim)].filter(Boolean).map(t => t.toLowerCase())), found = [];
+        text.split(/\r?\n/).forEach((line, i) => { const hit = terms.find(t => line.toLowerCase().includes(t)); if (hit) found.push({ line:i + 1, term:hit, text:line.trim().slice(0, 600) }); });
+        return json({ resolution, rsi:use ? { id:use.id, product:use.product, market:use.market, version:use.version, hash:use.hash } : null, terms, passages:found.slice(0, 8),
+          note:!use ? "No reference applies (" + res.status + "), so the event can only be recorded as unknown." : found.length ? "Passages are quoted exactly from the approved reference. The reviewer decides." : "No passage mentions this event. That does not by itself make it unlisted; the reviewer decides." });
+      }
+      if (!medical && !mayEdit) return json({ error:"Not permitted." }, 403);
+      const decision = String(body.decision || ""), passage = String(body.passage || "").trim(), note = String(body.note || "").trim();
+      if (!["listed", "unlisted", "unknown"].includes(decision) || note.length < 5) return json({ error:"Record listed, unlisted or unknown, with a note (5+ characters)." }, 400);
+      if (decision !== "unknown" && !use) return json({ error:(res.status === "missing" ? res.reasons[0] || "No approved reference applies." : "The reference is ambiguous: " + (res.reasons[0] || "choose one.")) + " Record the event as unknown, or choose a reference in force.", resolution }, 409);
+      if (decision === "listed" && !passage) return json({ error:"Listed needs the exact label passage. Use a suggested passage." }, 400);
+      if (passage && !text.includes(passage)) return json({ error:"That passage is not in the applied reference, so it cannot be cited." }, 400);
+      const assessment = { rsiId:use?.id || "", product:use?.product || product, market:use?.market || market, version:use?.version || "", hash:use?.hash || "", decision, passage:passage.slice(0, 1000), note:note.slice(0, 500), by:email, at, pin:P1.policyPin(res, use, passage) };
+      await write(env, data => { const c = data.cases.find(x => x.id === rec.id), e = c.data.events[index]; e.listedness_assessment = assessment; const word = decision === "listed" ? "Listed" : decision === "unlisted" ? "Unlisted" : "Unknown";
+        e.expectedness = icsrField(word, "edited"); e.listedness = icsrField(word, "edited"); e.rsi = icsrField(use ? use.product + " RSI v" + use.version + (use.market ? " (" + use.market + ")" : "") : "No applicable reference (" + res.status + ")", "edited"); c.updatedAt = at;
+        (c.history ||= []).push({ at, by:email, action:"listedness of " + v(e.verbatim) + ": " + decision + " (policy " + (res.policy ? "v" + res.policy.version : "none") + ", reference " + (use ? use.market + " v" + use.version : res.status) + ")" }); });
+      await audit(env, { by:email, action:"case.listedness", entityType:"Case", entityId:rec.number, detail:{ event:v(event.verbatim), decision, rsi:use ? use.product + " v" + use.version : "", market:use?.market || market, resolution:res.status, policy:res.policy?.version || null } });
+      return json({ ok:true, assessment, resolution });
     }
     if (path === "/api/listedness-suggest" || path === "/api/listedness-decide") {
       const index = Number(body.eventIndex), event = rec.data.events?.[index], rsi = (state.rsi || []).find(r => r.id === body.rsiId);
@@ -13186,6 +13392,8 @@ const paths = {
   "Synchrony":'<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h6"/>',
   Audit:'<path d="M9 12l2 2 4-4M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/>',
   Closeout:'<path d="M4 4h16v16H4z"/><path d="M8 12l3 3 5-6"/>',
+  "Review board":'<path d="M12 3v18"/><path d="M5 7h14"/><path d="M5 7l-3 7h6z"/><path d="M19 7l-3 7h6z"/>',
+  "Labels & policy":'<path d="M4 4h10l6 6v10H4z"/><path d="M14 4v6h6"/><path d="M8 14h8M8 17h5"/>',
   Library:'<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
   Account:'<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
   Team:'<circle cx="9" cy="8" r="4"/><path d="M2 21a7 7 0 0 1 14 0M17 4a4 4 0 0 1 0 8M22 21a7 7 0 0 0-4-6"/>',
@@ -13207,7 +13415,7 @@ const paths = {
   alert:'<path d="M12 9v4M12 17h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/>'
 };
 const ic = name => '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+paths[name]+'</svg>';
-const subtitles = {Insights:"Time to onset, temporal relationship, route of administration and product combinations across articles and cases. Click any bar or cell to filter the list.","This Week":"The week on one screen: what was pulled, screened, rejected and found, what waits for QC, what is overdue, per client and per team.",Allocation:"A fresh list every week. Set up teams (a DE and their QC), share the week between them in one step, or give a client to one team.",Screened:"Rejected and safety present articles by client, with the DE comment and the QC re-check. Download them as a Word file.",Dashboard:"Your workload by workflow: what is open, late and coming up, and for which clients and molecules.",Planner:"A calendar of what to screen, check or review, and when each is due. Dates run from the IRD.","My Desk":"Your work in three steps: data entry, QC, medical review. Each has its own list and its own actions.","Line Listing":"Every case in one table, built automatically from the cases and kept up to date. Download it any time.",Clients:"Add clients, assign molecules to them, and see each client's workload.",Discover:"Search PubMed, Europe PMC, Crossref and DOAJ together, with open-access links from Unpaywall.",Search:"Find any citation or case, with seriousness, listedness, tag and folder filters.",Archive:"Archived cases: restore, search and (managers) delete.",Admin:"People, allocation and routing for the whole team.",Overview:"Screening progress across clients.","My Queue":"Citations assigned to you.","All Assignments":"Every citation across the team.","Search & Pull":"Pull by client or by molecule from PubMed and PubMed Central, with or without dates.",Batches:"Imports and evidence processing.",Watchlists:"Molecules and PubMed queries that feed the screening queue.","Background tasks":"Every pull since each client\'s watchlist pull time: articles pulled, molecules done, pending and failed, and what is running now.",Team:"People, their roles and clients, availability and sign-in access.",Settings:"Integrations and open-access checks.",Account:"Your sign-in and password.",Library:"A folder per molecule, with a subfolder for each pull's date range.",Audit:"Who did what and when. Tamper-evident and read-only.",Closeout:"Close a client week: which windows are certified as exact PMID sets, the exceptions still open, search changes waiting for approval, and the frozen client pack.",Synchrony:"The ICSR workbench: track, assign, code, sign and export case safety reports from LiteraSift articles."};
+const subtitles = {Insights:"Time to onset, temporal relationship, route of administration and product combinations across articles and cases. Click any bar or cell to filter the list.","This Week":"The week on one screen: what was pulled, screened, rejected and found, what waits for QC, what is overdue, per client and per team.",Allocation:"A fresh list every week. Set up teams (a DE and their QC), share the week between them in one step, or give a client to one team.",Screened:"Rejected and safety present articles by client, with the DE comment and the QC re-check. Download them as a Word file.",Dashboard:"Your workload by workflow: what is open, late and coming up, and for which clients and molecules.",Planner:"A calendar of what to screen, check or review, and when each is due. Dates run from the IRD.","My Desk":"Your work in three steps: data entry, QC, medical review. Each has its own list and its own actions.","Line Listing":"Every case in one table, built automatically from the cases and kept up to date. Download it any time.",Clients:"Add clients, assign molecules to them, and see each client's workload.",Discover:"Search PubMed, Europe PMC, Crossref and DOAJ together, with open-access links from Unpaywall.",Search:"Find any citation or case, with seriousness, listedness, tag and folder filters.",Archive:"Archived cases: restore, search and (managers) delete.",Admin:"People, allocation and routing for the whole team.",Overview:"Screening progress across clients.","My Queue":"Citations assigned to you.","All Assignments":"Every citation across the team.","Search & Pull":"Pull by client or by molecule from PubMed and PubMed Central, with or without dates.",Batches:"Imports and evidence processing.",Watchlists:"Molecules and PubMed queries that feed the screening queue.","Background tasks":"Every pull since each client\'s watchlist pull time: articles pulled, molecules done, pending and failed, and what is running now.",Team:"People, their roles and clients, availability and sign-in access.",Settings:"Integrations and open-access checks.",Account:"Your sign-in and password.",Library:"A folder per molecule, with a subfolder for each pull's date range.",Audit:"Who did what and when. Tamper-evident and read-only.","Review board":"Disputes between two reviewers, settled by a third. Both positions with their evidence; the decision, its rationale and who made it are kept on the record.","Labels & policy":"Reference documents by product, market, client and assessment type, each approved before use, and each client's policy for which reference applies.",Closeout:"Close a client week: which windows are certified as exact PMID sets, the exceptions still open, search changes waiting for approval, and the frozen client pack.",Synchrony:"The ICSR workbench: track, assign, code, sign and export case safety reports from LiteraSift articles."};
 async function exportPdf(pmids,title,subtitle){
   pmids=[...new Set(pmids)];
   if(!pmids.length)throw new Error("Nothing to export.");
@@ -17613,7 +17821,7 @@ function navStrip(navTabs,open){let el=$("tabstrip");const top=document.querySel
 function render() {
   const manager=data.viewer.role==="manager";
   if(!live.started){live.started=true;setTimeout(livePoll,1200);}else setTimeout(liveChip,0);
-  const tabs=(manager?["This Week","Dashboard","Insights","Planner","My Desk","Search & Pull","Library","My Queue","Screened","Allocation","All Assignments","Clients","Synchrony","Line Listing","Batches","Watchlists","Background tasks"].concat(flagOnC("coverage_certificate")||flagOnC("query_governance")||flagOnC("frozen_pack")?["Closeout"]:[]).concat(["Team","Admin","Audit","Settings"]):["Dashboard","Insights","Planner","My Desk","Search & Pull","Library","My Queue","Screened","Synchrony","Line Listing","Watchlists","Background tasks"].concat(data.clientAdmin?["Clients"]:[])).concat(["Search","Discover"]).concat(canMedical()||(data.viewerRoles||[]).includes("qc")?["Archive"]:[]).concat(data.config.accounts?["Account"]:[]);
+  const tabs=(manager?["This Week","Dashboard","Insights","Planner","My Desk","Search & Pull","Library","My Queue","Screened","Allocation","All Assignments","Clients","Synchrony","Line Listing","Batches","Watchlists","Background tasks"].concat(flagOnC("coverage_certificate")||flagOnC("query_governance")||flagOnC("frozen_pack")?["Closeout"]:[]).concat(flagOnC("adjudication")?["Review board"]:[]).concat(flagOnC("client_policy")?["Labels & policy"]:[]).concat(["Team","Admin","Audit","Settings"]):["Dashboard","Insights","Planner","My Desk","Search & Pull","Library","My Queue","Screened","Synchrony","Line Listing","Watchlists","Background tasks"].concat(data.clientAdmin?["Clients"]:[]).concat(flagOnC("adjudication")?["Review board"]:[])).concat(["Search","Discover"]).concat(canMedical()||(data.viewerRoles||[]).includes("qc")?["Archive"]:[]).concat(data.config.accounts?["Account"]:[]);
   if(!navState.init){navState.init=true;const h=decodeURIComponent(location.hash.slice(1));if(h&&tabs.includes(h))tab=h;}
   if(!tabs.includes(tab))tab=tabs[0];
   if(navState.last!==tab){const url="#"+encodeURIComponent(tab);try{if(navState.last===undefined||navState.pop)history.replaceState({tab},"",url);else history.pushState({tab},"",url);}catch(e){}if(navState.last!==undefined&&!navState.pop)window.scrollTo(0,0);navState.pop=false;navState.last=tab;}
@@ -17621,7 +17829,7 @@ function render() {
   const items=data.assignments, mine=items.filter(a=>a.reviewer===data.viewer.email);
   const open=mine.filter(a=>a.status!=="Complete").length;
   $("identity").innerHTML="<b>"+esc(data.viewer.name)+"</b><small>"+esc(data.viewer.email)+" · "+esc(data.viewer.role)+"</small>";
-  const NAVG={"This Week":0,Dashboard:0,Insights:0,Planner:0,Allocation:0,"My Desk":1,"My Queue":1,Screened:1,Synchrony:1,"Line Listing":1,"All Assignments":1,"Search & Pull":2,Search:2,Discover:2,Library:2,Batches:2,Watchlists:2,"Background tasks":2,Closeout:2,Archive:2,Clients:3,Team:3,Admin:3,Audit:3,Settings:3,Account:3}, NAVL=["Plan","Work","Sources","Team and settings"];curTabs=tabs;
+  const NAVG={"This Week":0,Dashboard:0,Insights:0,Planner:0,Allocation:0,"My Desk":1,"My Queue":1,Screened:1,Synchrony:1,"Line Listing":1,"All Assignments":1,"Review board":1,"Search & Pull":2,Search:2,Discover:2,Library:2,Batches:2,Watchlists:2,"Background tasks":2,Closeout:2,"Labels & policy":2,Archive:2,Clients:3,Team:3,Admin:3,Audit:3,Settings:3,Account:3}, NAVL=["Plan","Work","Sources","Team and settings"];curTabs=tabs;
   const navTabs=tabs.map((x,i)=>[x,i]).sort((a,b)=>(NAVG[a[0]]||0)-(NAVG[b[0]]||0)||a[1]-b[1]).map(x=>x[0]);
   let lastG=-1;
   $("nav").innerHTML=navTabs.map(x=>{const g=NAVG[x]||0,head=g!==lastG?'<div class="navlabel">'+NAVL[g]+'</div>':"";lastG=g;return head+'<button class="navbtn" title="'+x+'" data-tab="'+x+'" '+(x===tab?'aria-current="page"':'')+'>'+ic(x)+'<span class="nl">'+x+'</span>'+(x==="My Queue"&&open?'<span class="n">'+open+"</span>":"")+'</button>';}).join("");
@@ -17750,6 +17958,8 @@ function render() {
   if(tab==="Insights") html=flagOnC("clinical_insights")?'<div id="insbox"></div>':'<div class="empty">The Insights dashboard is switched off in Settings (feature flags).</div>';
   if(tab==="Background tasks") html='<div id="bgbox"><div class="skel"></div></div>';
   if(tab==="Closeout") html='<div id="cobox"></div>';
+  if(tab==="Review board") html='<div id="p1board"></div>';
+  if(tab==="Labels & policy") html='<div id="p1labels"></div>';
   if(tab==="Watchlists"&&!manager) html='<div id="autobox"><div class="skel"></div></div>';
   else if(tab==="Watchlists") html='<div id="autobox"><div class="skel"></div></div><details class="wl-admin"><summary>Manage watchlists</summary>'+panel("Product dictionaries",'<div id="dictbox"></div><form class="grid" data-route="dictionary-save" style="margin-top:12px"><label>Client<input id="dictpf" name="portfolio" required list="pfopts"></label><label class="wide">Products, one per line: name | generics | brands | salts | aliases (names separated by commas)<textarea id="dicttext" name="productsText" rows="5" placeholder="aciclovir | acyclovir | Zovirax, Zovir | aciclovir sodium | ACV"></textarea></label><div><button class="btn">Save dictionary</button></div></form>',"A product listed here is searched under all its names. A name can belong to one product only. Saving a dictionary does not change a watchlist until you preview and apply a new query version.")+
     panel("Query versions",(data.watches.length?'<div class="grid" style="margin-bottom:10px"><label>Watchlist<select id="wsel">'+watchOptions+'</select></label><label>Effective from<input id="wefrom" type="date"></label><label class="wide">Note<input id="wnote" placeholder="Why the query changes"></label><div><button type="button" class="btn outline" id="wprevbtn" data-wpreview="1">Preview change from dictionary</button></div></div><div id="wprev"></div>':'<div class="empty">Save a watchlist first.</div>')+table(["Watchlist","Version","Effective from","By","Note"],data.watches.flatMap(w=>(w.versions||[{version:1,query:w.query,effectiveFrom:"initial",by:"",note:""}]).slice().reverse().slice(0,3).map(v=>[esc(w.portfolio+(w.molecule?" · "+w.molecule:"")),"v"+v.version,esc(v.effectiveFrom==="0000-00-00"?"start":v.effectiveFrom==="9999-12-31"?(v.status||"not effective"):v.effectiveFrom),esc(v.by||""),esc(v.note||"")])),"No versions yet."),"Versions apply prospectively. An import records the version and the exact query it ran with.")+
@@ -17849,6 +18059,7 @@ function render() {
   if(tab==="Background tasks"&&$("bgbox"))bgLoad();
   if(tab==="Insights"&&$("insbox"))insLoad();
   if(tab==="Closeout"&&$("cobox"))coLoad();
+  if((tab==="Review board"||tab==="Labels & policy")&&window.lsp1)window.lsp1.mount(tab);
   if(tab==="Admin"&&$("kbstatus"))loadKbStatus();
   if(tab==="Watchlists"&&$("dictbox"))loadDictionaries();
   if(tab==="My Desk"){loadDeskQueues();loadDeskDash();}
@@ -18799,7 +19010,7 @@ async function portalPage(request, env, path) {
 }
 // LiteraSift 3.0: the design tokens (--ls-*) and the 3.0 workspace script are added after the main page script. They are joined here, outside
 // the page template, so the script source needs no template escaping; a replacer function keeps "$" sequences in it literal.
-const appPage = html.replace("</script></html>", () => "</script><style>" + tokensCss(":root") + WORKBENCH_CSS + OPS_CSS + "</style><script>" + WORKBENCH_SCRIPT + "</script><script>" + OPS_SCRIPT + "</script></html>");
+const appPage = html.replace("</script></html>", () => "</script><style>" + tokensCss(":root") + WORKBENCH_CSS + OPS_CSS + P1_CSS + "</style><script>" + WORKBENCH_SCRIPT + "</script><script>" + OPS_SCRIPT + "</script><script>" + P1_SCRIPT + "</script></html>");
 export default {
   sptk:{ verifiedPmidSet, independentPullSet, spTokens, spCheck, spFormat, spNormalize, spStats, spDiff, spTermRows, spOrParts, spPmids, spDateClause, spWindowPlan, spRequests, spCatalog, SP_TOOLS, SP_RULES },
   pushNote, manualReview, buildPdf, logoLockup, FAVICON, parseDmeWorkbook, parseEuActions, euActionsFor, nextPaderPeriod, paderDue, suggestDecision, readAlertEmail, alertTermList, searchSpec, scheduleSlots, primaryMolecule, overlapCounts, pdfToText, buildFullTextEvidence, autoAdvance, addWorkingDays, workingDaysBetween, workItems, timelines, dashboardFor, deskQueues, assessmentMatrix, formatAgreement, jobsBoard, evidenceKind, deadlineBasis, istStamp, extractInvestigations, extractClinical, zipFiles, stageOf, eventSeriousness, redactPhi, phiLeaks, prrStats, naranjoScore, whoUmcCategory, mergeDiscovered, buildUnits, segmentPatients, rolesIn, mayAccess, buildNarrative, validateE2b, assessMinimumCriteria, duplicateSignals, diffCaseData, execute, libraryLayout, maskPii, parsePmidList, captureFromPreprint, captureFromWiley, captureFromElsevier, captureFromCore, captureFromRxiv, applyDetection, seriesSummary, robustHikes, ciomsPdf, fhirBundle, lineListing, e2bBatch, caseNarrativeText, normalizeCase, readXlsx, parseImeWorkbook, audit, verifyAuditChain, auditAnchor,

@@ -56,7 +56,7 @@ test("the running server sends each page a policy that matches its own scripts",
   };
 
   await strict(await get("/login"), 1);                                   // sign-in page with its landing animation
-  const app = await strict(await get("/", { cookie }), 3);                // the app: main script, workbench, operations
+  const app = await strict(await get("/", { cookie }), 4);                // the app: main script, workbench, operations, P1 pilot
   assert.ok(app.includes('action="/logout"'), "the sign-out buttons are still added");
   // The sign-out buttons are added outside the scripts, so the scripts the browser runs are the app's own, byte for byte.
   const worker = (await import("../worker/index.js")).default, { makeEnv } = await import("./helpers.mjs");

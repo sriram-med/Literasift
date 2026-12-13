@@ -140,7 +140,8 @@ test("the page carries the operations script after the workspace script, and it 
   const t = await makeEnv(seed(1));
   const html = await (await t.get(MANAGER, "/")).text();
   const scripts = html.split("<script>").slice(1).map(x => x.split("</script>")[0]);
-  assert.equal(scripts.length, 3); assert.equal(scripts[1], WORKBENCH_SCRIPT); assert.equal(scripts[2], OPS_SCRIPT);
+  assert.equal(scripts.length, 4); assert.equal(scripts[1], WORKBENCH_SCRIPT); assert.equal(scripts[2], OPS_SCRIPT);
+  assert.doesNotThrow(() => new vm.Script(scripts[3], { filename:"p1.js" }), "the P1 pilot script parses");
   assert.doesNotThrow(() => new vm.Script(scripts[2], { filename:"ops.js" }));
   // Sent as source text: it may not use anything from its module.
   assert.doesNotMatch(opsClient.toString(), /\bimport\b|\bexport\b|OPS_|QC_POLICY|EXCEPTION_KINDS/);
