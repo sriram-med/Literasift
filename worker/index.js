@@ -8616,6 +8616,28 @@ async function cacheSecret(env) {
 }
 // P3: summaries of the last state answers per viewer, for refreshes that send only the differences (see worker/modules/p3.js).
 const STATE_DELTAS = new WeakMap(), deltasFor = bucket => { let m = STATE_DELTAS.get(bucket); if (!m) STATE_DELTAS.set(bucket, m = P3.deltaMemo()); return m; };
+// P5: the summaries are also kept in the store (system/delta/<hash of the email>.json: ids and hashes only), written at most every few
+// minutes and when the server stops, so the first refresh after a restart or deploy is still a small update.
+const DELTA_DIR = "system/delta/", DELTA_SAVE_MS = 5 * 60000, DELTA_FRESH_MS = 30 * 60000, deltaSaved = new WeakMap(), deltaTimers = new WeakMap();
+const deltaKey = async email => DELTA_DIR + (await sha256Hex("literasift-delta|" + email)).slice(0, 32) + ".json";
+async function persistDeltas(env) {
+  const bucket = env.BUCKET, memo = STATE_DELTAS.get(bucket); if (!memo) return 0;
+  const saved = deltaSaved.get(bucket) || new Map(); deltaSaved.set(bucket, saved);
+  let n = 0;
+  for (const [email, entry] of memo.latest()) {
+    if (!entry || saved.get(email) === entry.etag) continue;
+    await bucket.put(await deltaKey(email), JSON.stringify(P3.sigToJson(entry.etag, entry.sig)), { httpMetadata:{ contentType:"application/json" } });
+    saved.set(email, entry.etag); n++;
+  }
+  return n;
+}
+function schedulePersistDeltas(env) {
+  if (deltaTimers.get(env.BUCKET)) return;
+  const t = setTimeout(() => { deltaTimers.delete(env.BUCKET); persistDeltas(env).catch(() => {}); }, DELTA_SAVE_MS); t.unref?.(); deltaTimers.set(env.BUCKET, t);
+}
+async function storedDelta(env, email, since) {
+  try { const o = await env.BUCKET.get(await deltaKey(email)); if (!o) return null; const x = P3.sigFromJson(JSON.parse(await o.text())); return x && x.etag === since ? x : null; } catch { return null; }
+}
 async function apiCore(request, env, path) {
   const email = request.headers.get("oai-authenticated-user-email")?.toLowerCase();
   const service = env.RUN_TOKEN && request.headers.get("Authorization") === "Bearer " + env.RUN_TOKEN;
@@ -8625,6 +8647,14 @@ async function apiCore(request, env, path) {
   if (path === "/api/v3/sync" && email && request.method === "GET") {
     const object = typeof env.BUCKET.head === "function" ? await env.BUCKET.head(KEY) : await env.BUCKET.get(KEY);
     return new Response(JSON.stringify({ etag:object?.etag || "" }), { headers:{ "Content-Type":"application/json", "Cache-Control":"no-store" } });
+  }
+  // P5: nothing changed since the answer this viewer was given in this process, on the same day and within half an hour: answer "no change"
+  // from the version tag alone, without reading the state or building the answer. (Day-dependent fields such as working days left are
+  // the reason for the day and time limits.)
+  if (path === "/api/state" && email && request.method === "GET") {
+    const since = new URL(request.url).searchParams.get("since") || "", memo = since ? STATE_DELTAS.get(env.BUCKET) : null, hit = memo ? memo.get(email, since) : null;
+    if (hit && hit.sig.day === day() && Date.now() - hit.sig.builtAt < DELTA_FRESH_MS && typeof env.BUCKET.head === "function" && (await env.BUCKET.head(KEY))?.etag === since)
+      return json({ delta:true, etag:since, since, keys:hit.sig.keys, set:{}, lists:{}, maps:{}, unchanged:true });
   }
   // P4 (pilot, flag local_cache): the key that encrypts this person's copy of the state in their browser. Derived from a random secret kept in
   // the store (never in the state) and the person's email; the browser keeps it in memory only. Only an active profile gets it. Answered
@@ -8674,8 +8704,9 @@ async function apiCore(request, env, path) {
     const tag = stateObject?.etag || "", since = new URL(request.url).searchParams.get("since") || "";
     if (!tag || !flagOn(state, "delta_refresh")) return json(full);
     full.etag = tag;
-    const sig = P3.stateSignature(full), memo = deltasFor(env.BUCKET), prev = since ? memo.get(email, since) : null;
-    memo.put(email, tag, sig);
+    const sig = P3.stateSignature(full), memo = deltasFor(env.BUCKET), prev = since ? (memo.get(email, since) || await storedDelta(env, email, since)) : null;
+    sig.builtAt = Date.now(); sig.day = day();
+    memo.put(email, tag, sig); schedulePersistDeltas(env);
     return json(prev ? P3.stateDelta(prev.sig, full, sig, { etag:tag, since }) : full);
   }
   // ---- P2 (pilot): fast queue reads. One authorized filter feeds the page of rows, the totals and the charts; filters come from the address, so a
@@ -19455,7 +19486,7 @@ const appPage = html.replace("</script></html>", () => "</script><style>" + toke
 const QUEUE_PAGE = queuePage(tokensCss(":root"));
 export default {
   sptk:{ verifiedPmidSet, independentPullSet, spTokens, spCheck, spFormat, spNormalize, spStats, spDiff, spTermRows, spOrParts, spPmids, spDateClause, spWindowPlan, spRequests, spCatalog, SP_TOOLS, SP_RULES },
-  restoreChecks, rehearseJobResume, opsAlertsTick, pushNote, manualReview, buildPdf, logoLockup, FAVICON, parseDmeWorkbook, parseEuActions, euActionsFor, nextPaderPeriod, paderDue, suggestDecision, readAlertEmail, alertTermList, searchSpec, scheduleSlots, primaryMolecule, overlapCounts, pdfToText, buildFullTextEvidence, autoAdvance, addWorkingDays, workingDaysBetween, workItems, timelines, dashboardFor, deskQueues, assessmentMatrix, formatAgreement, jobsBoard, evidenceKind, deadlineBasis, istStamp, extractInvestigations, extractClinical, zipFiles, stageOf, eventSeriousness, redactPhi, phiLeaks, prrStats, naranjoScore, whoUmcCategory, mergeDiscovered, buildUnits, segmentPatients, rolesIn, mayAccess, buildNarrative, validateE2b, assessMinimumCriteria, duplicateSignals, diffCaseData, execute, libraryLayout, maskPii, parsePmidList, captureFromPreprint, captureFromWiley, captureFromElsevier, captureFromCore, captureFromRxiv, applyDetection, seriesSummary, robustHikes, ciomsPdf, fhirBundle, lineListing, e2bBatch, caseNarrativeText, normalizeCase, readXlsx, parseImeWorkbook, audit, verifyAuditChain, auditAnchor,
+  restoreChecks, rehearseJobResume, persistDeltas, opsAlertsTick, pushNote, manualReview, buildPdf, logoLockup, FAVICON, parseDmeWorkbook, parseEuActions, euActionsFor, nextPaderPeriod, paderDue, suggestDecision, readAlertEmail, alertTermList, searchSpec, scheduleSlots, primaryMolecule, overlapCounts, pdfToText, buildFullTextEvidence, autoAdvance, addWorkingDays, workingDaysBetween, workItems, timelines, dashboardFor, deskQueues, assessmentMatrix, formatAgreement, jobsBoard, evidenceKind, deadlineBasis, istStamp, extractInvestigations, extractClinical, zipFiles, stageOf, eventSeriousness, redactPhi, phiLeaks, prrStats, naranjoScore, whoUmcCategory, mergeDiscovered, buildUnits, segmentPatients, rolesIn, mayAccess, buildNarrative, validateE2b, assessMinimumCriteria, duplicateSignals, diffCaseData, execute, libraryLayout, maskPii, parsePmidList, captureFromPreprint, captureFromWiley, captureFromElsevier, captureFromCore, captureFromRxiv, applyDetection, seriesSummary, robustHikes, ciomsPdf, fhirBundle, lineListing, e2bBatch, caseNarrativeText, normalizeCase, readXlsx, parseImeWorkbook, audit, verifyAuditChain, auditAnchor,
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
     if (path === "/mcp" && request.method === "POST") return mcp(request,env);

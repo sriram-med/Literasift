@@ -108,6 +108,7 @@ export function deltaMemo({ perViewer = 2, viewers = 40 } = {}) {
       while (memo.size > viewers) memo.delete(memo.keys().next().value);
     },
     clear() { memo.clear(); },
+    latest() { return [...memo].map(([email, list]) => [email, list[0]]); },
     get size() { return memo.size; },
   };
 }
@@ -121,4 +122,19 @@ export async function faersPair(total, { names, event }) {
   const drugReports = await total("(" + drugExpr + ")");
   const count = drugReports ? await total("(" + drugExpr + ') AND patient.reaction.reactionmeddrapt:"' + term(event) + '"') : 0;
   return { count, drugReports, source: "FAERS (openFDA), fetched by LiteraSift", at: new Date().toISOString(), names: names.slice(0, 6) };
+}
+
+// P5: a summary as plain JSON, so it can be kept in the store across restarts and deploys. Ids and hashes only, never record content.
+export function sigToJson(etag, sig) {
+  const pack = m => { const ids = [], h = []; for (const [k, v] of m) { ids.push(k); h.push(v); } return { ids, h }; };
+  return { v: 1, etag, keys: sig.keys, whole: sig.whole,
+    lists: Object.fromEntries(Object.entries(sig.lists).map(([k, m]) => [k, pack(m)])), maps: Object.fromEntries(Object.entries(sig.maps).map(([k, m]) => [k, pack(m)])) };
+}
+export function sigFromJson(o) {
+  if (!o || o.v !== 1 || !Array.isArray(o.keys) || !o.whole || !o.lists || !o.maps) return null;
+  const unpack = p => { const m = new Map(); if (!p || !Array.isArray(p.ids) || !Array.isArray(p.h) || p.ids.length !== p.h.length) return null; p.ids.forEach((id, i) => m.set(id, p.h[i])); return m; };
+  const lists = {}, maps = {};
+  for (const [k, p] of Object.entries(o.lists)) { const m = unpack(p); if (!m) return null; lists[k] = m; }
+  for (const [k, p] of Object.entries(o.maps)) { const m = unpack(p); if (!m) return null; maps[k] = m; }
+  return { etag: String(o.etag || ""), sig: { keys: o.keys, whole: o.whole, lists, maps } };
 }

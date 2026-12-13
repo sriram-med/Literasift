@@ -467,6 +467,15 @@ server.requestTimeout = Number(e.REQUEST_TIMEOUT_MS || 30 * 60000);
 // A failed background promise is logged; it must not stop the server (every page would answer 502 until it restarted, and running pulls would be cut off).
 process.on("unhandledRejection", reason => console.error("Unhandled rejection:", reason?.stack || reason));
 server.listen(port, e.HOST || "127.0.0.1", () => console.log("LiteraSift listening on " + (e.HOST || "127.0.0.1") + ":" + port));
+// P5: on a stop (a deploy restarts the service with SIGTERM), the summaries behind small refreshes are saved first, for at most 5 seconds,
+// so the first refresh after the restart is still a small update. Then the process ends as it did before.
+let stopping = false;
+const stop = async () => {
+  if (stopping) return; stopping = true;
+  try { const n = await Promise.race([worker.persistDeltas?.(env), new Promise(r => setTimeout(() => r("timeout"), 5000))]); console.log("Saved refresh summaries before stopping:", n); } catch (err) { console.error("Could not save refresh summaries:", err?.message || err); }
+  process.exit(0);
+};
+process.on("SIGTERM", stop); process.on("SIGINT", stop);
 
 // In-process scheduler (replaces the cron-driven run-watchlists.mjs used with Sites).
 async function runScheduled() {
