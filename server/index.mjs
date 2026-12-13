@@ -618,3 +618,16 @@ const probe = async () => {
 };
 setTimeout(tick, 120000); setInterval(probe, probeMs);
 setTimeout(drainEvidence, 45000); setInterval(drainEvidence, Math.max(60, Number(e.EVIDENCE_SECONDS || 120)) * 1000);
+// LiteraSift 4.0 agents: every 5 minutes, skipped while the PubMed schedule runs so a pull is never slowed. The worker runs only the agents
+// that are due and only when the intel_agents flag is on; with the flag off the call returns at once.
+let intelRunning = false;
+async function tickIntel() {
+  if (intelRunning || running) return;
+  intelRunning = true;
+  try {
+    const response = await worker.fetch(new Request("http://localhost/api/v4/tick", { method: "POST", headers: { Authorization: "Bearer " + runToken, "Content-Type": "application/json" }, body: "{}" }), env);
+    if (!response.ok) console.error("Intelligence agents:", response.status); else await response.body?.cancel();
+  } catch (error) { console.error("Intelligence agents:", error.message); }
+  finally { intelRunning = false; }
+}
+if (e.INTEL_AGENTS !== "off") { setTimeout(tickIntel, 180000); setInterval(tickIntel, Math.max(60, Number(e.INTEL_SECONDS || 300)) * 1000); }
