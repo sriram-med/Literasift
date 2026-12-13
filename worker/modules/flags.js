@@ -93,7 +93,10 @@ export const FLAGS = [
     description:"Statements in a case, or between a case and its article, that cannot both be true. Flags them for the reviewer and never changes the case." },
   { id:"intel_operations", area:"Intelligence (4.0)", default:true,
     label:"Operations watch agent",
-    description:"Overdue, ownerless, returned and stuck review items, people above capacity, and how long the open backlog takes at the recent closing rate." },
+    description:"Overdue, ownerless, returned and stuck review items, people above capacity, and how long the open backlog takes at the recent closing rate. Looks ahead at due dates and suggests moving screening work to someone with room; each move waits for a manager's approval." },
+  { id:"intel_signals", area:"Intelligence (4.0)", default:true,
+    label:"Signal watch agent",
+    description:"Once a day: drug-event pairs reported more often than the year before, pairs seen for the first time, first serious unlisted reports, and new articles on watched safety topics. Duplicates and follow-ups count once. Opens no signal review." },
 ];
 const byId = new Map(FLAGS.map(f => [f.id, f]));
 export function flagOn(state, id) {

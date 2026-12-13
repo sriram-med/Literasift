@@ -186,7 +186,7 @@ test("/api/v4: managers run agents and see findings; the surveillance proposal r
   assert.equal((await t.call(SCREENER, "/api/v4/run", { agent:"surveillance" })).status, 403);
   const ov = await getJson(t, MANAGER, "/api/v4/overview");
   assert.equal(ov.status, 200); assert.equal(ov.body.scheduled, false, "scheduled agents are off until a manager turns them on");
-  assert.deepEqual(ov.body.agents.map(a => a.id), ["surveillance", "extraction", "quality", "operations"]);
+  assert.deepEqual(ov.body.agents.map(a => a.id), ["surveillance", "extraction", "quality", "operations", "signals"]);
   assert.ok(ov.body.agents.every(a => a.model === "deterministic, no model calls"));
   const r = await t.call(MANAGER, "/api/v4/run", { agent:"surveillance" });
   assert.equal(r.status, 200, JSON.stringify(r.body)); assert.equal(r.body.job.status, "succeeded");
@@ -240,11 +240,12 @@ test("/api/v4/tick: service token only, does nothing while the flag is off or a 
   s.runs = s.runs.filter(r => r.id !== "live"); await t.BUCKET.put("bench.json", JSON.stringify(s));
   const r = await tick(); assert.equal(r.status, 200); assert.equal(r.body.ran.length, 2, "at most two agents per tick");
   const again = await tick(); assert.deepEqual(again.body.ran.map(x => x.agent), ["quality", "operations"], "agents that just ran are not due again");
+  assert.deepEqual((await tick()).body.ran.map(x => x.agent), ["signals"], "4.0 RC: the signal watch comes last");
   assert.equal((await tick()).body.ran.length, 0);
 });
 
 test("flags: the 4.0 agents ship with scheduling off", () => {
   const f = Object.fromEntries(FLAGS.map(x => [x.id, x]));
   assert.equal(f.intel_agents.default, false);
-  for (const id of ["intel_surveillance", "intel_extraction", "intel_quality", "intel_operations"]) assert.ok(f[id], id);
+  for (const id of ["intel_surveillance", "intel_extraction", "intel_quality", "intel_operations", "intel_signals"]) assert.ok(f[id], id);
 });
