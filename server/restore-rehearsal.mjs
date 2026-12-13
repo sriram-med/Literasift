@@ -4,7 +4,8 @@
 //      the copy limit, in which case it is read in place, read-only, and the report says so;
 //   3. the restored copy is opened as a store of its own and checked by the worker's restoreChecks: the state reads, evidence files match their
 //      SHA-256, signed records match what was signed, issued client packs match their hash, unfinished pull jobs can be resumed;
-//   4. the temporary folder is removed. The live data is only read.
+//   4. (P3) one pull job is actually resumed in the copy by the scheduler's resume code (worker.rehearseJobResume);
+//   5. the temporary folder is removed (after the resumed job ends, when it outlasts the time limit). The live data is only read.
 import { mkdtempSync, rmSync, readdirSync, statSync, cpSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -23,11 +24,11 @@ export function newestBackup(dataDir) {
   return f ? join(dir, f.n) : "";
 }
 
-export async function rehearseRestore({ dataDir, backupFile = "", worker, keep = false }) {
+export async function rehearseRestore({ dataDir, backupFile = "", worker, keep = false, resume = true, resumeLimitMs = Number(process.env.REHEARSAL_RESUME_LIMIT_MS || 40000) }) {
   const started = Date.now(), at = new Date().toISOString(), file = backupFile || newestBackup(dataDir);
   if (!file) return { ok: false, at, backup: "", checks: [{ label: "Backup", ok: false, detail: "No backup found in " + join(dataDir, "backups") }] };
   const work = mkdtempSync(join(tmpdir(), "literasift-rehearsal-")), checks = [];
-  let bucket = null;
+  let bucket = null, pending = null;
   try {
     const db = join(work, "state.db");
     restoreBackup(file, db);   // checks the .sha256 first; throws when the backup does not match it
@@ -41,11 +42,13 @@ export async function rehearseRestore({ dataDir, backupFile = "", worker, keep =
     checks.push({ label: "Database integrity", ok: integrity.ok, detail: integrity.objects + " objects, " + integrity.versions + " state versions" });
     const r = await worker.restoreChecks(bucket);
     checks.push(...r.checks);
+    if (resume && typeof worker.rehearseJobResume === "function") { const jr = await worker.rehearseJobResume(bucket, { limitMs: resumeLimitMs }); checks.push(jr.check); pending = jr.pending; }
   } catch (e) {
     checks.push({ label: "Restore", ok: false, detail: String(e.message || e).slice(0, 300) });
   } finally {
-    try { bucket?.close(); } catch { /* already closed */ }
-    if (!keep) rmSync(work, { recursive: true, force: true });
+    const cleanup = () => { try { bucket?.close(); } catch { /* already closed */ } if (!keep) rmSync(work, { recursive: true, force: true }); };
+    // A resumed job still running keeps the copy until it ends (at most 30 minutes more), so it never writes into a removed folder.
+    if (pending) { const cap = new Promise(r => setTimeout(r, 30 * 60000).unref?.()); Promise.race([pending, cap]).then(cleanup, cleanup); } else cleanup();
   }
-  return { ok: checks.every(c => c.ok), at, backup: file.split("/").pop(), seconds: Math.round((Date.now() - started) / 100) / 10, isolatedFolderRemoved: !keep, checks };
+  return { ok: checks.every(c => c.ok), at, backup: file.split("/").pop(), seconds: Math.round((Date.now() - started) / 100) / 10, isolatedFolderRemoved: keep ? false : pending ? "after the resumed job ends" : true, checks };
 }
