@@ -9,11 +9,16 @@ import { registry, describeAgent, enqueue, runJob, dueAgents, listJobs, listFind
 import { ALPHA_AGENTS, AGENT_FLAG, buildArticleIntel } from "./agents.js";
 import { contradictionReport } from "./contradictions.js";
 import { patientView } from "./graph.js";
+import { caseReasoning } from "./reasoning.js";
+import { buildIndex, search, expansions, byArticle, SEARCH_VERSION } from "./search.js";
+import { policyOf, validatePolicy, PROVIDERS, GATEWAY_VERSION } from "./gateway.js";
 
 export const AGENTS = registry(ALPHA_AGENTS);
 const settingsOf = state => state.settings?.intel || {};
 const autoApproveOf = state => (settingsOf(state).autoApprove || []).filter(a => ACTIONS[a]?.safe && !ACTIONS[a]?.consequential);
 const SEV = { high:0, medium:1, low:2 };
+const INDEX_CACHE = new Map();
+const hashIds = ids => { let h = 2166136261; for (const id of ids) for (let i = 0; i < id.length; i++) { h ^= id.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0).toString(36); };
 
 // ctx: { state, viewer, email, manager, service, mayAccess, caseVisible, flagOn, json, bucket, deps, execute, busy }
 export async function intelApi(request, path, ctx) {
@@ -57,6 +62,37 @@ export async function intelApi(request, path, ctx) {
       note:"These are statements that cannot all be true. Nothing in the case was changed and no side was chosen." });
   }
 
+  m = path.match(/^\/api\/v4\/case\/([^/]+)\/reasoning$/);
+  if (m && method === "GET") {
+    const c = (state.cases || []).find(x => x.id === decodeURIComponent(m[1]) || String(x.number) === decodeURIComponent(m[1]));
+    if (!c || !ctx.caseVisible(state, viewer, c)) return json({ error:"Case not found." }, 404);
+    const graph = c.pmid ? (await readJson(bucket, KEYS.article(c.pmid), null)).value?.graph || null : null;
+    return json({ case:c.number || c.id, graphAvailable:Boolean(graph), ...caseReasoning(c.data || {}, { graph, patientId:c.provenance?.patientId || null }) });
+  }
+  // Evidence search over what this viewer can open. own=1 keeps only sentences about the article's own case.
+  if (path === "/api/v4/search" && method === "GET") {
+    const qtext = String(q.get("q") || "").trim().slice(0, 300); if (qtext.length < 2) return json({ error:"Type at least two characters." }, 400);
+    const mine = (state.assignments || []).filter(a => !a.archived && ctx.mayAccess(state, viewer, a));
+    const pmids = [...new Set(mine.map(a => a.pmid))].filter(id => state.articles?.[id]);
+    const docs = [];
+    for (const id of pmids) { const a = state.articles[id]; if (a.title) docs.push({ id:id + ":t", pmid:id, kind:"title", text:String(a.title) }); if (a.abstract) docs.push({ id:id + ":a", pmid:id, kind:"abstract", text:String(a.abstract).slice(0, 6000) }); }
+    // Full-text passages from the evidence builder's records, for the newest articles first (bounded so one search stays quick).
+    let withText = 0;
+    for (const id of pmids.slice(-Math.min(400, pmids.length)).reverse()) {
+      const rec = (await readJson(bucket, KEYS.article(id), null)).value; if (!rec?.document?.units?.length) continue; withText++;
+      for (const u of rec.document.units) docs.push({ id:id + ":" + u.id, pmid:id, kind:u.table !== undefined ? "cell" : "sentence", text:u.text, section:u.section || "", context:u.context || "unclear", unitId:u.id });
+    }
+    // The index is kept for five minutes per set of searchable passages, so repeat searches skip the build (about 0.9 s at 20,000 articles).
+    const key = docs.length + ":" + hashIds(pmids) + ":" + withText, hit = INDEX_CACHE.get(key);
+    const index = hit && Date.now() - hit.at < 300000 ? hit.index : buildIndex(docs);
+    if (!hit || hit.index !== index) { INDEX_CACHE.set(key, { index, at:Date.now() }); while (INDEX_CACHE.size > 6) INDEX_CACHE.delete(INDEX_CACHE.keys().next().value); }
+    const map = expansions(ctx.deps.dictionaryGroups ? ctx.deps.dictionaryGroups([...new Set(mine.map(a => a.portfolio))]) : []);
+    const hits = search(index, qtext, { map, limit:Math.min(200, Number(q.get("limit")) || 60), contexts:q.get("own") === "1" ? ["original"] : null });
+    const titled = r => ({ ...r, title:String(state.articles[r.pmid]?.title || "").slice(0, 300) });
+    return json({ version:SEARCH_VERSION, query:qtext, searched:{ articles:pmids.length, withFullText:withText, passages:docs.length }, articles:byArticle(hits).slice(0, 50).map(titled),
+      note:"Ranked by words and listed synonyms, not by meaning. A missing hit is not proof that the article does not mention it." });
+  }
+
   // ---- the agent console: managers only ----
   if (!manager) return json({ error:"Manager access required." }, 403);
   if (path === "/api/v4/overview" && method === "GET") {
@@ -92,6 +128,11 @@ export async function intelApi(request, path, ctx) {
     if (refused.length) return json({ error:"These actions always need a manager's approval: " + refused.join(", ") + "." }, 400);
     await ctx.savePolicy([...new Set(asked)]);
     return json({ autoApprove:[...new Set(asked)], by:email });
+  }
+  if (path === "/api/v4/gateway" && method === "GET") return json({ version:GATEWAY_VERSION, providers:PROVIDERS, policy:policyOf(state), clients:(state.clients || []).map(c => ({ id:c.id, name:c.name })) });
+  if (path === "/api/v4/gateway" && method === "POST") {
+    const v = validatePolicy(body.policy || body, state); if (!v.ok) return json({ error:v.errors.join("; ") }, 400);
+    await ctx.saveGateway(v.policy); return json({ policy:v.policy });
   }
   if (path === "/api/v4/run" && method === "POST") {
     const agent = AGENTS.get(String(body.agent || "")); if (!agent) return json({ error:"Choose an agent: " + [...AGENTS.keys()].join(", ") + "." }, 400);

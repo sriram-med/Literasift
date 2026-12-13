@@ -56,13 +56,14 @@ export function opsClient() {
   function shell() {
     let d = byId("ls3ops"); if (d) return d;
     d = document.createElement("dialog"); d.id = "ls3ops"; d.className = "ls3-dlg ls3-ops"; d.setAttribute("aria-labelledby", "ls3opsh");
-    d.innerHTML = '<div class="ls3-bar"><h2 id="ls3opsh">Needs attention</h2><span class="ls3-seg" role="group" aria-label="View"><button type="button" class="btn outline sm" data-ls3tab="exceptions">Exceptions</button><button type="button" class="btn outline sm" data-ls3tab="bottlenecks">Bottlenecks</button></span><button type="button" class="btn outline sm" id="ls3opsclose">Close</button></div>' +
+    d.innerHTML = '<div class="ls3-bar"><h2 id="ls3opsh">Needs attention</h2><span class="ls3-seg" role="group" aria-label="View"><button type="button" class="btn outline sm" data-ls3tab="exceptions">Exceptions</button><button type="button" class="btn outline sm" data-ls3tab="bottlenecks">Bottlenecks</button><button type="button" class="btn outline sm" data-ls3tab="agents">Agent findings</button></span><button type="button" class="btn outline sm" id="ls3opsclose">Close</button></div>' +
       '<div id="ls3opskinds" class="ls3-counts"></div><div id="ls3opsbody" class="ls3-opsbody" aria-live="polite"></div>';
     document.body.appendChild(d);
     d.addEventListener("click", e => {
       const t = e.target.closest("[data-ls3tab]"); if (t) { ops.tab = t.dataset.ls3tab; loadOps(); return; }
       const k = e.target.closest("[data-ls3kind]"); if (k) { ops.kind = ops.kind === k.dataset.ls3kind ? "" : k.dataset.ls3kind; loadOps(); return; }
       const o = e.target.closest("[data-ls3open]"); if (o) { openItem(o.dataset.ls3open); return; }
+      const ag = e.target.closest("[data-ls3agent]"); if (ag) { agentAct(ag); return; }
       if (e.target.closest("[data-ls3more]")) { loadOps(true); return; }
       if (e.target.closest("#ls3opsclose")) d.close();
     });
@@ -70,9 +71,10 @@ export function opsClient() {
   }
   async function loadOps(more) {
     const d = shell(), body = byId("ls3opsbody"), kinds = byId("ls3opskinds");
-    d.querySelectorAll("[data-ls3tab]").forEach(b => { b.setAttribute("aria-pressed", String(b.dataset.ls3tab === ops.tab)); b.hidden = b.dataset.ls3tab === "bottlenecks" && !isManager(); });
+    d.querySelectorAll("[data-ls3tab]").forEach(b => { b.setAttribute("aria-pressed", String(b.dataset.ls3tab === ops.tab)); b.hidden = (b.dataset.ls3tab === "bottlenecks" || b.dataset.ls3tab === "agents") && !isManager(); });
     if (!more) { ops.rows = []; ops.next = ""; body.innerHTML = '<p class="sub">Loading…</p>'; }
     try {
+      if (ops.tab === "agents" && isManager()) { kinds.innerHTML = ""; body.innerHTML = await drawAgents(); return; }
       if (ops.tab === "bottlenecks" && isManager()) {
         kinds.innerHTML = ""; const r = await getJson("/api/v3/bottlenecks?days=7"); body.innerHTML = drawBottlenecks(r); return;
       }
@@ -92,6 +94,27 @@ export function opsClient() {
     const f = r.flow, closed = Object.values(f.closedByDay || {}).reduce((n, x) => n + x, 0);
     const flow = '<h3>Last ' + num(f.days) + ' days</h3><p>' + num(closed) + " closed. Moved into: " + (Object.keys(f.entered).length ? Object.entries(f.entered).filter(([s]) => s !== "closed").map(([s, n]) => E(STATES[s] || s) + " " + num(n)).join(", ") : "nothing recorded yet") + '.</p><p class="sub">Stage moves are counted from the workflow event log, which started with 3.0; until it covers the whole period, these numbers are partial.</p>';
     return stages + team + flow;
+  }
+  // ---------------------------------------------------------------- 4.0 agents: findings, proposals waiting for approval, manual runs (managers)
+  const SEV = { high:"High", medium:"Medium", low:"Low" };
+  async function drawAgents() {
+    const [ov, f, p] = await Promise.all([getJson("/api/v4/overview"), getJson("/api/v4/findings?limit=100"), getJson("/api/v4/proposals")]);
+    const agents = '<p class="sub">' + (ov.scheduled ? "Agents run on their own schedule, never while a pull is running." : "Scheduled runs are off (flag intel_agents). Agents run only when you start one here.") + " They raise findings and suggest fixes; they change no record and call no AI model.</p>" +
+      '<div class="ls3-row">' + ov.agents.map(a => '<button type="button" class="btn outline sm" data-ls3agent="run" data-id="' + E(a.id) + '" title="' + E(a.description) + '">Run ' + E(a.label) + (a.openFindings ? " (" + num(a.openFindings) + ")" : "") + "</button>").join("") + "</div>";
+    const props = p.proposals.length ? "<h3>Waiting for your approval</h3>" + p.proposals.map(x => '<div class="ls3-prop"><b>' + E(x.label) + "</b><div>" + E(x.reason) + '</div><div class="ls3-row"><button type="button" class="btn sm" data-ls3agent="approve" data-id="' + E(x.id) + '">Approve and run</button><button type="button" class="btn outline sm" data-ls3agent="reject" data-id="' + E(x.id) + '">Reject</button></div></div>').join("") : "";
+    const rows = f.findings.length ? '<table class="ls3-otab"><thead><tr><th>Finding</th><th>Severity</th><th>Seen</th><th></th></tr></thead><tbody>' + f.findings.map(x => "<tr><td><b>" + E(x.title) + "</b>" + (x.detail ? '<div class="sub">' + E(x.detail) + "</div>" : "") + "</td><td>" + E(SEV[x.severity] || x.severity) + "</td><td>" + E(time(x.lastSeen)) + (x.occurrences > 1 ? " · " + num(x.occurrences) + "×" : "") + '</td><td><button type="button" class="btn outline sm" data-ls3agent="dismiss" data-id="' + E(x.id) + '">Dismiss</button></td></tr>').join("") + "</tbody></table>" : '<p class="sub">No open findings.</p>';
+    return agents + props + "<h3>Open findings" + (f.total > f.findings.length ? " (first " + num(f.findings.length) + " of " + num(f.total) + ")" : "") + "</h3>" + rows;
+  }
+  async function agentAct(b) {
+    const id = b.dataset.id, kind = b.dataset.ls3agent, post = (path, body) => fetch(path, { method:"POST", headers:{ "Content-Type":"application/json", Accept:"application/json" }, body:JSON.stringify(body) }).then(async r => { const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error || "HTTP " + r.status); return j; });
+    if (kind === "approve" && !window.confirm("Run this action now? It runs as you, through the same route as doing it by hand.")) return;
+    b.disabled = true;
+    try {
+      if (kind === "run") await post("/api/v4/run", { agent:id });
+      else if (kind === "approve" || kind === "reject") await post("/api/v4/proposals/" + encodeURIComponent(id), { decision:kind });
+      else if (kind === "dismiss") await post("/api/v4/findings/" + encodeURIComponent(id), { status:"dismissed" });
+      loadOps();
+    } catch (err) { b.disabled = false; window.alert(err.message); }
   }
   function openOps(tab) { const d = shell(); ops.tab = tab || "exceptions"; ops.kind = ""; if (!d.open) d.showModal(); loadOps(); }
 
@@ -173,6 +196,7 @@ export function opsClient() {
 export const OPS_SCRIPT = "(" + opsClient.toString() + ")();";
 
 export const OPS_CSS = [
+  ".ls3-prop{border:1px solid var(--border);border-radius:10px;padding:8px 10px;margin:0 0 8px;font-size:13.5px;display:flex;flex-direction:column;gap:6px}",
   ".ls3-rework{border:1px solid var(--amber);background:var(--amber-soft);border-radius:10px;padding:8px 10px;margin:0 0 10px;font-size:13.5px;display:flex;flex-direction:column;gap:4px}.ls3-rework[hidden]{display:none}",
   ".ls3-code{display:inline-block;background:var(--amber-soft);color:var(--amber);border-radius:999px;padding:1px 8px;font-size:12.5px;font-weight:600}",
   ".ls3-trail{border:1px solid var(--border);border-radius:10px;padding:6px 10px;margin:10px 0;font-size:13.5px}.ls3-trail summary{cursor:pointer;font-weight:600}",
