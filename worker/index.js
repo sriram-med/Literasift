@@ -17,9 +17,12 @@ import { OPS_SCRIPT, OPS_CSS } from "./modules/ops-client.js";
 import { boundedMemo, memoByArticle } from "./modules/memo.js";
 import { WORKBENCH_SCRIPT, WORKBENCH_CSS } from "./modules/workbench-client.js";
 import { P1_SCRIPT, P1_CSS } from "./modules/p1-client.js";
+import { P2_SCRIPT, P2_CSS, queuePage } from "./modules/p2-client.js";
 import { tokensCss } from "./modules/design-tokens.js";
 import * as CO from "./modules/closeout.js";
 import * as P1 from "./modules/p1.js";
+import * as P2 from "./modules/p2.js";
+import * as OPS from "./modules/ops.js";
 const { liveVersions } = CO;
 const CLINICAL_VERSION = 3;
 const indKey = (drugs, indication) => [...drugs].map(d => String(d).toLowerCase()).sort().join("+") + "#" + String(indication || "").toLowerCase().trim();
@@ -6378,6 +6381,81 @@ function pendingFor(state) {
   return m;
 }
 const NOTE_WORDS = { screen:["article", "to screen"], returned:["article", "sent back to you by QC"], qc:["article", "waiting for your QC"], medical:["article", "waiting for medical review"], case_screening:["case", "to complete"], case_returned:["case", "returned by QC"], case_qc:["case", "waiting for your QC"], case_medical_review:["case", "waiting for medical review"] };
+// ---- P2 (pilot): operational readiness. Which pull, evidence, review or delivery step is blocked, and who owns it. Read-only; built from the
+// stored records (missed windows, pull jobs, review exceptions, full-text retries, rejected hand-offs, open coverage exceptions). An empty owner
+// means a manager must act (nobody holds it).
+function opsBlockers(state, viewer, { now = Date.now() } = {}) {
+  const manager = viewer?.role === "manager", email = viewer?.email || "", out = [], today = day();
+  const cname = id => (state.clients || []).find(c => c.id === id)?.name || "No client";
+  const ageOf = iso => { const t = Date.parse(iso || ""); return Number.isFinite(t) ? Math.max(0, Math.floor((now - t) / 864e5)) : 0; };
+  const add = b => { if (manager || b.owner === email) out.push({ ownerName:(state.profiles || []).find(p => p.email === b.owner)?.name || "", ...b }); };
+  // Pull: days of a molecule's ledger that failed, were cut short or never ran, up to the day pulls are due; and pull jobs that failed in the last week.
+  const through = pullThrough(state);
+  for (const w of state.watches || []) {
+    if (!w.molecule || w.auto === false) continue;
+    let miss = []; try { miss = missedWindows(state, w, through, fieldFor(state, w)).filter(m => ["failed", "partial", "missing"].includes(m.state)); } catch { miss = []; }
+    if (!miss.length) continue;
+    const days = miss.reduce((n, m) => n + (m.days || 1), 0), first = miss[0], failed = miss.find(m => m.state !== "missing");
+    add({ id:"pull:" + watchKey(w), step:"pull", kind:failed ? "pull_failed" : "pull_missing", label:(failed ? "Pull failed" : "Days not pulled") + ": " + days + " day" + (days === 1 ? "" : "s") + " from " + first.from,
+      detail:failed?.error ? String(failed.error).slice(0, 200) : "", owner:w.owner || "", client:cname(w.client), molecule:w.molecule, since:first.from, ageDays:ageOf(first.from), open:{ tab:"Watchlists" } });
+  }
+  for (const j of state.pullJobs || []) if (j.state === "failed" && now - Date.parse(j.finishedAt || j.startedAt || 0) < 7 * 864e5)
+    add({ id:"job:" + j.id, step:"pull", kind:"job_failed", label:"Pull job failed", detail:String(j.error || "").slice(0, 200), owner:j.by || "", client:"", molecule:"", since:j.startedAt || "", ageDays:ageOf(j.startedAt), open:{ tab:"Background tasks" } });
+  // Review and evidence: the 3.0 exception rules, one row per item, with the item's own owner.
+  const visible = (state.assignments || []).filter(a => !a.archived && mayAccess(state, viewer, a));
+  for (const r of OPS.exceptionsOf(state, visible, { now }).items) {
+    const step = r.kinds.includes("full_text_waiting") ? "evidence" : "review";
+    add({ id:"item:" + r.id, step, kind:r.kinds[0], label:r.kinds.map(k => (OPS.EXCEPTION_KINDS.find(x => x[0] === k) || [k, k])[1]).join(" · "), detail:r.title, owner:r.owner || "", client:r.client, molecule:"", since:r.since || "", ageDays:r.ageDays, open:{ tab:"My Queue", item:r.id } });
+  }
+  for (const a of visible) { const art = state.articles?.[a.pmid]; if (art?.fullTextStatus !== "Retry needed") continue;
+    add({ id:"ft:" + a.id, step:"evidence", kind:"full_text_retry", label:"Full text could not be fetched", detail:String(art.title || "").slice(0, 200), owner:a.reviewer || "", client:a.portfolio || "", molecule:(a.molecules || [])[0] || "", since:art.fullTextAt || "", ageDays:ageOf(art.fullTextAt), open:{ tab:"My Queue", item:a.id } }); }
+  // Delivery: a hand-off the recipient rejected and nobody corrected; coverage exceptions that block a client pack.
+  for (const c of state.cases || []) { if (caseClosed(c) || !caseVisible(state, viewer, c)) continue; const last = (c.handoffs || []).slice(-1)[0];
+    if (last?.rejection && !last.correctedBy) add({ id:"handoff:" + c.id, step:"delivery", kind:"handoff_rejected", label:"Delivery rejected by the recipient", detail:c.number || "", owner:c.assignee || "", client:c.portfolio || "", molecule:c.molecule || "", since:last.at || "", ageDays:ageOf(last.at), open:{ tab:"Synchrony" } }); }
+  for (const e of state.coverageExceptions || []) { if (!["open", "retrying"].includes(e.status)) continue;
+    add({ id:"cov:" + e.id, step:"delivery", kind:"coverage_exception", label:"Coverage exception blocks the client pack", detail:(e.molecule || "") + " " + (e.from || "") + " to " + (e.to || ""), owner:e.owner || "", client:cname(e.client), molecule:e.molecule || "", since:e.createdAt || "", ageDays:ageOf(e.createdAt), open:{ tab:"Closeout" } }); }
+  const rank = { pull:0, evidence:1, review:2, delivery:3 };
+  out.sort((x, y) => rank[x.step] - rank[y.step] || y.ageDays - x.ageDays || (x.id < y.id ? -1 : 1));
+  return out;
+}
+// The checks of a restore rehearsal (P2), run against a restored copy: the state reads, every evidence file matches its recorded SHA-256, every
+// active signature still matches the signed content, every issued client pack matches its hash, and every unfinished pull job carries what it
+// needs to be resumed. `bucket` is the restored store; nothing is written.
+async function restoreChecks(bucket) {
+  const checks = [], add = (label, ok, detail, failures = []) => checks.push({ label, ok, detail, ...(failures.length ? { failures:failures.slice(0, 20) } : {}) });
+  const o = await bucket.get(KEY); if (!o) { add("State document", false, "The restored copy has no state document."); return { ok:false, checks }; }
+  let state; try { state = migrateToClients(JSON.parse(await o.text())); } catch (e) { add("State document", false, "Does not read: " + e.message); return { ok:false, checks }; }
+  add("State document", true, (state.assignments || []).length + " queue items, " + Object.keys(state.articles || {}).length + " articles, " + (state.cases || []).length + " cases, " + (state.issuedPacks || []).length + " issued packs");
+  const hashOf = async obj => sha256Hex(await obj.arrayBuffer());
+  let files = 0, unhashed = 0; const bad = [];
+  for (const a of Object.values(state.articles || {})) {
+    for (const [kind, rec] of Object.entries(a.evidence || {})) { if (!rec || typeof rec !== "object" || !rec.key) continue; if (!rec.sha256) { unhashed++; continue; }
+      files++; const obj = await bucket.get(rec.key); if (!obj) { bad.push(a.id + " " + kind + ": missing"); continue; } if (await hashOf(obj) !== rec.sha256) bad.push(a.id + " " + kind + ": hash differs"); }
+  }
+  add("Evidence files", !bad.length, (bad.length ? bad.length + " of " : "") + files + " files " + (bad.length ? "missing or changed" : "match their SHA-256") + (unhashed ? "; " + unhashed + " recorded without a hash (not checkable)" : ""), bad);
+  const sigBad = []; let signed = 0;
+  for (const a of state.assignments || []) if (activeSignature(a)) { signed++; if (await signatureIntact("screening", a, state.articles?.[a.pmid]) === false) sigBad.push("Queue item " + a.id); }
+  for (const c of state.cases || []) if (activeSignature(c)) { signed++; if (await signatureIntact("case", c, state.articles?.[c.pmid]) === false) sigBad.push("Case " + (c.number || c.id)); }
+  add("Signed records", !sigBad.length, sigBad.length ? sigBad.length + " of " + signed + " signed records no longer match what was signed" : signed + " signed record" + (signed === 1 ? "" : "s") + " match what was signed", sigBad);
+  const packBad = []; for (const p of state.issuedPacks || []) { const obj = await bucket.get("issued-packs/" + p.id + ".zip"); if (!obj) packBad.push(p.id + ": missing"); else if (p.sha256 && await hashOf(obj) !== p.sha256) packBad.push(p.id + ": hash differs"); }
+  add("Issued client packs", !packBad.length, packBad.length ? packBad.length + " of " + (state.issuedPacks || []).length + " issued packs are missing or changed" : (state.issuedPacks || []).length + " issued packs match their hash", packBad);
+  const open = (state.pullJobs || []).filter(j => ["running", "resuming", "queued"].includes(j.state)), notResumable = open.filter(j => !j.route || !j.by || typeof j.body !== "object").map(j => j.id);
+  add("Unfinished jobs", !notResumable.length, open.length + " unfinished pull job" + (open.length === 1 ? "" : "s") + "; each would be picked up again by the scheduler", notResumable);
+  return { ok:checks.every(c => c.ok), checks };
+}
+// Opt-in alerts for blocked steps (ops_readiness). Only steps a manager approved; only people who opted in; once per set of blockers; the words carry
+// counts only. Blockers nobody holds go to each manager who opted in.
+async function opsAlertsTick(env) {
+  const { state } = await load(env); if (!flagOn(state, "ops_readiness")) return 0;
+  const approved = state.settings?.opsAlerts?.approved || [], prefs = state.opsAlertPrefs || {};
+  if (!approved.length || !Object.values(prefs).some(x => (x || []).length)) return 0;
+  const managers = (state.profiles || []).filter(p => p.active && p.role === "manager"), all = [];
+  for (const m of managers) for (const b of opsBlockers(state, m)) all.push(b.owner ? b : { ...b, owner:m.email });
+  const seen = new Set(), list = all.filter(b => { const k = b.owner + "|" + b.id; if (seen.has(k)) return false; seen.add(k); return true; });
+  const due = P2.alertsDue(list, { approved, prefs, sent:state.opsAlertSent || {} }); if (!due.length) return 0;
+  await write(env, d => { d.opsAlertSent ||= {}; for (const a of due) { pushNote(d, a.owner, { kind:"ops", key:a.key, title:a.title, text:a.text, tab:"Operations" }); d.opsAlertSent[a.owner + "|" + a.step] = a.key; } });
+  return due.length;
+}
 async function notifyTick(env) {
   const { state } = await load(env), ledger = state.notifyLedger || {}, pending = pendingFor(state), next = {}, fresh = [];
   for (const p of state.profiles.filter(x => x.active)) { const list = pending.get(p.email) || []; next[p.email] = list.map(x => x.key); const known = ledger[p.email]; if (!known) continue; const seen = new Set(known), nw = list.filter(x => !seen.has(x.key)); if (nw.length) fresh.push({ to:p.email, nw }); }
@@ -8360,6 +8438,41 @@ async function api(request, env, path) {
   }
   return response;
 }
+// The Insights items of one viewer: articles (queue items the viewer may open) or cases (cases the viewer may see), each with its drugs,
+// events, timing and routes. Shared by Insights, the P2 fast queue and the P2 signal register, so all three count the same authorized items.
+function insightItems(state, viewer, source) {
+  const today = day(), myPf = myPortfolios(state, viewer), cname = id => (state.clients || []).find(c => c.id === id)?.name || "No client";
+  const clientOfPf = (pf, mol) => (state.watches.find(w => w.portfolio === pf && (!mol || w.molecule === mol)) || state.watches.find(w => w.portfolio === pf))?.client || "";
+  const low = x => String(x || "").trim().toLowerCase();
+  const items = [];
+  if (source === "cases") {
+    for (const c of (state.cases || []).filter(x => !x.archived && caseVisible(state, viewer, x))) {
+      const d = normalizeCase(c.data), cl = caseClinical(d), sus = cl.combination.products.filter(p => p.role !== "concomitant");
+      const clientId = clientOfPf(c.portfolio, c.molecule), pairs = cl.combination.pairs.map(p => p.map(low).sort());
+      const interacting = cl.combination.products.filter(p => p.role === "interacting").map(p => low(p.name));
+      items.push({ kind:"case", id:c.id, pmid:c.pmid || "", number:c.number || "", title:state.articles[c.pmid]?.title || c.number || "", clientId, clientName:cname(clientId), molecule:c.molecule || "",
+        status:c.status || "", overdue:Boolean(c.dueAt && c.dueAt < today && !["Sent to PV Nexus", "Closed: not a valid ICSR"].includes(c.status)),
+        routes:[...new Map(sus.flatMap(p => p.routes).map(r => [r.code, r])).values()], temporal:{ category:cl.summary.category, categoryLabel:TEMPORAL_CATEGORIES[cl.summary.category], latencyDays:cl.summary.latencyDays, bucket:ttoBucket(cl.summary.latencyDays) },
+        combination:{ kind:cl.combination.kind }, drugs:[...new Set(sus.map(p => low(p.name)))], events:[...new Set(d.events.map(e => low(v(e.pt) || v(e.verbatim))).filter(Boolean))],
+        pairs, interactingPairs:pairs.filter(p => p.some(n => interacting.includes(n))).map(p => p.join(" + ")),
+        indication:{ text:(cl.indications.find(x => x.role !== "concomitant" && x.indication) || {}).indication || "", status:cl.indications.some(x => x.role !== "concomitant" && x.indication) ? (c.indicationCheck?.status || "unchecked") : "none" } });
+    }
+  } else {
+    for (const a of state.assignments.filter(x => !x.archived && mayAccess(state, viewer, x))) {
+      const art = state.articles[a.pmid]; if (!art) continue;
+      const cl = art.clinicalV === CLINICAL_VERSION && art.clinical ? art.clinical : art.caseFacts ? articleClinical(art, a.molecules || [], art.caseFacts) : null;
+      const mols = (a.molecules || []).map(low), co = (cl?.combination.concomitants || []).map(low), clientId = a.client || clientOfPf(a.portfolio, a.molecules?.[0]);
+      items.push({ kind:"article", id:a.id, pmid:a.pmid, number:"", title:art.title || "PMID " + a.pmid, clientId, clientName:cname(clientId), molecule:a.molecules?.[0] || "",
+        status:a.status || "", overdue:Boolean(a.dueAt && a.dueAt < today && !["Complete", "Full text needed"].includes(a.status)),
+        routes:cl?.routes || [], temporal:cl ? cl.temporal : { category:"unknown", categoryLabel:TEMPORAL_CATEGORIES.unknown, latencyDays:null, bucket:"unknown" },
+        // The article's own indication is not an adverse event, even where the event scanner tagged the term.
+        combination:{ kind:cl?.combination.kind || "Single drug" }, drugs:mols, events:[...new Set((art.events || []).map(e => low(e.term)).filter(t => { const ind = low(art.indicationCheck?.indication || cl?.indication?.text); return t && !(ind && (" " + ind + " ").includes(" " + t + " ")); }))],
+        pairs:mols.flatMap(m => co.map(x => [m, x].sort())), interactingPairs:[],
+        indication:{ text:art.indicationCheck?.indication || cl?.indication?.text || "", status:art.indicationCheck?.status || (cl?.indication ? "unchecked" : "none") } });
+    }
+  }
+  return items;
+}
 async function apiCore(request, env, path) {
   const email = request.headers.get("oai-authenticated-user-email")?.toLowerCase();
   const service = env.RUN_TOKEN && request.headers.get("Authorization") === "Bearer " + env.RUN_TOKEN;
@@ -8370,7 +8483,7 @@ async function apiCore(request, env, path) {
     const object = typeof env.BUCKET.head === "function" ? await env.BUCKET.head(KEY) : await env.BUCKET.get(KEY);
     return new Response(JSON.stringify({ etag:object?.etag || "" }), { headers:{ "Content-Type":"application/json", "Cache-Control":"no-store" } });
   }
-  const { state } = await load(env);
+  const { object:stateObject, state } = await load(env);
   // The owner initializes the first profile while the Site is owner-private.
   if (email && state.profiles.length === 0) {
     await write(env, data => {
@@ -8399,6 +8512,32 @@ async function apiCore(request, env, path) {
       profiles:manager ? state.profiles : [viewer], people:state.profiles.filter(p => p.active).map(p => ({ email:p.email, name:p.name, role:p.role, active:true })), clientAdmin:manager || viewer.canManageClients === true, watches:manager ? state.watches : (viewer.canManageClients === true ? state.watches : state.watches.filter(w => myPf.includes(w.portfolio))).map(w => ({ portfolio:w.portfolio, molecule:w.molecule || "", client:w.client || "" })),
       runs:manager ? state.runs : [], assignments,
       articles:Object.fromEntries((manager ? Object.entries(state.articles || {}) : [...assignments.map(a => a.pmid), ...visibleCases.map(c => c.pmid)].map(pmid => [pmid, state.articles[pmid]])).filter(([, x]) => x).map(([k, x]) => [k, slimArticle(x)])) });
+  }
+  // ---- P2 (pilot): fast queue reads. One authorized filter feeds the page of rows, the totals and the charts; filters come from the address, so a
+  // link opens the same view. Answers carry an ETag (state version + viewer + filter), so an unchanged view costs a 304 and no body. ----
+  if (request.method === "GET" && ["/api/p2/shell", "/api/p2/queue", "/api/p2/queue-stats"].includes(path) && viewer) {
+    if (!flagOn(state, "fast_queue")) return json({ error:"Switch on the pilot flag fast_queue in Settings first." }, 409);
+    const url = new URL(request.url), f = P2.parseQueueQuery(url.searchParams), tag = stateObject?.etag || "";
+    const etag = '"' + (await sha256Hex([tag, email, path, P2.queueQueryString(f)].join("|"))).slice(0, 32) + '"';
+    if (tag && request.headers.get("If-None-Match") === etag) return new Response(null, { status:304, headers:{ ETag:etag, "Cache-Control":"private, no-cache" } });
+    const reply = obj => new Response(JSON.stringify(obj), { headers:{ "Content-Type":"application/json", "Cache-Control":"private, no-cache", ...(tag ? { ETag:etag } : {}) } });
+    const today = day(), cname = new Map((state.clients || []).map(c => [c.id, c.name])), clientName = id => cname.get(id) || "No client";
+    const pname = new Map((state.profiles || []).map(p => [p.email, p.name || p.email])), personName = e => pname.get(e) || e;
+    const index = P2.queueIndex(state, tag, { clientOf:a => clientIdFor(state, a) });
+    const accessMemo = new Map(), may = a => { if (manager) return true; const k = a.id; if (!accessMemo.has(k)) accessMemo.set(k, mayAccess(state, viewer, a)); return accessMemo.get(k); };
+    if (path === "/api/p2/shell") {
+      // What the light page needs to draw itself: who is signed in, the flags, the clients and people the filters offer. No articles.
+      const mine = new Set(); for (const x of index.byId.values()) if (x.client && may(x.a)) mine.add(x.client);
+      const mols = new Set(); for (const x of index.byId.values()) if (may(x.a)) for (const m of x.mols) mols.add(m);
+      return reply({ viewer:{ email, name:viewer.name || email, role:viewer.role }, version:tag ? tag.slice(0, 16) : "",
+        flags:Object.fromEntries(flagList(state).map(x => [x.id, x.on])), stages:P2.QUEUE_STAGES, dispositions:P2.DISPOSITIONS, due:P2.DUE,
+        clients:(state.clients || []).filter(c => manager || mine.has(c.id)).map(c => ({ id:c.id, name:c.name })),
+        molecules:[...mols].sort().slice(0, 500), people:manager ? (state.profiles || []).filter(p => p.active).map(p => ({ email:p.email, name:p.name || p.email })) : [],
+        unread:(state.notifications || []).filter(n => n.to === email && !n.read).length });
+    }
+    const items = P2.queueItems(index, f, { may, me:email, today });
+    if (path === "/api/p2/queue-stats") return reply({ filter:f, ...P2.queueStats(items, { clientName, today }) });
+    return reply({ filter:f, total:items.length, offset:f.offset, limit:f.limit, rows:items.slice(f.offset, f.offset + f.limit).map(x => P2.queueRow(x, { clientName, personName, today })) });
   }
   if (request.method === "GET" && (path.startsWith("/api/full-text/") || path.startsWith("/api/screenshot/") || path.startsWith("/api/citation-xml/"))) {
     const id = path.split("/").pop();
@@ -8881,6 +9020,134 @@ async function apiCore(request, env, path) {
     if (adopted.some(a => a.ok && !a.unchanged)) await audit(env, { by:email, action:"alert_email.adopt", target:(state.clients.find(c => c.id === clientId) || {}).name, detail:{ searches:adopted.filter(a => a.ok && !a.unchanged).length, from:"upload" } });
     await audit(env, { by:email, action:"alert_email.compare", target:(state.clients.find(c => c.id === clientId) || {}).name, detail:{ files:files.length, matched:saved.length, missing:out.reduce((n, r) => n + (r.missing || []).length, 0) } });
     return json({ client:(state.clients.find(c => c.id === clientId) || {}).name, results:out });
+  }
+  // ---- P2 (pilot): signal review register, RMP safety concerns, operational readiness and the restore rehearsal. Each behind its flag (off by default). ----
+  if (["/api/signal-review", "/api/rmp-concerns", "/api/ops-blockers", "/api/ops-alerts", "/api/restore-rehearsal"].includes(path) && viewer) {
+    const mustFlag = { "/api/signal-review":"signal_register", "/api/rmp-concerns":"signal_register" }[path] || "ops_readiness";
+    if (!flagOn(state, mustFlag)) return json({ error:"Switch on the pilot flag " + mustFlag + " in Settings first." }, 409);
+    const at = new Date().toISOString(), people = e => (state.profiles || []).find(p => p.email === e)?.name || e;
+    const clientById = id => (state.clients || []).find(c => c.id === id);
+    // The register belongs to medical review: managers, and medical reviewers of the client.
+    const medicalFor = clientId => { const c = clientById(clientId); return Boolean(c) && (manager || ["medical_reviewer", "manager"].some(r => rolesIn(state, email, c.name).has(r))); };
+    if (path === "/api/signal-review") {
+      const action = String(body.action || "list"), all = state.signalReviews || [];
+      const view = sg => ({ ...sg, clientName:clientById(sg.client)?.name || "", ownerName:people(sg.owner), createdByName:people(sg.createdBy),
+        decision:sg.decision ? { ...sg.decision, byName:people(sg.decision.by) } : null, followUps:(sg.followUps || []).map(f => ({ ...f, ownerName:people(f.owner) })),
+        rmp:sg.rmpConcern ? (state.rmpConcerns || []).find(r => r.id === sg.rmpConcern) || null : null, mayEdit:medicalFor(sg.client) });
+      if (action === "list") {
+        const st = String(body.status || ""), rows = all.filter(sg => medicalFor(sg.client) && (!st || sg.status === st));
+        return json({ items:rows.map(view).reverse(), states:P2.SIGNAL_STATES, decisions:P2.SIGNAL_DECISIONS, sides:P2.EVIDENCE_SIDES, note:P2.CONTEXT_NOTE,
+          clients:(state.clients || []).filter(c => medicalFor(c.id)).map(c => ({ id:c.id, name:c.name })),
+          people:(state.profiles || []).filter(p => p.active && (p.role === "manager" || (state.memberships || []).some(m => m.email === p.email && m.role === "medical_reviewer"))).map(p => ({ email:p.email, name:p.name || p.email })),
+          concerns:(state.rmpConcerns || []).filter(r => r.status === "approved" && medicalFor(r.client)) });
+      }
+      if (action === "promote") {
+        const client = String(body.client || ""), drug = String(body.drug || "").trim().toLowerCase().slice(0, 120), event = String(body.event || "").trim().toLowerCase().slice(0, 160);
+        if (!clientById(client)) return json({ error:"Choose the client this observation belongs to." }, 400);
+        if (!drug || !event) return json({ error:"Choose a drug and an event." }, 400);
+        if (!medicalFor(client)) return json({ error:"Only a medical reviewer of this client or a manager can open a signal review." }, 403);
+        const key = P2.signalKey(client, drug, event), open = all.find(sg => sg.key === key && sg.status !== "closed");
+        if (open) return json({ ok:true, existing:true, id:open.id, item:view(open) });
+        // References: the articles and cases of this client that the reviewer may see and that carry both the drug and the event.
+        const refs = P2.dedupeRefs(["articles", "cases"].flatMap(src => insightItems(state, viewer, src)).filter(it => it.clientId === client && it.drugs.includes(drug) && it.events.includes(event))
+          .map(it => ({ kind:it.kind, id:it.kind === "case" ? it.id : it.pmid, pmid:it.pmid, number:it.number, title:it.title })));
+        const id = "SIG-" + crypto.randomUUID().slice(0, 8).toUpperCase();
+        const rec = { id, key, client, drug, event, status:"open", createdBy:email, createdAt:at, owner:email, dueAt:addDays(day(), 30), refs, context:P2.signalContext(refs),
+          evidence:[], alternatives:[], rmpConcern:null, decision:null, followUps:[], history:[{ at, by:email, action:"promoted", note:refs.length + " reference" + (refs.length === 1 ? "" : "s") }] };
+        await write(env, d => { (d.signalReviews ||= []).push(rec); });
+        await audit(env, { by:email, action:"signal.promote", target:id, detail:{ client, drug, event, refs:refs.length } });
+        return json({ ok:true, id, item:view(rec) });
+      }
+      const sg = all.find(x => x.id === String(body.id || ""));
+      if (!sg || !medicalFor(sg.client)) return json({ error:"Signal review not found." }, 404);
+      const done = sg.status === "closed";
+      let patch = null, note = "", problem = "";
+      if (done && action !== "get") problem = "This review is closed.";
+      else if (action === "get") return json({ item:view(sg) });
+      else if (action === "update") {
+        patch = {};
+        if (body.owner !== undefined) { const o = String(body.owner || "").toLowerCase(); const op = (state.profiles || []).find(p => p.email === o && p.active); if (!op || !(op.role === "manager" || ["medical_reviewer", "manager"].some(r => rolesIn(state, o, clientById(sg.client)?.name).has(r)))) problem = "Choose a medical reviewer of this client or a manager as owner."; else patch.owner = o; }
+        if (body.dueAt !== undefined) { if (!isDate(body.dueAt)) problem ||= "Give the due date as a date."; else patch.dueAt = body.dueAt; }
+        if (Array.isArray(body.alternatives)) patch.alternatives = body.alternatives.map(x => String(x || "").trim().slice(0, 300)).filter(x => x.length >= 3).slice(0, 12);
+        if (body.faers !== undefined) { const n = Number(body.faers?.count); if (body.faers && !(Number.isFinite(n) && n >= 0)) problem ||= "Give the FAERS count as a number."; else patch.context = P2.signalContext(sg.refs || [], body.faers || null); }
+        if (body.rmpConcern !== undefined) { const r = body.rmpConcern ? (state.rmpConcerns || []).find(x => x.id === body.rmpConcern) : null;
+          if (body.rmpConcern && (!r || r.status !== "approved" || r.client !== sg.client)) problem ||= "Map only to an approved RMP safety concern of the same client."; else patch.rmpConcern = r ? r.id : null; }
+        if (sg.status === "open") patch.status = "in_review";
+        note = Object.keys(patch).filter(k => k !== "status").join(", ") || "status";
+      } else if (action === "evidence") {
+        if (sg.decision) problem = "The review is decided; record new evidence as a follow-up.";
+        else { const ev = P2.cleanEvidence(body); if (ev.problems.length) problem = ev.problems.join(" ");
+          else if (ev.value.ref && !(sg.refs || []).some(r => r.id === ev.value.ref || r.pmid === ev.value.ref)) problem = "Cite one of this review's references (case or PMID).";
+          else { patch = { evidence:[...(sg.evidence || []), { ...ev.value, by:email, at }], ...(sg.status === "open" ? { status:"in_review" } : {}) }; note = ev.value.side + " evidence"; } }
+      } else if (action === "decide") {
+        const pr = P2.decideSignalProblems(sg, { decision:body.decision, rationale:body.rationale }); if (sg.decision) pr.unshift("Already decided.");
+        if (pr.length) problem = pr.join(" "); else { patch = { decision:{ value:body.decision, rationale:String(body.rationale).trim().slice(0, 4000), by:email, at }, status:"decided" }; note = body.decision; }
+      } else if (action === "followup") {
+        const text = String(body.text || "").trim().slice(0, 1000), o = String(body.owner || email).toLowerCase();
+        if (text.length < P2.MIN_TEXT) problem = "Describe the follow-up in at least " + P2.MIN_TEXT + " characters."; else if (body.dueAt && !isDate(body.dueAt)) problem = "Give the due date as a date.";
+        else if (!(state.profiles || []).some(p => p.email === o && p.active)) problem = "Choose an active team member.";
+        else { patch = { followUps:[...(sg.followUps || []), { id:"F" + ((sg.followUps || []).length + 1), text, owner:o, dueAt:body.dueAt || "", status:"open", by:email, at }] }; note = "follow-up added"; }
+      } else if (action === "followup-done") {
+        const f = (sg.followUps || []).find(x => x.id === body.fid), res = String(body.note || "").trim().slice(0, 1000);
+        if (!f || f.status === "done") problem = "Follow-up not found or already done."; else if (res.length < P2.MIN_TEXT) problem = "Record the outcome in at least " + P2.MIN_TEXT + " characters.";
+        else { patch = { followUps:sg.followUps.map(x => x.id === f.id ? { ...x, status:"done", outcome:res, doneBy:email, doneAt:at } : x) }; note = f.id + " done"; }
+      } else if (action === "close") {
+        if (!sg.decision) problem = "Decide before closing."; else if ((sg.followUps || []).some(f => f.status !== "done")) problem = "Finish the open follow-ups first.";
+        else { patch = { status:"closed", closedBy:email, closedAt:at }; note = "closed"; }
+      } else return json({ error:"Unknown action." }, 400);
+      if (problem) return json({ error:problem }, done ? 409 : 400);
+      await write(env, d => { const x = (d.signalReviews || []).find(y => y.id === sg.id); if (!x) return; Object.assign(x, patch); (x.history ||= []).push({ at, by:email, action, note }); });
+      await audit(env, { by:email, action:"signal." + action, target:sg.id, detail:note });
+      const fresh = ((await load(env)).state.signalReviews || []).find(x => x.id === sg.id);
+      return json({ ok:true, item:view(fresh) });
+    }
+    if (path === "/api/rmp-concerns") {
+      const action = String(body.action || "list"), list = state.rmpConcerns || [];
+      if (action === "list") return json({ items:list.filter(r => medicalFor(r.client)).map(r => ({ ...r, clientName:clientById(r.client)?.name || "", approvedByName:r.approvedBy ? people(r.approvedBy) : "" })), types:P2.RMP_TYPES });
+      if (!manager) return json({ error:"Only a manager can add or approve RMP safety concerns." }, 403);
+      if (action === "save") {
+        const client = String(body.client || ""), product = String(body.product || "").trim().toLowerCase().slice(0, 120), concern = String(body.concern || "").trim().slice(0, 300), type = P2.RMP_TYPES.some(([k]) => k === body.type) ? body.type : "";
+        if (!clientById(client) || !product || concern.length < 3 || !type) return json({ error:"Give the client, product, safety concern and its type." }, 400);
+        const rec = { id:"RMP-" + crypto.randomUUID().slice(0, 8).toUpperCase(), client, product, concern, type, source:String(body.source || "").trim().slice(0, 200), status:"draft", createdBy:email, createdAt:at };
+        await write(env, d => { (d.rmpConcerns ||= []).push(rec); }); await audit(env, { by:email, action:"rmp.save", target:rec.id, detail:{ client, product, concern, type } });
+        return json({ ok:true, item:rec });
+      }
+      if (action === "approve" || action === "retire") {
+        const r = list.find(x => x.id === body.id); if (!r) return json({ error:"Not found." }, 404);
+        await write(env, d => { const x = (d.rmpConcerns || []).find(y => y.id === r.id); if (x) Object.assign(x, action === "approve" ? { status:"approved", approvedBy:email, approvedAt:at, selfApproved:x.createdBy === email } : { status:"retired", retiredBy:email, retiredAt:at }); });
+        await audit(env, { by:email, action:"rmp." + action, target:r.id }); return json({ ok:true });
+      }
+      return json({ error:"Unknown action." }, 400);
+    }
+    if (path === "/api/ops-blockers") {
+      const rows = opsBlockers(state, viewer), step = P2.BLOCK_STEPS.some(([k]) => k === body.step) ? body.step : "";
+      const counts = Object.fromEntries(P2.BLOCK_STEPS.map(([k]) => [k, rows.filter(r => r.step === k).length]));
+      return json({ steps:P2.BLOCK_STEPS, counts, total:rows.length, unowned:rows.filter(r => !r.owner).length, items:rows.filter(r => !step || r.step === step).slice(0, 500) });
+    }
+    if (path === "/api/ops-alerts") {
+      const approved = state.settings?.opsAlerts?.approved || [];
+      if (body.approve !== undefined) {
+        if (!manager) return json({ error:"Only a manager approves which alerts are offered." }, 403);
+        const list = (Array.isArray(body.approve) ? body.approve : []).filter(x => P2.BLOCK_STEPS.some(([k]) => k === x));
+        await write(env, d => { d.settings ||= {}; d.settings.opsAlerts = { approved:list, by:email, at }; }); await audit(env, { by:email, action:"ops.alerts.approve", target:"alerts", detail:{ approved:list } });
+        return json({ ok:true, approved:list });
+      }
+      if (body.steps !== undefined) {
+        const mine = (Array.isArray(body.steps) ? body.steps : []).filter(x => approved.includes(x));
+        await write(env, d => { d.opsAlertPrefs ||= {}; d.opsAlertPrefs[email] = mine; }); await audit(env, { by:email, action:"ops.alerts.optin", target:email, detail:{ steps:mine } });
+        return json({ ok:true, steps:mine, approved });
+      }
+      return json({ steps:P2.BLOCK_STEPS, approved, mine:(state.opsAlertPrefs || {})[email] || [], manager, note:"Alerts say how many steps are blocked and where to look. They carry no article, client or patient details. Email follows your notification setting." });
+    }
+    if (path === "/api/restore-rehearsal") {
+      if (!manager) return json({ error:"Only a manager can see or run the restore rehearsal." }, 403);
+      if (body.run === true) {
+        if (typeof env.RESTORE_REHEARSAL !== "function") return json({ error:"The host does not offer a restore rehearsal here. Run: node server/store-admin.mjs rehearse-restore" }, 501);
+        const report = await env.RESTORE_REHEARSAL(); await audit(env, { by:email, action:"restore.rehearsal", target:report.backup || "", detail:{ ok:report.ok } }); return json(report);
+      }
+      const o = await env.BUCKET.get("system/restore-rehearsal.json").catch(() => null);
+      return json({ last:o ? JSON.parse(await o.text()) : null, available:typeof env.RESTORE_REHEARSAL === "function" });
+    }
   }
   // ---- P1 (pilot): independent adjudication, evidence impact, client policy and label history. Each route is behind its own flag (off by default). ----
   if (["/api/adjudication", "/api/evidence-impact", "/api/client-policy", "/api/label-history", "/api/rsi-approve", "/api/reference-resolve"].includes(path) && viewer) {
@@ -10724,42 +10991,16 @@ async function apiCore(request, env, path) {
     return json({ case:c.number, ...cl, checkNames, note:"From the fields recorded in the case. Timing supports or argues against a relationship; it is not a causality assessment. Confirm each item against the source." });
   }
   if (path === "/api/insights" && viewer) {
-    const today = day(), myPf = myPortfolios(state, viewer), cname = id => (state.clients || []).find(c => c.id === id)?.name || "No client";
-    const clientOfPf = (pf, mol) => (state.watches.find(w => w.portfolio === pf && (!mol || w.molecule === mol)) || state.watches.find(w => w.portfolio === pf))?.client || "";
-    const low = x => String(x || "").trim().toLowerCase();
-    const items = [];
-    if (body.source === "cases") {
-      for (const c of (state.cases || []).filter(x => !x.archived && caseVisible(state, viewer, x))) {
-        const d = normalizeCase(c.data), cl = caseClinical(d), sus = cl.combination.products.filter(p => p.role !== "concomitant");
-        const clientId = clientOfPf(c.portfolio, c.molecule), pairs = cl.combination.pairs.map(p => p.map(low).sort());
-        const interacting = cl.combination.products.filter(p => p.role === "interacting").map(p => low(p.name));
-        items.push({ kind:"case", id:c.id, pmid:c.pmid || "", number:c.number || "", title:state.articles[c.pmid]?.title || c.number || "", clientId, clientName:cname(clientId), molecule:c.molecule || "",
-          status:c.status || "", overdue:Boolean(c.dueAt && c.dueAt < today && !["Sent to PV Nexus", "Closed: not a valid ICSR"].includes(c.status)),
-          routes:[...new Map(sus.flatMap(p => p.routes).map(r => [r.code, r])).values()], temporal:{ category:cl.summary.category, categoryLabel:TEMPORAL_CATEGORIES[cl.summary.category], latencyDays:cl.summary.latencyDays, bucket:ttoBucket(cl.summary.latencyDays) },
-          combination:{ kind:cl.combination.kind }, drugs:[...new Set(sus.map(p => low(p.name)))], events:[...new Set(d.events.map(e => low(v(e.pt) || v(e.verbatim))).filter(Boolean))],
-          pairs, interactingPairs:pairs.filter(p => p.some(n => interacting.includes(n))).map(p => p.join(" + ")),
-          indication:{ text:(cl.indications.find(x => x.role !== "concomitant" && x.indication) || {}).indication || "", status:cl.indications.some(x => x.role !== "concomitant" && x.indication) ? (c.indicationCheck?.status || "unchecked") : "none" } });
-      }
-    } else {
-      for (const a of state.assignments.filter(x => !x.archived && mayAccess(state, viewer, x))) {
-        const art = state.articles[a.pmid]; if (!art) continue;
-        const cl = art.clinicalV === CLINICAL_VERSION && art.clinical ? art.clinical : art.caseFacts ? articleClinical(art, a.molecules || [], art.caseFacts) : null;
-        const mols = (a.molecules || []).map(low), co = (cl?.combination.concomitants || []).map(low), clientId = a.client || clientOfPf(a.portfolio, a.molecules?.[0]);
-        items.push({ kind:"article", id:a.id, pmid:a.pmid, number:"", title:art.title || "PMID " + a.pmid, clientId, clientName:cname(clientId), molecule:a.molecules?.[0] || "",
-          status:a.status || "", overdue:Boolean(a.dueAt && a.dueAt < today && !["Complete", "Full text needed"].includes(a.status)),
-          routes:cl?.routes || [], temporal:cl ? cl.temporal : { category:"unknown", categoryLabel:TEMPORAL_CATEGORIES.unknown, latencyDays:null, bucket:"unknown" },
-          // The article's own indication is not an adverse event, even where the event scanner tagged the term.
-          combination:{ kind:cl?.combination.kind || "Single drug" }, drugs:mols, events:[...new Set((art.events || []).map(e => low(e.term)).filter(t => { const ind = low(art.indicationCheck?.indication || cl?.indication?.text); return t && !(ind && (" " + ind + " ").includes(" " + t + " ")); }))],
-          pairs:mols.flatMap(m => co.map(x => [m, x].sort())), interactingPairs:[],
-          indication:{ text:art.indicationCheck?.indication || cl?.indication?.text || "", status:art.indicationCheck?.status || (cl?.indication ? "unchecked" : "none") } });
-      }
-    }
+    const myPf = myPortfolios(state, viewer), items = insightItems(state, viewer, body.source === "cases" ? "cases" : "articles");
     const f = Object.fromEntries(["client", "molecule", "route", "temporal", "tto", "combination", "status", "drug", "event", "pair", "label", "indication", "q"].map(k => [k, typeof body[k] === "string" ? body[k].slice(0, 200) : ""]));
     f.overdue = body.overdue === true;
     // A list elsewhere in the app (the queue, Screened) asks for the charts of exactly the items it shows, and for all matching ids back.
-    const only = Array.isArray(body.ids) ? new Set(body.ids.slice(0, 20000).map(String)) : null;
+    // P2: the fast queue sends its filter instead of thousands of ids; the server applies the same authorized queue filter (fast_queue flag).
+    const viaQueue = typeof body.queue === "string" && flagOn(state, "fast_queue") && body.source !== "cases"
+      ? new Set(P2.queueItems(P2.queueIndex(state, stateObject?.etag || "", { clientOf:a => clientIdFor(state, a) }), P2.parseQueueQuery(new URLSearchParams(body.queue.slice(0, 2000))), { may:a => mayAccess(state, viewer, a), me:email, today:day() }).map(x => x.a.id)) : null;
+    const only = viaQueue || (Array.isArray(body.ids) ? new Set(body.ids.slice(0, 20000).map(String)) : null);
     const scoped = only ? items.filter(it => only.has(it.id)) : items;
-    const out = insightsOf(scoped, f, { rows:only ? scoped.length : 300 });
+    const out = insightsOf(scoped, f, { rows:viaQueue ? 0 : only ? scoped.length : 300 });
     if (only && body.idsOnly) out.rows = out.rows.map(r => ({ id:r.id }));
     return json({ source:body.source === "cases" ? "cases" : "articles", filters:f, routeTerms:ROUTE_TERMS, ...out, myPortfolios:manager ? null : myPf.length });
   }
@@ -12229,7 +12470,7 @@ async function apiCore(request, env, path) {
     let missed = null;
     try { const fin = (await load(env)).state; if (env.MISSED_CHECK !== "off" && fin.settings?.missedCheck !== false && fin.missedCheck?.day !== day()) missed = await missedCheck(env, { limit:120 }); } catch { /* tried again on the next tick */ }
     let clocks = 0; try { if (env.CLOCK_CHECK !== "off") clocks = await clockEscalate(env); } catch { /* tried again on the next tick */ }
-    let notified = 0, emailed = 0; try { if (env.NOTIFY !== "off") { notified = await notifyTick(env); emailed = await emailNotifications(env); } } catch { /* tried again on the next tick */ }
+    let notified = 0, emailed = 0; try { if (env.NOTIFY !== "off") { notified = await notifyTick(env); notified += await opsAlertsTick(env).catch(() => 0); emailed = await emailNotifications(env); } } catch { /* tried again on the next tick */ }
     return json({ results, remaining, evidence, missed, clocks, notified, emailed, synchrony:{ ...synchrony, packages } });
   }
   // Clients are managed by managers, or by a user a manager has allowed to (Settings > User permissions).
@@ -13403,6 +13644,8 @@ const paths = {
   Closeout:'<path d="M4 4h16v16H4z"/><path d="M8 12l3 3 5-6"/>',
   "Review board":'<path d="M12 3v18"/><path d="M5 7h14"/><path d="M5 7l-3 7h6z"/><path d="M19 7l-3 7h6z"/>',
   "Labels & policy":'<path d="M4 4h10l6 6v10H4z"/><path d="M14 4v6h6"/><path d="M8 14h8M8 17h5"/>',
+  Signals:'<path d="M3 12h4l3-8 4 16 3-8h4"/>',
+  Operations:'<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/>',
   Library:'<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
   Account:'<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
   Team:'<circle cx="9" cy="8" r="4"/><path d="M2 21a7 7 0 0 1 14 0M17 4a4 4 0 0 1 0 8M22 21a7 7 0 0 0-4-6"/>',
@@ -13424,7 +13667,7 @@ const paths = {
   alert:'<path d="M12 9v4M12 17h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/>'
 };
 const ic = name => '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+paths[name]+'</svg>';
-const subtitles = {Insights:"Time to onset, temporal relationship, route of administration and product combinations across articles and cases. Click any bar or cell to filter the list.","This Week":"The week on one screen: what was pulled, screened, rejected and found, what waits for QC, what is overdue, per client and per team.",Allocation:"A fresh list every week. Set up teams (a DE and their QC), share the week between them in one step, or give a client to one team.",Screened:"Rejected and safety present articles by client, with the DE comment and the QC re-check. Download them as a Word file.",Dashboard:"Your workload by workflow: what is open, late and coming up, and for which clients and molecules.",Planner:"A calendar of what to screen, check or review, and when each is due. Dates run from the IRD.","My Desk":"Your work in three steps: data entry, QC, medical review. Each has its own list and its own actions.","Line Listing":"Every case in one table, built automatically from the cases and kept up to date. Download it any time.",Clients:"Add clients, assign molecules to them, and see each client's workload.",Discover:"Search PubMed, Europe PMC, Crossref and DOAJ together, with open-access links from Unpaywall.",Search:"Find any citation or case, with seriousness, listedness, tag and folder filters.",Archive:"Archived cases: restore, search and (managers) delete.",Admin:"People, allocation and routing for the whole team.",Overview:"Screening progress across clients.","My Queue":"Citations assigned to you.","All Assignments":"Every citation across the team.","Search & Pull":"Pull by client or by molecule from PubMed and PubMed Central, with or without dates.",Batches:"Imports and evidence processing.",Watchlists:"Molecules and PubMed queries that feed the screening queue.","Background tasks":"Every pull since each client\'s watchlist pull time: articles pulled, molecules done, pending and failed, and what is running now.",Team:"People, their roles and clients, availability and sign-in access.",Settings:"Integrations and open-access checks.",Account:"Your sign-in and password.",Library:"A folder per molecule, with a subfolder for each pull's date range.",Audit:"Who did what and when. Tamper-evident and read-only.","Review board":"Disputes between two reviewers, settled by a third. Both positions with their evidence; the decision, its rationale and who made it are kept on the record.","Labels & policy":"Reference documents by product, market, client and assessment type, each approved before use, and each client's policy for which reference applies.",Closeout:"Close a client week: which windows are certified as exact PMID sets, the exceptions still open, search changes waiting for approval, and the frozen client pack.",Synchrony:"The ICSR workbench: track, assign, code, sign and export case safety reports from LiteraSift articles."};
+const subtitles = {Insights:"Time to onset, temporal relationship, route of administration and product combinations across articles and cases. Click any bar or cell to filter the list.","This Week":"The week on one screen: what was pulled, screened, rejected and found, what waits for QC, what is overdue, per client and per team.",Allocation:"A fresh list every week. Set up teams (a DE and their QC), share the week between them in one step, or give a client to one team.",Screened:"Rejected and safety present articles by client, with the DE comment and the QC re-check. Download them as a Word file.",Dashboard:"Your workload by workflow: what is open, late and coming up, and for which clients and molecules.",Planner:"A calendar of what to screen, check or review, and when each is due. Dates run from the IRD.","My Desk":"Your work in three steps: data entry, QC, medical review. Each has its own list and its own actions.","Line Listing":"Every case in one table, built automatically from the cases and kept up to date. Download it any time.",Clients:"Add clients, assign molecules to them, and see each client's workload.",Discover:"Search PubMed, Europe PMC, Crossref and DOAJ together, with open-access links from Unpaywall.",Search:"Find any citation or case, with seriousness, listedness, tag and folder filters.",Archive:"Archived cases: restore, search and (managers) delete.",Admin:"People, allocation and routing for the whole team.",Overview:"Screening progress across clients.","My Queue":"Citations assigned to you.","All Assignments":"Every citation across the team.","Search & Pull":"Pull by client or by molecule from PubMed and PubMed Central, with or without dates.",Batches:"Imports and evidence processing.",Watchlists:"Molecules and PubMed queries that feed the screening queue.","Background tasks":"Every pull since each client\'s watchlist pull time: articles pulled, molecules done, pending and failed, and what is running now.",Team:"People, their roles and clients, availability and sign-in access.",Settings:"Integrations and open-access checks.",Account:"Your sign-in and password.",Library:"A folder per molecule, with a subfolder for each pull's date range.",Audit:"Who did what and when. Tamper-evident and read-only.","Review board":"Disputes between two reviewers, settled by a third. Both positions with their evidence; the decision, its rationale and who made it are kept on the record.",Signals:"Drug and event pairs under medical review: references, evidence for and against, alternative explanations, owner, due date, decision and follow-ups. Counts are context, not incidence.",Operations:"Which pull, evidence, review or delivery step is blocked and who owns it, your alert choices, and the latest restore rehearsal.","Labels & policy":"Reference documents by product, market, client and assessment type, each approved before use, and each client's policy for which reference applies.",Closeout:"Close a client week: which windows are certified as exact PMID sets, the exceptions still open, search changes waiting for approval, and the frozen client pack.",Synchrony:"The ICSR workbench: track, assign, code, sign and export case safety reports from LiteraSift articles."};
 async function exportPdf(pmids,title,subtitle){
   pmids=[...new Set(pmids)];
   if(!pmids.length)throw new Error("Nothing to export.");
@@ -17830,7 +18073,7 @@ function navStrip(navTabs,open){let el=$("tabstrip");const top=document.querySel
 function render() {
   const manager=data.viewer.role==="manager";
   if(!live.started){live.started=true;setTimeout(livePoll,1200);}else setTimeout(liveChip,0);
-  const tabs=(manager?["This Week","Dashboard","Insights","Planner","My Desk","Search & Pull","Library","My Queue","Screened","Allocation","All Assignments","Clients","Synchrony","Line Listing","Batches","Watchlists","Background tasks"].concat(flagOnC("coverage_certificate")||flagOnC("query_governance")||flagOnC("frozen_pack")?["Closeout"]:[]).concat(flagOnC("adjudication")?["Review board"]:[]).concat(flagOnC("client_policy")?["Labels & policy"]:[]).concat(["Team","Admin","Audit","Settings"]):["Dashboard","Insights","Planner","My Desk","Search & Pull","Library","My Queue","Screened","Synchrony","Line Listing","Watchlists","Background tasks"].concat(data.clientAdmin?["Clients"]:[]).concat(flagOnC("adjudication")?["Review board"]:[])).concat(["Search","Discover"]).concat(canMedical()||(data.viewerRoles||[]).includes("qc")?["Archive"]:[]).concat(data.config.accounts?["Account"]:[]);
+  const tabs=(manager?["This Week","Dashboard","Insights","Planner","My Desk","Search & Pull","Library","My Queue","Screened","Allocation","All Assignments","Clients","Synchrony","Line Listing","Batches","Watchlists","Background tasks"].concat(flagOnC("coverage_certificate")||flagOnC("query_governance")||flagOnC("frozen_pack")?["Closeout"]:[]).concat(flagOnC("adjudication")?["Review board"]:[]).concat(flagOnC("client_policy")?["Labels & policy"]:[]).concat(flagOnC("signal_register")?["Signals"]:[]).concat(flagOnC("ops_readiness")?["Operations"]:[]).concat(["Team","Admin","Audit","Settings"]):["Dashboard","Insights","Planner","My Desk","Search & Pull","Library","My Queue","Screened","Synchrony","Line Listing","Watchlists","Background tasks"].concat(data.clientAdmin?["Clients"]:[]).concat(flagOnC("adjudication")?["Review board"]:[]).concat(flagOnC("signal_register")&&canMedical()?["Signals"]:[]).concat(flagOnC("ops_readiness")?["Operations"]:[])).concat(["Search","Discover"]).concat(canMedical()||(data.viewerRoles||[]).includes("qc")?["Archive"]:[]).concat(data.config.accounts?["Account"]:[]);
   if(!navState.init){navState.init=true;const h=decodeURIComponent(location.hash.slice(1));if(h&&tabs.includes(h))tab=h;}
   if(!tabs.includes(tab))tab=tabs[0];
   if(navState.last!==tab){const url="#"+encodeURIComponent(tab);try{if(navState.last===undefined||navState.pop)history.replaceState({tab},"",url);else history.pushState({tab},"",url);}catch(e){}if(navState.last!==undefined&&!navState.pop)window.scrollTo(0,0);navState.pop=false;navState.last=tab;}
@@ -17838,7 +18081,7 @@ function render() {
   const items=data.assignments, mine=items.filter(a=>a.reviewer===data.viewer.email);
   const open=mine.filter(a=>a.status!=="Complete").length;
   $("identity").innerHTML="<b>"+esc(data.viewer.name)+"</b><small>"+esc(data.viewer.email)+" · "+esc(data.viewer.role)+"</small>";
-  const NAVG={"This Week":0,Dashboard:0,Insights:0,Planner:0,Allocation:0,"My Desk":1,"My Queue":1,Screened:1,Synchrony:1,"Line Listing":1,"All Assignments":1,"Review board":1,"Search & Pull":2,Search:2,Discover:2,Library:2,Batches:2,Watchlists:2,"Background tasks":2,Closeout:2,"Labels & policy":2,Archive:2,Clients:3,Team:3,Admin:3,Audit:3,Settings:3,Account:3}, NAVL=["Plan","Work","Sources","Team and settings"];curTabs=tabs;
+  const NAVG={"This Week":0,Dashboard:0,Insights:0,Planner:0,Allocation:0,"My Desk":1,"My Queue":1,Screened:1,Synchrony:1,"Line Listing":1,"All Assignments":1,"Review board":1,Signals:0,Operations:1,"Search & Pull":2,Search:2,Discover:2,Library:2,Batches:2,Watchlists:2,"Background tasks":2,Closeout:2,"Labels & policy":2,Archive:2,Clients:3,Team:3,Admin:3,Audit:3,Settings:3,Account:3}, NAVL=["Plan","Work","Sources","Team and settings"];curTabs=tabs;
   const navTabs=tabs.map((x,i)=>[x,i]).sort((a,b)=>(NAVG[a[0]]||0)-(NAVG[b[0]]||0)||a[1]-b[1]).map(x=>x[0]);
   let lastG=-1;
   $("nav").innerHTML=navTabs.map(x=>{const g=NAVG[x]||0,head=g!==lastG?'<div class="navlabel">'+NAVL[g]+'</div>':"";lastG=g;return head+'<button class="navbtn" title="'+x+'" data-tab="'+x+'" '+(x===tab?'aria-current="page"':'')+'>'+ic(x)+'<span class="nl">'+x+'</span>'+(x==="My Queue"&&open?'<span class="n">'+open+"</span>":"")+'</button>';}).join("");
@@ -17969,6 +18212,8 @@ function render() {
   if(tab==="Closeout") html='<div id="cobox"></div>';
   if(tab==="Review board") html='<div id="p1board"></div>';
   if(tab==="Labels & policy") html='<div id="p1labels"></div>';
+  if(tab==="Signals") html='<div id="p2signals"></div>';
+  if(tab==="Operations") html='<div id="p2ops"></div>';
   if(tab==="Watchlists"&&!manager) html='<div id="autobox"><div class="skel"></div></div>';
   else if(tab==="Watchlists") html='<div id="autobox"><div class="skel"></div></div><details class="wl-admin"><summary>Manage watchlists</summary>'+panel("Product dictionaries",'<div id="dictbox"></div><form class="grid" data-route="dictionary-save" style="margin-top:12px"><label>Client<input id="dictpf" name="portfolio" required list="pfopts"></label><label class="wide">Products, one per line: name | generics | brands | salts | aliases (names separated by commas)<textarea id="dicttext" name="productsText" rows="5" placeholder="aciclovir | acyclovir | Zovirax, Zovir | aciclovir sodium | ACV"></textarea></label><div><button class="btn">Save dictionary</button></div></form>',"A product listed here is searched under all its names. A name can belong to one product only. Saving a dictionary does not change a watchlist until you preview and apply a new query version.")+
     panel("Query versions",(data.watches.length?'<div class="grid" style="margin-bottom:10px"><label>Watchlist<select id="wsel">'+watchOptions+'</select></label><label>Effective from<input id="wefrom" type="date"></label><label class="wide">Note<input id="wnote" placeholder="Why the query changes"></label><div><button type="button" class="btn outline" id="wprevbtn" data-wpreview="1">Preview change from dictionary</button></div></div><div id="wprev"></div>':'<div class="empty">Save a watchlist first.</div>')+table(["Watchlist","Version","Effective from","By","Note"],data.watches.flatMap(w=>(w.versions||[{version:1,query:w.query,effectiveFrom:"initial",by:"",note:""}]).slice().reverse().slice(0,3).map(v=>[esc(w.portfolio+(w.molecule?" · "+w.molecule:"")),"v"+v.version,esc(v.effectiveFrom==="0000-00-00"?"start":v.effectiveFrom==="9999-12-31"?(v.status||"not effective"):v.effectiveFrom),esc(v.by||""),esc(v.note||"")])),"No versions yet."),"Versions apply prospectively. An import records the version and the exact query it ran with.")+
@@ -18069,6 +18314,7 @@ function render() {
   if(tab==="Insights"&&$("insbox"))insLoad();
   if(tab==="Closeout"&&$("cobox"))coLoad();
   if((tab==="Review board"||tab==="Labels & policy")&&window.lsp1)window.lsp1.mount(tab);
+  if(window.lsp2)window.lsp2.mount(tab);
   if(tab==="Admin"&&$("kbstatus"))loadKbStatus();
   if(tab==="Watchlists"&&$("dictbox"))loadDictionaries();
   if(tab==="My Desk"){loadDeskQueues();loadDeskDash();}
@@ -19019,14 +19265,17 @@ async function portalPage(request, env, path) {
 }
 // LiteraSift 3.0: the design tokens (--ls-*) and the 3.0 workspace script are added after the main page script. They are joined here, outside
 // the page template, so the script source needs no template escaping; a replacer function keeps "$" sequences in it literal.
-const appPage = html.replace("</script></html>", () => "</script><style>" + tokensCss(":root") + WORKBENCH_CSS + OPS_CSS + P1_CSS + "</style><script>" + WORKBENCH_SCRIPT + "</script><script>" + OPS_SCRIPT + "</script><script>" + P1_SCRIPT + "</script></html>");
+const appPage = html.replace("</script></html>", () => "</script><style>" + tokensCss(":root") + WORKBENCH_CSS + OPS_CSS + P1_CSS + P2_CSS + "</style><script>" + WORKBENCH_SCRIPT + "</script><script>" + OPS_SCRIPT + "</script><script>" + P1_SCRIPT + "</script><script>" + P2_SCRIPT + "</script></html>");
+// P2: the light queue page (fast_queue flag). It carries no data; the list comes from /api/p2/queue.
+const QUEUE_PAGE = queuePage(tokensCss(":root"));
 export default {
   sptk:{ verifiedPmidSet, independentPullSet, spTokens, spCheck, spFormat, spNormalize, spStats, spDiff, spTermRows, spOrParts, spPmids, spDateClause, spWindowPlan, spRequests, spCatalog, SP_TOOLS, SP_RULES },
-  pushNote, manualReview, buildPdf, logoLockup, FAVICON, parseDmeWorkbook, parseEuActions, euActionsFor, nextPaderPeriod, paderDue, suggestDecision, readAlertEmail, alertTermList, searchSpec, scheduleSlots, primaryMolecule, overlapCounts, pdfToText, buildFullTextEvidence, autoAdvance, addWorkingDays, workingDaysBetween, workItems, timelines, dashboardFor, deskQueues, assessmentMatrix, formatAgreement, jobsBoard, evidenceKind, deadlineBasis, istStamp, extractInvestigations, extractClinical, zipFiles, stageOf, eventSeriousness, redactPhi, phiLeaks, prrStats, naranjoScore, whoUmcCategory, mergeDiscovered, buildUnits, segmentPatients, rolesIn, mayAccess, buildNarrative, validateE2b, assessMinimumCriteria, duplicateSignals, diffCaseData, execute, libraryLayout, maskPii, parsePmidList, captureFromPreprint, captureFromWiley, captureFromElsevier, captureFromCore, captureFromRxiv, applyDetection, seriesSummary, robustHikes, ciomsPdf, fhirBundle, lineListing, e2bBatch, caseNarrativeText, normalizeCase, readXlsx, parseImeWorkbook, audit, verifyAuditChain, auditAnchor,
+  restoreChecks, opsAlertsTick, pushNote, manualReview, buildPdf, logoLockup, FAVICON, parseDmeWorkbook, parseEuActions, euActionsFor, nextPaderPeriod, paderDue, suggestDecision, readAlertEmail, alertTermList, searchSpec, scheduleSlots, primaryMolecule, overlapCounts, pdfToText, buildFullTextEvidence, autoAdvance, addWorkingDays, workingDaysBetween, workItems, timelines, dashboardFor, deskQueues, assessmentMatrix, formatAgreement, jobsBoard, evidenceKind, deadlineBasis, istStamp, extractInvestigations, extractClinical, zipFiles, stageOf, eventSeriousness, redactPhi, phiLeaks, prrStats, naranjoScore, whoUmcCategory, mergeDiscovered, buildUnits, segmentPatients, rolesIn, mayAccess, buildNarrative, validateE2b, assessMinimumCriteria, duplicateSignals, diffCaseData, execute, libraryLayout, maskPii, parsePmidList, captureFromPreprint, captureFromWiley, captureFromElsevier, captureFromCore, captureFromRxiv, applyDetection, seriesSummary, robustHikes, ciomsPdf, fhirBundle, lineListing, e2bBatch, caseNarrativeText, normalizeCase, readXlsx, parseImeWorkbook, audit, verifyAuditChain, auditAnchor,
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
     if (path === "/mcp" && request.method === "POST") return mcp(request,env);
     if (path.startsWith("/portal/") && (request.method === "GET" || request.method === "HEAD")) { try { return await portalPage(request, env, path); } catch (error) { return new Response("Unavailable", { status:500 }); } }
+    if (path === "/queue" && request.method === "GET") { try { const { state } = await load(env); if (flagOn(state, "fast_queue")) return new Response(QUEUE_PAGE, { headers:{ "Content-Type":"text/html; charset=utf-8", "Cache-Control":"private, no-cache" } }); } catch { /* the full app instead */ } }
     if (!path.startsWith("/api/")) return new Response(appPage, { headers: { "Content-Type":"text/html; charset=utf-8" } });
     // 3.0 RC: a change made by this request is reported back as "before after" version tags (X-LiteraSift-Write), so the page can tell
     // its own changes from other people's. Read from the stored object's metadata only; skipped where the bucket has no head().

@@ -28,6 +28,7 @@ const publicUrl = String(e.PUBLIC_URL || "").replace(/\/+$/, "");
 // The operational store is SQLite once `node server/store-admin.mjs migrate` has been run; before that the file store is used as before. Article files always stay in the file store.
 import { existsSync } from "node:fs";
 import { SqliteBucket } from "./sqlitestore.mjs";
+import { rehearseRestore } from "./restore-rehearsal.mjs";
 const useSqlite = existsSync(dataDir + "/state.db") && e.STORE !== "file";
 const bucket = useSqlite ? new SqliteBucket(dataDir + "/state.db", dataDir + "/objects") : new FileBucket(dataDir + "/objects");
 console.log("Operational store: " + (useSqlite ? "SQLite (transactional, versioned)" : "file store (run server/store-admin.mjs migrate to move to SQLite)"));
@@ -577,6 +578,8 @@ async function backupDaily() {
 // The Settings page can ask for a backup now, or for the newest backup to be tested again.
 env.BACKUP_NOW = async () => { await backupDaily(); return backupStatus(); };
 env.BACKUP_TEST = async () => { const st = await backupStatus(); const f = (st.files || [])[0]; if (!f) return backupStatus({ test: { at: new Date().toISOString(), ok: false, reason: "no backup yet" } }); return backupStatus({ test: { ...(await testBackup(dataDir + "/backups/" + f.name)), file: f.name } }); };
+// P2: restore the newest backup into an isolated temporary folder and check it (state, evidence hashes, signatures, issued packs, resumable jobs).
+env.RESTORE_REHEARSAL = async () => { const report = await rehearseRestore({ dataDir, worker }); await env.BUCKET.put("system/restore-rehearsal.json", JSON.stringify(report), { httpMetadata: { contentType: "application/json" } }); return report; };
 setTimeout(() => backupDaily().catch(err => console.error("Backup:", err.message)), 90000);
 setInterval(() => backupDaily().catch(err => console.error("Backup:", err.message)), 24 * 3600000);
 // Verify the whole audit chain every day and record the result, so tampering is noticed without anyone having to look.

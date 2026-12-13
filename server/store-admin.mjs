@@ -10,10 +10,12 @@
 //   diff <from> <to>        which top-level collections differ between two state versions
 //   compact-history         convert every remaining full-copy version to the compact format now (writes also do this a few at a time)
 //   expand-history          write every version back as a full copy (run before going back to a release older than E3)
+//   rehearse-restore [file] restore the newest backup (or the file) into an isolated temporary folder and check it; the live data is only read
 //   v3-check                read-only: does every record read cleanly through the 3.0 contract (counts, failures, workflow consistency)
 import { join } from "node:path";
 import { SqliteBucket, migrateFileStore, restoreBackup, exportToFileStore } from "./sqlitestore.mjs";
 import { v3Check } from "../worker/modules/v3-check.js";
+import { rehearseRestore } from "./restore-rehearsal.mjs";
 
 const dataDir = process.env.DATA_DIR || "/var/lib/literasift", dbPath = join(dataDir, "state.db"), filesDir = join(dataDir, "objects");
 const [command, arg] = process.argv.slice(2);
@@ -29,6 +31,7 @@ try {
   else if (command === "compact-history") { const s = new SqliteBucket(dbPath, filesDir); print(s.compactHistory()); s.close(); }
   else if (command === "expand-history") { const s = new SqliteBucket(dbPath, filesDir); print(s.expandHistory()); s.close(); }
   else if (command === "export-files") print(await exportToFileStore(dbPath, filesDir));
+  else if (command === "rehearse-restore") { const worker = (await import("../worker/index.js")).default; const r = await rehearseRestore({ dataDir, backupFile:arg || "", worker }); print(r); process.exitCode = r.ok ? 0 : 1; }
   else if (command === "v3-check") { const s = new SqliteBucket(dbPath, filesDir); const o = await s.get("bench.json"); s.close(); if (!o) throw new Error("No state document in " + dbPath); const r = v3Check(JSON.parse(await o.text())); print(r); process.exitCode = r.ok ? 0 : 1; }
   else { console.error("Unknown command. See the comment at the top of this file."); process.exit(2); }
 } catch (error) { console.error("Error: " + error.message); process.exit(1); }
