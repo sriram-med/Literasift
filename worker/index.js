@@ -16099,7 +16099,8 @@ function insHtml(){const d=ins.data,f=ins.f,opt=(k,list,cur)=>'<option value="">
 // Clinical dashboard beside a list (All Assignments, My Queue, Screened): the Insights charts for exactly the articles the list shows.
 // A click on a chart narrows the list to the articles that bar counts; the server returns their ids, so the count on a bar is the number of rows it leaves.
 const ld={q:{f:{},ids:null,d:null,seq:0,base:""},sc:{f:{},ids:null,d:null,seq:0,base:""}}, LD_ATTR={q:"qdf",sc:"scf"};
-const ldOpen=k=>{try{const v=localStorage.getItem("ls-ld-"+k);return v?v==="1":window.innerWidth>900;}catch(e){return true;}};
+// Panels above a list start collapsed so the articles are the first thing on screen; a panel the user opens stays open (v2 keys: the old ones were saved open by default).
+const ldOpen=k=>{try{return localStorage.getItem("ls-ld2-"+k)==="1";}catch(e){return false;}};
 const ldActive=k=>Object.values(ld[k].f).some(Boolean);
 const ldBaseIds=k=>k==="q"?applyFilter(shown,true).map(a=>a.id):(scState.allIds||[]);
 function ldSummary(k){const d=ld[k].d;if(!d||d.error)return "Route, timing, combinations, drug pairs, indications and the US label for the list below";
@@ -16123,8 +16124,8 @@ async function ldLoad(k){const s=ld[k],box=$("ldbox-"+k);if(!box)return;
   const b=$("ldbox-"+k);if(b)b.innerHTML=ldInner(k);const sm=$("ldsum-"+k);if(sm)sm.textContent=ldSummary(k);
   ldPaintList(k);}
 let ldTimer=0;const ldSoon=k=>{clearTimeout(ldTimer);ldTimer=setTimeout(()=>ldLoad(k),300);};
-document.addEventListener("toggle",e=>{const q=e.target;if(q&&q.dataset&&q.dataset.qsum){try{localStorage.setItem("ls-qsum",q.open?"1":"0");}catch(x){}}},true);
-document.addEventListener("toggle",e=>{const d=e.target;if(!d||!d.dataset||!d.dataset.ldk)return;try{localStorage.setItem("ls-ld-"+d.dataset.ldk,d.open?"1":"0");}catch(x){}if(d.open)ldLoad(d.dataset.ldk);},true);
+document.addEventListener("toggle",e=>{const q=e.target;if(q&&q.dataset&&q.dataset.qsum){try{localStorage.setItem("ls-qsum2",q.open?"1":"0");}catch(x){}}},true);
+document.addEventListener("toggle",e=>{const d=e.target;if(!d||!d.dataset||!d.dataset.ldk)return;try{localStorage.setItem("ls-ld2-"+d.dataset.ldk,d.open?"1":"0");}catch(x){}if(d.open)ldLoad(d.dataset.ldk);},true);
 document.addEventListener("click",e=>{const t=e.target.closest&&e.target.closest("[data-qdf],[data-qdf2],[data-scf],[data-scf2],[data-ldclear],[data-ldins]");if(!t)return;
   let k;
   if(t.dataset.ldins){e.preventDefault();k=t.dataset.ldins;tab="Insights";ins.source="articles";ins.f={...ld[k].f};ins.data=null;render();return;}
@@ -17029,7 +17030,7 @@ function queueView(items){
   const exp='<details class="menu"><summary class="btn outline">Export</summary><div class="menubox"><button data-pdf="queue" title="The filtered list as a PDF with a snapshot of each article">PDF with snapshots</button><button data-zip="queue" title="Stored full texts for the filtered list">Full texts (ZIP)</button><button data-cite="ris" data-scope="queue" title="EndNote, Zotero, Mendeley">Citations (RIS)</button><button data-retrieval="csv" title="Articles without stored full text, with DOI links">Retrieval list (CSV)</button><button data-retrieval="flag" title="Mark the listed articles without stored full text as Full text needed">Flag for manual retrieval</button></div></details>';
   const chip=filt.special?'<button type="button" class="badge blue" data-clearspecial="1" style="cursor:pointer" title="Clear this filter">'+esc({unassigned:"Unassigned",overdue:"Overdue",qcreturned:"QC returned",qcpending:"Waiting for QC",pendingevidence:"Evidence pending"}[filt.special]||filt.special)+' ×</button>':"";
   setTimeout(()=>ldLoad("q"),0);
-  const t1=todayStr(),nOpen=items.filter(isOpenItem).length,nLate=items.filter(a=>isOpenItem(a)&&a.dueAt&&a.dueAt<t1).length,sumOpen=(()=>{try{const v=localStorage.getItem("ls-qsum");return v?v==="1":window.innerWidth>900;}catch(e){return true;}})();
+  const t1=todayStr(),nOpen=items.filter(isOpenItem).length,nLate=items.filter(a=>isOpenItem(a)&&a.dueAt&&a.dueAt<t1).length,sumOpen=(()=>{try{return localStorage.getItem("ls-qsum2")==="1";}catch(e){return false;}})();
   return '<details class="qsum" data-qsum="1"'+(sumOpen?" open":"")+'><summary><b>Workload and clinical summary</b><span class="sub">'+items.length+' articles · '+nOpen+' open'+(nLate?' · <span style="color:var(--red);font-weight:600">'+nLate+' overdue</span>':"")+'</span></summary>'+queueStrip(items)+qClinStrip(items)+'</details>'+ldShell("q")+'<section class="qwrap"><div class="filters slim"><input data-filter="q" placeholder="Search title, PMID or molecule" value="'+esc(filt.q)+'" aria-label="Search">'+chip+sel("status","Status",[["","All"]].concat(["Pending","In review","Full text needed","Awaiting QC","QC returned","Complete"]))+clinSel+'<details class="menu"><summary class="btn outline">More filters</summary><div class="menubox wide2">'+more+'</div></details>'+exp+'</div><div class="qchips" role="group" aria-label="Quick filters">'+quick+'</div><div id="qtable">'+queueBody(applyFilter(items))+"</div></section>";
 }
 const Q_TTO=[["lt1","Under 1 day"],["1to7","1 to 7 days"],["8to30","8 to 30 days"],["31to90","31 to 90 days"],["91to365","91 to 365 days"],["gt365","Over 1 year"],["unknown","Not stated"]];
