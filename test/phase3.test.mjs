@@ -187,6 +187,8 @@ test("E2B(R3) XML is checked against the ICH schema when the validator is availa
 
 test("listedness is assessed against versioned reference safety information with the exact label passage and a reviewer decision", async () => {
   const t = await scenario(ACICLOVIR); await t.call(SCREENER, "/api/drafts-create", { id: "a1" }); const c = (await t.cases())[0];
+  // The legacy path, without client policy (P1). Under client_policy a new reference is a draft until approved: see test/p1.test.mjs.
+  { const s = await t.state(); s.settings = { ...(s.settings || {}), flags: { ...(s.settings?.flags || {}), client_policy: false } }; await t.BUCKET.put("bench.json", JSON.stringify(s)); }
   const RSI = "4.8 Undesirable effects\nNervous system disorders: headache, dizziness, confusion, hallucinations, somnolence, seizures, convulsions.\nRenal and urinary disorders: renal toxicity; increases in blood urea and creatinine; acute renal failure.\nHaemodialysis may be considered in severe overdose.\n" + "Further text. ".repeat(10);
   assert.equal((await t.call(MEDICAL, "/api/rsi-save", { product: "aciclovir", market: "India", version: "2025-03", text: RSI })).status, 403, "only managers load reference safety information");
   assert.equal((await t.call(MANAGER, "/api/rsi-save", { product: "aciclovir", version: "x", text: "too short" })).status, 400);

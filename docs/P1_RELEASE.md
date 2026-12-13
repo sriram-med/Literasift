@@ -105,3 +105,7 @@ Three pilot features from Brief 1, items 4 to 6. Each one sits behind its own fl
   - an adjudication UI inside the MR/QC case workspace (cases can be disputed through the API only);
   - focus on fields other than the disposition box.
 - **Unverified:** behaviour on real client data and real reference documents, which must not be used for testing.
+
+## Update: P1 flags on
+
+The three P1 flags (`adjudication`, `evidence_workspace`, `client_policy`) now default to **on**. Any value an administrator sets explicitly in Admin → Settings → Flags still wins, so each flag can still be turned off on its own. The legacy listedness test (`test/phase3.test.mjs`) pins `client_policy` off, because it covers the path without client policy. With `client_policy` on, a reference saved from now on is a draft until a manager approves it; references already saved count as approved.
