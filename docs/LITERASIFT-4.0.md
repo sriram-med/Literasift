@@ -57,3 +57,33 @@ Model gateway and provider routing, embeddings and semantic search, medical reas
 
 1. Turn off `intel_agents` in Settings. Nothing runs by itself after that.
 2. To remove the code, revert the merge commit of this pull request. The `intel/` objects in the bucket are ignored by 3.0 and can be left or deleted. No existing record was migrated or changed.
+
+## 4.0 Beta
+
+### What it adds
+
+| Audit item | What was built | Where |
+|---|---|---|
+| E31–36, E38–40 causality evidence | For every suspect or interacting product and event in a case, the evidence a reviewer weighs. That covers time to onset (from case dates, "day N" wording, then the article graph), dechallenge, rechallenge, alternative causes, concomitant products, and whether the article itself names the product with the event. Each criterion is met, not met, unknown or not applicable, with its source. It then lists the WHO-UMC categories the recorded evidence leaves open and what would narrow them. **It never picks a category**: the assessment stays the reviewer's. | `worker/modules/intel/reasoning.js`, `GET /api/v4/case/<id>/reasoning` |
+| K81, K83, K85, K86 and the rule on unapproved providers | An AI provider gate in front of every AI request (`aiChat`). A manager can set approved providers per client. A client with no list uses the default, and with no policy saved OpenAI stays approved, so nothing changes until a manager acts. A request for a client that has not approved the provider is not sent and is recorded as `skipped_provider`. Per client, e-mail addresses, phone numbers and labelled ID numbers can be masked before sending (LiteraSift's own instructions are never masked). Source text that reads as instructions to an AI is flagged in the agent event log, and the model is told not to follow it. | `worker/modules/intel/gateway.js`, `GET/POST /api/v4/gateway` (managers) |
+| C15–22 evidence search | Ranked search (BM25) over titles, abstracts and every full-text sentence and table cell the evidence builder has read. Concept expansion covers a written list of clinical synonyms plus each client's product dictionary, so "liver injury" finds "hepatotoxicity" and a brand finds its ingredient. Each hit says why it matched. A filter keeps only sentences about the article's own case and drops those citing other papers. Results are limited to articles the viewer works on. **No embeddings and no model**: this is word search with synonyms, and it is labelled as such. | `worker/modules/intel/search.js`, `GET /api/v4/search?q=&own=1` |
+| A console | An "Agent findings" tab inside the existing "Needs attention" window, for managers. It shows open findings, proposals with Approve and Reject (Approve asks first), Dismiss, and a button to run each agent. No new page or workbench. | `worker/modules/ops-client.js` |
+
+### Not in Beta, and why
+
+- **Embeddings (semantic vectors).** Sentence Transformers or ONNX models would need a model download and an install on the host, which the brief says not to do automatically. This is left for SK to decide; the search interface takes a vector ranker later without changes to the routes.
+- **MedDRA and listedness assistance beyond 3.0.** 3.0 already codes from the loaded dictionary and pins reference versions; a further step needs a licensed MedDRA release loaded on the host and is not built.
+- **Other model providers, caching, routing.** The gate has a place for them (`local` is listed with no model installed). Adding a paid provider needs SK's approval.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| Full suite | 617 tests: 613 pass, 0 fail, 4 skipped (8 new in `test/v4-beta.test.mjs`) |
+| `npm run build` and `npm run validate` | Pass |
+| AI gate in the real AI path (synthetic OpenAI stub) | A client without approval: no request sent, ledger outcome `skipped_provider`. With masking on: the phone number is masked and LiteraSift's own instructions are not. With no policy saved: the request is unchanged. |
+| Search, synthetic 20,000 articles (40,000 title and abstract passages) | Index build 900 ms, then cached for 5 minutes. Query 171 ms (mean of 10). Measured in this build container, not in production. |
+
+### Rollback
+
+Each part is inert until used. The AI gate changes nothing until a manager saves a provider policy, and deleting `settings.ai.gateway` returns to 3.0 behaviour. Search and reasoning are read-only routes. To remove everything, revert the merge commit.
