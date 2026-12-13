@@ -89,11 +89,11 @@ test("a citation without a full text counts in the pull and stays available for 
 test("changing the query, the date basis or a filter makes a new, auditable run with its own executed term", async () => {
   const { t, watches } = await square(); const ncbi = fakeNcbi([{ pmid: "1", date: dAgo(2) }]), k = [key(watches[0])];
   const a = (await pull(t, { from: dAgo(5), to: dAgo(0), molecules: k }, ncbi.handler)).body.results[0];
-  const b = (await pull(t, { from: dAgo(5), to: dAgo(0), molecules: k, dateField: "crdt" }, ncbi.handler)).body.results[0];
+  const b = (await pull(t, { from: dAgo(5), to: dAgo(0), molecules: k, dateField: "pdat" }, ncbi.handler)).body.results[0];
   const c = (await pull(t, { from: dAgo(5), to: dAgo(0), molecules: k, caseReports: true }, ncbi.handler)).body.results[0];
   const d = (await pull(t, { from: dAgo(5), to: dAgo(0), molecules: k, searchMode: "pubmed" }, ncbi.handler)).body.results[0];
   assert.equal(new Set([a.runId, b.runId, c.runId, d.runId]).size, 4); assert.equal(new Set([a.term, b.term, c.term, d.term]).size, 4);
-  assert.ok(a.term.includes("[dp]") && !b.term.includes("[dp]")); assert.ok(c.term.includes('"case reports"[pt]')); assert.equal(d.mode, "pubmed"); assert.ok(d.term.includes("((calcium acetate))"));
+  assert.ok(a.term.includes("[dp]") && a.term.includes("[crdt]") && b.term.includes("[dp]") && !b.term.includes("[crdt]")); assert.ok(c.term.includes('"case reports"[pt]')); assert.equal(d.mode, "pubmed"); assert.ok(d.term.includes("((calcium acetate))"));
   const st = await t.state(); for (const x of [a, b, c, d]) assert.equal(st.runs.find(r => r.id === x.runId).snapshot.term, x.term);
 });
 
@@ -160,8 +160,8 @@ test("Compare checks exactly the ticked molecules with the pull's settings and s
   const { t, watches } = await square(); const n = fakeNcbi([{ pmid: "1", date: dAgo(2) }]);
   const h = async (u, i) => { const url = new URL(String(u)); if (url.pathname.endsWith("esearch.fcgi")) { const j = await (await n.handler(u, i)).json(); j.esearchresult.querytranslation = "TRANSLATED"; j.esearchresult.warninglist = { phrasesignored: [], quotedphrasesnotfound: ['"calcium acetate"'], outputmessages: [] }; return Response.json(j); } return n.handler(u, i); };
   const r = await withFetch(h, () => t.call(MANAGER, "/api/compare-client", { client: "sq", molecules: [key(watches[0]), key(watches[1])], from: dAgo(5), to: dAgo(0), dateField: "crdt", searchMode: "precise", caseReports: true }));
-  assert.equal(r.status, 200, JSON.stringify(r.body)); assert.equal(r.body.rows.length, 2); assert.equal(r.body.dateField, "crdt");
-  const row = r.body.rows[0]; assert.equal(row.translation, "TRANSLATED"); assert.ok(row.warnings.some(w => /Quoted phrase not found/.test(w))); assert.ok(row.term.includes('"case reports"[pt]') && row.term.includes("[crdt]") && !row.term.includes("[dp]"));
+  assert.equal(r.status, 200, JSON.stringify(r.body)); assert.equal(r.body.rows.length, 2); assert.equal(r.body.dateField, "any", "date added alone is never a search basis: the publication date is added");
+  const row = r.body.rows[0]; assert.equal(row.translation, "TRANSLATED"); assert.ok(row.warnings.some(w => /Quoted phrase not found/.test(w))); assert.ok(row.term.includes('"case reports"[pt]') && row.term.includes("[crdt]") && row.term.includes("[dp]"));
   // the pull with the same settings runs the same term
   const p = (await pull(t, { molecules: [key(watches[0])], from: dAgo(5), to: dAgo(0), dateField: "crdt", caseReports: true }, h)).body.results[0]; assert.equal(p.term, row.term);
 });

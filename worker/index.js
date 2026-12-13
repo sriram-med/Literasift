@@ -1024,7 +1024,7 @@ async function seApi(env, state, cfg, op, body, email) {
   if (op === "branches") {
     // One OR branch per synonym (or a list given by the caller), each run over the same dates and date field; ids gathered whole (date and PMID splits).
     const w = state.watches.find(x => watchKey(x) === String(body.watch || "")); if (!w && !Array.isArray(body.branches)) return json({ error:"Choose a molecule." }, 400);
-    const field = DATE_FIELDS[body.dateField] ? body.dateField : w ? queryFieldFor(state, w) : "crdt", to = isDate(body.to) ? body.to : pullThrough(state), from = isDate(body.from) ? body.from : addDays(to, -29);
+    const field = DATE_FIELDS[body.dateField] ? body.dateField : w ? queryFieldFor(state, w) : "any", to = isDate(body.to) ? body.to : pullThrough(state), from = isDate(body.from) ? body.from : addDays(to, -29);
     const branches = Array.isArray(body.branches) ? body.branches.map(String).filter(Boolean).slice(0, 30) : uniq([w.molecule, ...(w.synonyms || w.names || [])].map(String).filter(Boolean)).slice(0, 30).map(n => '"' + n.replaceAll('"', "") + '"[tiab]');
     const res = [];
     for (const b of branches) { const got = await findAllIds(cfg, b, field, from, to); res.push({ label:b, ids:got.ids, incomplete:got.unresolved.length > 0 }); }
@@ -1107,9 +1107,11 @@ const AUTO_FIELD = "pdat", SWEEP_DAYS = 60;
 // every other client by publication date.
 // Every client counts like the PubMed alert emails (by the date articles are added to PubMed) unless it is set to publication date explicitly.
 const alertsClient = (c, state) => c?.dateBasis === "pdat" ? false : c?.dateBasis === "crdt" ? true : state?.settings?.countDefault !== "publication";
-// What a pull searches by. An article counts when it was added to PubMed in the window OR published in it ("Either date"), so neither a late-indexed nor an early-published article is missed.
-// A client set explicitly to alerts (added date) or publication date keeps that choice; everything else, and the standard setting, searches by either date. The coverage ledger below still records the old single field, so no day is pulled twice.
-const queryFieldFor = (state, watch) => { const c = (state.clients || []).find(x => x.id === watch?.client) || (state.clients || []).find(x => x.id === (state.watches || []).find(w => w.portfolio === watch?.portfolio && (w.molecule || "") === (watch?.molecule || ""))?.client); const b = c?.dateBasis, d = state.settings?.countDefault; return b === "pdat" || b === "any" ? b : d === "publication" && !b ? "pdat" : "any"; };   // every search that would go by date added [crdt] also takes articles published [dp] in the dates
+// What a pull searches by. Every search includes the publication date [dp]: a client set to publication date searches by it alone, and every other client
+// (date added, "either date", or no setting) searches by either date, so an article counts when it was added to PubMed in the window OR published in it.
+// "Date added" on its own is never a search basis any more: it missed articles published in the window but added to PubMed before or after it.
+// The coverage ledger below still records the old single field, so no day is pulled twice.
+const queryFieldFor = (state, watch) => { const c = (state.clients || []).find(x => x.id === watch?.client) || (state.clients || []).find(x => x.id === (state.watches || []).find(w => w.portfolio === watch?.portfolio && (w.molecule || "") === (watch?.molecule || ""))?.client); const b = c?.dateBasis, d = state.settings?.countDefault; return b === "pdat" || (!b && d === "publication") ? "pdat" : "any"; };
 const fieldFor = (state, watch) => alertsClient((state.clients || []).find(c => c.id === watch.client), state) ? "crdt" : AUTO_FIELD;
 // ---- Pull schedule. Each client is pulled daily, or weekly on one weekday, at a time of day (India time). The scheduler ticks about hourly, so a client
 // is pulled at the first tick after its slot. A slot is written "YYYY-MM-DD HH:MM" (India time); weekday 1 is Monday and 7 is Sunday.
@@ -4277,7 +4279,8 @@ const FILTER_KEYS = ["humans", "caseReports", "english", "noReviews"];
 const requestFilters = body => FILTER_KEYS.some(k => k in body) ? Object.fromEntries(FILTER_KEYS.map(k => [k, body[k] === true])) : undefined;
 const savedFilters = f => Object.fromEntries([...FILTER_KEYS, "safety"].map(k => [k, f?.[k] === true]));
 const modeOf = v => v === "broad" ? "pubmed" : ["pubmed", "precise", "custom"].includes(v) ? v : "";
-const basisOf = v => v === "alert" ? "crdt" : ["crdt", "pdat", "any"].includes(v) ? v : "any";
+// A search asked for by date added (or like an alert) also takes the publication date: every search includes [dp].
+const basisOf = v => v === "pdat" ? "pdat" : "any";
 const watchIdOf = w => w.id || encodeURIComponent(w.portfolio) + "|" + encodeURIComponent(w.molecule || "");
 // The search of each USV alert e-mail (My NCBI), by molecule. A USV molecule runs exactly this search unless an operator has saved another one.
 const USV_ALERT_SEARCHES = {"pegfilgrastim": "\"Grasustek*\" OR \"Pegfilgrastim*\"", "dapagliflozin and vildagliptin and metformin": "((Dapagliflozin) AND (Vildagliptin)) AND (Metformin HCL)", "amlodipine and atenolol": "(\"Amlodipine*\" AND \"Atenolol*\") OR \"Atenolol*\" OR \"AMLOPIN-AT*\"", "amlodipine and lisinopril": "(\"Amlodipine*\" AND \"Lisinopril*\") OR \"Lisinopril*\" OR \"AMLACE\"", "atorvastatin and aspirin": "(\"Atorvastatin*\" AND \"Aspirin*\") OR \"Atorvastatin*\" OR \"Ecosprin AV\"", "phenylephrine and beclomethasone and lidocaine": "(\"Beclomethasone*\" AND \"Phenylephrine*\" AND \"Lignocaine*\") OR \"Beclometasone*\" OR \"Phenylephrine*\" OR \"Lignocaine*\" OR \"Lidocaine*\" OR \"ANOVATE\"", "calcium and cholecalciferol": "(\"Calcium hydroxide*\" AND \"Cholecalciferol*\") OR (\"Calcium oxide*\" AND \"Cholecalciferol*\") OR (\"Calcium hydroxide*\" AND \"Vitamine D3*\") OR (\"Calcium oxide*\" AND \"Vitamine D3*\") OR \"TRIPLE A CAL – D\" OR \"TRIPLEACAL-FD\"", "glibenclamide and metformin": "(\"Glibenclamide*\" AND \"Metformin*\") OR \"Glibenclamide*\" OR \"DUOTROL\"", "glimepiride and metformin": "(\"Glimepiride*\" AND \"Metformin*\") OR \"Glycomet-GP\"", "glipizide and metformin": "(\"Glipizide*\" AND \"Metformin*\") OR \"GLYNASE-MF\"", "glimepiride and metformin and pioglitazone": "(\"Pioglitazone*\" AND \"Metformin*\" AND \"Glimepiride*\") OR \"PIOZ-MFG\" OR \"TRIGLYNASE\"", "pioglitazone and metformin": "(\"Pioglitazone*\" AND \"Metformin*\") OR \"PIOZ MF\"", "domperidone and rabeprazole": "(\"Rabeprazole*\" AND \"Domperidone*\") OR \"Drego-D\"", "rosuvastatin and aspirin": "(Rosuvastatin) AND (Aspirin)", "telmisartan and chlortalidone": "(Telmisartan) AND (Chlorthalidone)", "telmisartan and amlodipine": "(\"Telmisartan*\" AND \"Amlodipine*\") OR \"TAZLOC-AM\"", "telmisartan and hydrochlorothiazide": "(\"Telmisartan*\" AND \"Hydrochlorothiazide*\") OR \"Tazloc-H\"", "vildagliptin and dapagliflozin": "(\"Vildagliptin*\" AND \"Dapagliflozin*\") OR \"Jalra-DP\"", "vildagliptin and pioglitazone": "(\"Vildagliptin*\" AND \"Pioglitazone*\") OR \"PIOZ-V\"", "acarbose": "Acarbose", "acitretin": "\"Acitretin*\" OR \"TRUSTRETIN*\"", "amlodipine": "\"Amlodipine*\" OR \"AMLOPIN*\"", "aspirin": "\"Aspirin*\" OR \"acetylsalicylic acid*\" OR \"ECOSPRIN\"", "bisoprolol": "Bisoprolol", "calcium": "\"Calcium hydroxide*\" OR \"Calcium oxide*\" OR \"TRIPLE A CAL\" OR \"TRIPLE A CAL FORTE\"", "citrus bioflavonoid": "\"Citrus bioflavonoid*\" OR \"CVP\"", "dapagliflozin and pioglitazone": "(Dapagliflozin) AND (Pioglitazone HCL)", "dapagliflozin": "\"Dapagliflozin*\" OR \"Udapa\"", "diclofenac and dicyclomine": "Diclofenac Potassium and Dicyclomine Hydrochloride", "enalapril": "\"Enalapril*\" OR \"NURIL\"", "fenofibrate": "\"Fenofibrate*\" OR \"LIPICARD\"", "glibenclamide": "Glibenclamide", "gliclazide": "Gliclazide", "glimepiride": "Glimepiride* OR \"GP-1\" OR \"GP-2\" OR \"GP-3\" OR \"GP-4\"", "glipizide": "\"Glipizide*\" OR \"GLYNASE\"", "ivy dry extract": "\"Ivy Leaf Extract*\" OR \"Ivy*\" OR \"Ivy Leaf*\" OR \"Hedera helix*\" OR \"PROSPAN\"", "mebeverine": "Mebeverine", "metformin": "\"Metformin*\" OR \"GLYCOMET\"", "nimesulide and paracetamol": "Nimesulide and Beta Cyclodextrin and Paracetamol", "nimesulide": "\"Nimesulide*\" OR \"NIZER\"", "nimodipine": "\"Nimodipine*\" OR \"NIMODIP\"", "omeprazole": "Omeprazole", "phenytoin": "Phenytoin", "pioglitazone": "\"Pioglitazone*\" OR \"PIOZ\"", "rosuvastatin": "\"Rosuvastatin*\" OR \"ROSEDAY\"", "sevelamer": "Sevelamer", "simvastatin": "Simvastatin", "sugammadex": "Sugammadex", "telmisartan": "\"Telmisartan*\" OR \"TAZLOC\"", "trimetazidine": "Trimetazidine Hydrochloride", "USV Pen": "USV Pen", "lactobacillus plantarum": "Lactobacillus plantarum", "vildagliptin": "\"Vildagliptin*\" OR \"Jalra\"", "vitamin A": "\"Vitamin A*\" OR \"Retinol*\" OR \"AQUASOL A\"", "voglibose": "\"Voglibose*\" OR \"VOBOSE\""};
@@ -6662,18 +6665,24 @@ const reconcileXlsx = rows => xlsxFile("Reconciliation", ["Drug", "Client email"
 // ---- Closeout (P0) helpers: the policy for accepting coverage exceptions, the coverage certificate of a client and period, and the exception sync. ----
 const DEFAULT_PACK_POLICY = ["late_indexing", "unavailable_record", "source_outage"];
 const closeoutPolicy = state => ({ allowed:Array.isArray(state?.settings?.packPolicy?.allowed) ? state.settings.packPolicy.allowed : DEFAULT_PACK_POLICY });
-// The scheduled windows that can certify a molecule's days on its ledger date basis: automatic (monitor) runs, and manual searched-range pulls on the same
-// basis (or "any date") that ran exactly the molecule's own search. PMID lists (pasted, alert e-mail, continuous discovery, late sweep) and MeSH-date windows never certify.
+// The date basis a window actually searched, read from its executed term: "any" ([crdt] OR [dp]), "pdat" ([dp] only), "crdt" ([crdt] only) or "alert"
+// ([mhda]). A window saved without a term falls back to the field its run recorded.
+const searchedBasis = (term, fallback) => { const t = String(term || ""); if (/\[mhda\]/.test(t)) return "alert"; const c = /\[crdt\]/.test(t), p = /\[dp\]/.test(t); return c && p ? "any" : p ? "pdat" : c ? "crdt" : fallback || "crdt"; };
+// Whether a window searched on `searched` covers a molecule whose searches run on `required` (queryFieldFor). "Either date" covers publication date too;
+// a date-added-only or MeSH-date window never covers, because every search must include the publication date.
+const basisCovers = (searched, required) => searched === required || (searched === "any" && required === "pdat");
+// The scheduled windows that can certify a molecule's days on its search basis (queryFieldFor, which always includes the publication date): automatic
+// (monitor) runs, and manual searched-range pulls that ran exactly the molecule's own search, whose executed term covers that basis. PMID lists (pasted,
+// alert e-mail, continuous discovery, late sweep), MeSH-date windows and windows searched by date added alone never certify.
 function certifyingWindows(state, watch, from, to) {
-  const basis = fieldFor(state, watch), out = [];
+  const basis = queryFieldFor(state, watch), out = [];
   for (const r of state.runs || []) {
     if (r.portfolio !== watch.portfolio || (r.molecule || "") !== (watch.molecule || "")) continue;
     if (r.mode === "pmids" || /^PMID list \(/.test(r.query || "")) continue;
     const f = r.dateField || "crdt", manual = r.mode && r.mode !== "monitor";
-    if (manual ? !(f === basis || f === "any") : f !== basis) continue;
     const wins = r.windows?.length ? r.windows : [{ from:r.from, to:r.to, state:r.status === "Imported" ? "reconciled" : "failed", pmids:r.ids || [], queryVersion:null, query:r.query || "", term:"" }];
     for (const w of wins) {
-      if (!isDate(w.from) || !isDate(w.to) || w.to < from || w.from > to || /\[mhda\]/.test(w.term || "")) continue;
+      if (!isDate(w.from) || !isDate(w.to) || w.to < from || w.from > to || !basisCovers(searchedBasis(w.term, f), basis)) continue;
       if (manual && normQuery(w.query) !== normQuery(queryAt(watch, w.from).query)) continue;
       out.push({ runId:r.id, run:r, from:w.from, to:w.to, queryVersion:w.queryVersion ?? null, query:w.query || r.query || "", term:w.term || "", basis, win:w });
     }
@@ -6690,12 +6699,12 @@ async function coverageCertificate(env, state, c, from, to) {
   for (const w of watches) {
     const wins = certifyingWindows(state, w, from, to);
     for (const x of wins) { if (!reconCache.has(x.runId)) reconCache.set(x.runId, await runReconSets(env, x.run)); x.recon = reconCache.get(x.runId); }
-    const wrows = CO.certificateRows({ id:w.id || "", portfolio:w.portfolio, molecule:w.molecule }, { from, to, basis:fieldFor(state, w) }, wins);
+    const wrows = CO.certificateRows({ id:w.id || "", portfolio:w.portfolio, molecule:w.molecule }, { from, to, basis:queryFieldFor(state, w) }, wins);
     // Articles this molecule holds through a route that does not certify (pasted PMIDs, alert e-mails, continuous discovery, the late-indexing sweep) during the period.
     const scheduled = new Set(certifyingWindows(state, w, "0000-00-00", "9999-12-31").flatMap(x => (x.win.pmids || []).map(String)));
     const late = uniq((state.runs || []).filter(r => r.portfolio === w.portfolio && (r.molecule || "") === (w.molecule || "") && (r.mode === "pmids" || /^PMID list \(/.test(r.query || "")) && String(r.time || "").slice(0, 10) >= from && String(r.time || "").slice(0, 10) <= addDays(to, 60)).flatMap(r => (r.ids || []).map(String))).filter(id => !scheduled.has(id));
     if (late.length) { outside.push({ watchId:w.id || "", molecule:w.molecule, pmids:late.slice(0, 500) });
-      wrows.push({ watchId:w.id || "", portfolio:w.portfolio, molecule:w.molecule, from, to, days:daysIn(from, to).length, state:"late_indexing", label:"Found outside the scheduled search", certified:false, runId:"", wFrom:from, wTo:to, queryVersion:queryAt(w, to).version, query:"", term:"", basis:fieldFor(state, w), pmids:late.slice(0, 2000), missing:late.slice(0, 500), overlay:true }); }
+      wrows.push({ watchId:w.id || "", portfolio:w.portfolio, molecule:w.molecule, from, to, days:daysIn(from, to).length, state:"late_indexing", label:"Found outside the scheduled search", certified:false, runId:"", wFrom:from, wTo:to, queryVersion:queryAt(w, to).version, query:"", term:"", basis:queryFieldFor(state, w), pmids:late.slice(0, 2000), missing:late.slice(0, 500), overlay:true }); }
     rows.push(...wrows);
   }
   const counts = {}; for (const r of rows) counts[r.state] = (counts[r.state] || 0) + (r.overlay ? r.pmids.length : r.days);
@@ -6734,7 +6743,7 @@ function packSnapshot(state, c, from, to, { pulled, rej, saf, cert, recon, by, p
   const queryVersions = (state.watches || []).filter(w => w.client === c.id && w.molecule).sort((a, b) => a.molecule.localeCompare(b.molecule)).map(w => {
     const live = liveVersions(w).filter(v => typeof v.effectiveFrom === "string").sort((a, b) => a.effectiveFrom.localeCompare(b.effectiveFrom));
     const used = live.filter((v, i) => v.effectiveFrom <= to && (!live[i + 1] || live[i + 1].effectiveFrom > from));
-    return { watchId:w.id || "", molecule:w.molecule, basis:fieldFor(state, w), versions:(used.length ? used : [queryAt(w, from)]).map(v => ({ version:v.version, query:v.query, effectiveFrom:v.effectiveFrom || "" })) }; });
+    return { watchId:w.id || "", molecule:w.molecule, basis:queryFieldFor(state, w), versions:(used.length ? used : [queryAt(w, from)]).map(v => ({ version:v.version, query:v.query, effectiveFrom:v.effectiveFrom || "" })) }; });
   const pol = closeoutPolicy(state);
   const exceptions = (cert?.exceptions || []).map(e => ({ id:e.id, molecule:e.molecule, from:e.from, to:e.to, reason:e.reason, reasonLabel:CO.REASON_LABEL[e.accepted?.reasonCode || e.reason] || e.reason, status:e.status, acceptedBy:e.accepted?.by || "", acceptedAt:e.accepted?.at || "", reasonCode:e.accepted?.reasonCode || "", rationale:e.accepted?.rationale || "", pmids:(e.pmids || []).slice(0, 200) }))
     .sort((a, b) => a.id.localeCompare(b.id));
@@ -6749,7 +6758,7 @@ function packSnapshot(state, c, from, to, { pulled, rej, saf, cert, recon, by, p
 function packReadiness(state, viewer, client, from, to, pulled = pulledRows(state, viewer, { from, to, client:client.id })) {
   const incomplete = pulled.filter(r => !r.dispo || r.dispo === "full_text_needed").length;
   const qc = pulled.filter(r => ["pending","returned"].includes(r.qc)).length;
-  const basis = fieldFor(state, { client:client.id });
+  const basis = queryFieldFor(state, { client:client.id });
   const portfolios = new Set((state.watches || []).filter(w => w.client === client.id).map(w => w.portfolio));
   const gaps = (state.runs || []).filter(r => portfolios.has(r.portfolio) && r.from <= to && r.to >= from && (r.gaps || []).length).length;
   return { client:client.name, from, to, basis:DATE_FIELDS[basis]?.label || basis, articles:pulled.length, incomplete, qc,
@@ -17165,7 +17174,7 @@ async function loadToolkit(){
 function spDateSync(){const h=$("spdatehint"),g=$("spbasisseg"),has=spState.from||spState.to;if(h)h.textContent=spDateHint();if(g)g.classList.toggle("off",!has);}
 // The date basis a client's molecules are always pulled by (the same rule as the server): its own choice, else the standard setting, else like a PubMed saved-search alert.
 const SP_BASIS_LABEL={alert:"Like a PubMed saved-search alert: MeSH date [mhda] in the dates, minus articles already found before them",crdt:"Date added to PubMed [crdt], like the PubMed alert e-mails",pdat:"Publication date [dp]",any:"Created or published [crdt] OR [dp]"};
-const basisC=c=>{const b=c&&c.dateBasis,d=(data&&data.config||{}).countDefault;return b==="pdat"||b==="any"?b:d==="publication"&&!b?"pdat":"any";};
+const basisC=c=>{const b=c&&c.dateBasis,d=(data&&data.config||{}).countDefault;return b==="pdat"||(!b&&d==="publication")?"pdat":"any";};
 function spDateHint(){const b={alert:"in a PubMed saved-search alert for these dates (the same articles PubMed's alert finds)",any:"created in PubMed or published",crdt:"added to PubMed (Create date [crdt])",pdat:"published (Publication date [dp])"}[spState.basis==="alert"?"crdt":spState.basis||"crdt"];return spState.from||spState.to?"Articles "+b+" from "+(spState.from||"…")+" to "+(spState.to||"…")+", both days included.":"No dates chosen: every article PubMed has. The choice above applies once you pick dates.";}
 function spSettingsHtml(withSafety,datesOnly){
   const today=typeof todayStr==="function"?todayStr():istToday(),has=spState.from||spState.to,chip=(k,l)=>{const on=k==="all"?!has:spState.from===istDay(Date.now()-Number(k)*864e5)&&spState.to===today;return '<button type="button" class="fchip'+(on?" on":"")+'" data-sprange="'+k+'">'+l+'</button>';};
