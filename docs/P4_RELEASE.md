@@ -4,7 +4,7 @@ After P3, the first page load still downloaded and parsed the whole state. P4 ma
 
 | Item | Flag | Default |
 |---|---|---|
-| Open from an encrypted copy in the browser, then fetch what changed | `local_cache` (area "Lean app (P3 pilot)") | **off** |
+| Open from an encrypted copy in the browser, then fetch what changed | `local_cache` (area "Lean app (P3 pilot)") | **on** (shipped off) |
 
 ## Why a browser copy, not a partial first answer
 

@@ -79,7 +79,7 @@ export const FLAGS = [
   { id:"delta_refresh", area:"Lean app (P3 pilot)", default:true,
     label:"Send only what changed",
     description:"After a save, or when you accept the 'data changed' notice, the page asks only for what changed since it last loaded (records added, changed or removed) instead of downloading everything again. Anything that does not add up falls back to the full download, so a refresh is never wrong, only sometimes not smaller." },
-  { id:"local_cache", area:"Lean app (P3 pilot)", default:false,
+  { id:"local_cache", area:"Lean app (P3 pilot)", default:true,
     label:"Open instantly from this browser's copy",
     description:"The app keeps an encrypted copy of the last data it received in this browser, opens from it at once, then fetches only what changed. The copy can only be read while signed in, and signing out deletes it. Turning this off deletes the copies at each person's next visit." },
   { id:"intel_agents", area:"Intelligence (4.0)", default:false,
