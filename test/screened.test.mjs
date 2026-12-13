@@ -294,7 +294,9 @@ test("full text and translation requests: all three workflows, notification, das
 });
 
 test("release desk keeps issued ZIPs and revisions independent of later review changes", async () => {
+  // The legacy (unfrozen) release path; the frozen pack has its own tests in p0-closeout.test.mjs.
   const t = await makeEnv(team());
+  { const s = await t.state(); s.settings = { ...(s.settings || {}), flags: { ...(s.settings?.flags || {}), frozen_pack: false } }; await t.BUCKET.put("bench.json", JSON.stringify(s)); }
   const period = {client:"c1",from:"2026-11-15",to:"2026-11-28"};
   const get = () => t.call(MANAGER,"/api/pack-readiness",period);
   assert.equal((await get()).body.canIssue,false);

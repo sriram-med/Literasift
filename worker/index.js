@@ -1230,8 +1230,9 @@ function commitWatch(data, watch, by, note = "query edited") {
   const old = data.watches.find(w => watchKey(w) === watchKey(watch)), at = new Date().toISOString();
   const versions = (old?.versions || (old ? [{ version:1, query:old.query, effectiveFrom:"0000-00-00", createdAt:at, by:"system", note:"initial" }] : [])).slice();
   if (!old) versions.push({ version:1, query:watch.query, effectiveFrom:"0000-00-00", createdAt:at, by, note:"created" });
-  else if (old.query !== watch.query && flagOn(data, "query_governance")) {
+  else if (old.query !== watch.query && flagOn(data, "query_governance") && (data.runs || []).some(r => samePf(old, r.portfolio) && (r.molecule || "") === old.molecule)) {
     // Query governance: an edited search becomes a proposed version. The live search is unchanged until a manager compares and approves it.
+    // A molecule never pulled has no delivered work to drift from, so its edits still apply directly.
     const open = versions.find(v => v.status === "proposed" || v.status === "compared");
     if (open) Object.assign(open, { query:watch.query, status:"proposed", comparison:null, createdAt:at, by, note });
     else versions.push({ version:Math.max(...versions.map(v => v.version)) + 1, query:watch.query, effectiveFrom:CO.NOT_EFFECTIVE, status:"proposed", createdAt:at, by, note });
@@ -5967,7 +5968,7 @@ const SP_SPECIAL = {
   "occupational exposure":'("occupational exposure"[mh] OR "occupational exposure"[tiab])',
   "infectious agent transmission":'("drug contamination"[mh] OR "transmission of infectious agent*"[tiab] OR contaminat*[tiab])',
   withdrawal:'("substance withdrawal syndrome"[mh] OR "withdrawal syndrome"[tiab] OR "withdrawal symptom*"[tiab])' };
-function spDateClause(from, to, basis = "crdt") {
+function spDateClause(from, to, basis = "any") {
   if (!isDate(from) || !isDate(to) || from > to) throw spErr("Choose a start date on or before the end date.");
   const d = x => x.replaceAll("-", "/"), r = tag => d(from) + "[" + tag + "]:" + d(to) + "[" + tag + "]";
   if (basis === "any") return "((" + r("crdt") + ") OR (" + r("dp") + "))";
@@ -6105,7 +6106,7 @@ const SP_TOOLS = [
       if (j.length) q = spWrap(q, "(" + j.map(x => spQuote(x) + "[ta]").join(" OR ") + ")"); if (p.length) q = spWrap(q, "(" + uniq(p.flatMap(x => COUNTRY_ALIASES[x.toLowerCase()] || [x])).map(x => spQuote(x) + "[ad]").join(" OR ") + ")"); return { query:q }; } },
   { id:"dateclause", group:"build", label:"Add dates to a query", features:["Date clause for any date basis (added, published, either, entry, MeSH)"], help:"Writes the PubMed date range for a date basis, and adds it to the query if you give one.",
     fields:[{ ...SPF.query, label:"PubMed query (optional)" }, SPF.from, SPF.to, { name:"basis", label:"Date", type:"select", options:{ crdt:"Added to PubMed [crdt]", pdat:"Published [dp]", any:"Added or published", edat:"Entrez date [edat]", mhda:"MeSH date [mhda]" } }],
-    run:i => { const c = spDateClause(i.from, i.to, i.basis || "crdt"), q = spQueryIn(i, false); return { query:q ? "(" + q + ") AND " + c : c }; } },
+    run:i => { const c = spDateClause(i.from, i.to, i.basis || "any"), q = spQueryIn(i, false); return { query:q ? "(" + q + ") AND " + c : c }; } },
   { id:"pmidquery", group:"build", label:"PMIDs to a query", features:["Search from a list of PMIDs"], help:"Turns a list of PMIDs (pasted from anywhere) into a PubMed search for exactly those records.", fields:[{ ...SPF.text, label:"PMIDs (any text that contains them)" }],
     run:i => { const ids = spPmids(i.text).slice(0, 500); if (!ids.length) throw spErr("No PMIDs found in the text."); return { query:spIdQuery(ids), summary:ids.length + " PMID" + (ids.length === 1 ? "" : "s") + "." }; } },
   { id:"notpulled", group:"build", label:"Leave out what was already pulled", features:["Exclude PMIDs already pulled for a molecule"], help:"Adds NOT (PMIDs already in the app for this molecule) to a query, so a one-off search shows only what is new.", fields:[SPF.query, SPF.watch],
@@ -16808,7 +16809,7 @@ function clientPullHtml(title,sub,def){
 }
 // ---- Search & Pull: one place, one engine. Pick what to pull (a client, one molecule, a PMID list, other sources, patient posts); the dates, search style,
 // NCBI sources and filters are shared and kept while you move between them. There is no date-field choice: an article counts if it was created in PubMed or published in the dates.
-let spState={tab:"client",from:"",to:"",basis:"crdt",broad:true,pmc:false,humans:false,caseReports:false,english:false,noReviews:false,safety:false};
+let spState={tab:"client",from:"",to:"",basis:"any",broad:true,pmc:false,humans:false,caseReports:false,english:false,noReviews:false,safety:false};
 // ---- PubMed alerts: the "What's new" view of a client, as the NCBI alert emails show it (articles added to PubMed in the dates), with one-click pull.
 let alState={client:"",from:"",to:"",out:null};
 function alWeek(k){const today=istToday(),d=new Date(today+"T00:00:00Z"),dow=d.getUTCDay();

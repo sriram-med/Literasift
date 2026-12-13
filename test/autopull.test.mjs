@@ -146,7 +146,8 @@ test("a pull searches only the molecule name and the names someone gave it: neve
 
 test("broad search style: bare names like the PubMed website, a client switch that rewrites its searches, and a comparison with PubMed", async () => {
   const t = await makeEnv({ watches: [{ portfolio: "CNS", molecule: "sertraline", query: '"sertraline"[tiab]', names: ["Zoloft", "sertraline hydrochloride"] }], NCBI_GAP_MS: 0, RETRY_BASE_MS: 1 });
-  const s = await t.state(); s.clients = [{ id: "k1", name: "Square" }]; s.watches[0].client = "k1"; await t.BUCKET.put("bench.json", JSON.stringify(s));
+  // Pre-governance behaviour: with query governance on, the rewrite after a pull would be a proposal (covered in p0-closeout.test.mjs).
+  const s = await t.state(); s.clients = [{ id: "k1", name: "Square" }]; s.watches[0].client = "k1"; s.settings = { ...(s.settings || {}), flags: { ...(s.settings?.flags || {}), query_governance: false } }; await t.BUCKET.put("bench.json", JSON.stringify(s));
   await t.BUCKET.put("drugkb.json", JSON.stringify({ version: 1, ingredients: { sertraline: { name: "sertraline", rxcui: "1", brands: ["Zoloft", "Lustral"], salts: ["sertraline hydrochloride"], synonyms: [], atc: [], sources: [], enrichedAt: "x" } }, sync: {} }));
   const ncbi = fakeNcbi([{ pmid: "1", date: dAgo(2) }, { pmid: "2", date: dAgo(3) }]);
   const term = () => decodeURIComponent(ncbi.calls.filter(c => c.startsWith("esearch")).join(" ").replace(/\+/g, " "));
@@ -379,6 +380,7 @@ test("a client counted like PubMed alerts is pulled by date added OR publication
   const terms = ncbi.calls.filter(c => c.startsWith("esearch")).map(c => c.slice(13));
   assert.ok(terms.some(x => x.includes("carmustine") && x.includes("[crdt]") && x.includes("[dp]") && !x.includes("[mhda]")), "Navinta by either date, with no MeSH date");
   assert.ok(!terms.some(x => x.includes("carmustine") && !x.includes("[dp]")), "every Navinta search includes the publication date");
+  assert.ok(!terms.some(x => x.includes("carmustine") && x.includes("[dp]") && !x.includes("[crdt]")), "no publication-date-only search or sweep for Navinta");
   assert.ok(terms.some(x => x.includes("trientine") && x.includes("[dp]")), "Laurus stays on publication date");
   const st = await t.state(); assert.ok(st.runs.some(x => x.molecule === "carmustine" && x.mode === "monitor" && x.dateField === "crdt"));
   const s = await t.call(M, "/api/scheduler-status", {}); assert.equal(s.body.perClient.find(x => x.id === "n").countBy, "alerts");
