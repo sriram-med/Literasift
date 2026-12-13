@@ -3,13 +3,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { MANAGER, makeEnv, withFetch, fakeNcbi } from "./helpers.mjs";
 
-test("pulls count by the date added to PubMed, with no MeSH date", async () => {
+test("pulls count by the date added to PubMed or the publication date, with no MeSH date", async () => {
   const t = await makeEnv({ clients:[{ id:"c1", name:"Acme" }], watches:[{ portfolio:"Acme", molecule:"calcium", query:"calcium", client:"c1" }], settings:{ countDefault:"alerts" } });
   const ncbi = fakeNcbi([{ pmid:"1", date:"2026-12-01" }]);
   const r = await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/pull-client", { client:"c1", from:"2026-11-30", to:"2026-12-06", searchMode:"pubmed" }));
   const x = r.body.results[0];
-  assert.equal(x.dateBasis, "crdt", JSON.stringify(x));
-  assert.ok(x.term.includes("2026/11/30[crdt]:2026/12/06[crdt]") && !x.term.includes("[mhda]") && !x.term.includes("[edat]"), x.term);
+  // Every search also takes articles published in the dates: [crdt] OR [dp].
+  assert.equal(x.dateBasis, "any", JSON.stringify(x));
+  assert.ok(x.term.includes("2026/11/30[crdt]:2026/12/06[crdt]") && x.term.includes("2026/11/30[dp]:2026/12/06[dp]") && !x.term.includes("[mhda]") && !x.term.includes("[edat]"), x.term);
   const old = await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/pull-client", { client:"c1", from:"2026-11-30", to:"2026-12-06", dateField:"alert" }));
   assert.ok(!old.body.results[0].term.includes("[mhda]"), "an old request for the MeSH-date search counts by the date added instead");
 });

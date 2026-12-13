@@ -165,3 +165,10 @@ There were no page errors in any flow.
 - **Phone layout.** At phone width the certificate hides the query, basis and run columns; open a row's PMIDs for detail.
 - **P1 and P2 are not started:** independent adjudication, the evidence split pane, client policy and label history, a slim shell with a paginated server queue (5k/25k benchmark), the signal register, and operational readiness. They are sequenced as separate PRs after this one.
 - **Brief 2** (search engine modules A–F): gaps are listed in `docs/P0_GAP_MATRIX.md`. Nothing in this release claims complete coverage of the literature. The certificate states only what was searched and independently verified.
+
+## Update: flags on, and every search includes publication date
+
+- **The three P0 flags are now on by default** (`default:true` in `worker/modules/flags.js`). A manager can still switch any of them off in Settings → feature flags, and that choice wins over the default.
+- **Query governance applies only to molecules that have been pulled.** A molecule with no runs has no delivered work to drift from, so an edit to its search applies directly (test: "a molecule never pulled … its edit applies directly").
+- **Every search now also takes articles published in the dates.** A search that went by date added to PubMed (`[crdt]`) now runs `([crdt] range) OR ([dp] range)`. Searches already on publication date (`[dp]`) are unchanged. Search & Pull starts on "Created or published", and an explicit choice there still wins. The PubMed alerts preview still shows `[crdt]` only, because it mirrors the alert e-mails. Expect more articles per pull for clients that were counted like PubMed alerts.
+- `npm test`: 589 tests, 588 pass, 0 fail, 1 skipped.

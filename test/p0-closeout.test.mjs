@@ -29,6 +29,8 @@ function queryNcbi(records, { fail = {}, onSearch = null } = {}) {
 const team = (extra = {}) => ({ clients:[{ id:"c1", name:"Navinta", startFrom:ago(40) }, { id:"c2", name:"Orion", startFrom:ago(40) }],
   profiles:[{ email:MANAGER, name:"Boss", role:"manager", active:true }, { email:SCREENER, name:"Asha", role:"reviewer", active:true, capacity:99 }, { email:QC, name:"Quinn", role:"reviewer", active:true, capacity:99 }],
   watches:[{ id:"w1", portfolio:"Navinta", molecule:"carmustine", query:"carmustine", client:"c1" }, { id:"w2", portfolio:"Navinta", molecule:"busulfan", query:"busulfan", client:"c1" }, { id:"w3", portfolio:"Orion", molecule:"carmustine", query:"carmustine", client:"c2" }],
+  // Each molecule was pulled once long ago, so query governance applies to its edits (a never-pulled molecule's edits apply directly).
+  runs:[["Navinta","carmustine"],["Navinta","busulfan"],["Orion","carmustine"]].map(([portfolio, molecule], i) => ({ id:"seed" + i, portfolio, molecule, mode:"pmids", pmids:[], status:"done", time:ago(300) + "T00:00:00.000Z", from:ago(300), to:ago(300) })),
   settings:{ qcPotentialIcsr:true, countDefault:"publication", pullWeek:"off", flags:{ ...FLAGS } }, ...extra });
 
 // ---------- Pure rules ----------
@@ -275,7 +277,7 @@ test("worker restart: a window left running is never certified, survives reload,
 });
 
 test("flags off: every closeout route refuses and an edit still changes the search directly", async () => {
-  const t = await makeEnv(team({ settings:{ countDefault:"publication", pullWeek:"off" } }));
+  const t = await makeEnv(team({ settings:{ countDefault:"publication", pullWeek:"off", flags:{ query_governance:false, coverage_certificate:false, frozen_pack:false } } }));
   assert.equal((await t.call(MANAGER, "/api/coverage-certificate", { client:"c1", from:ago(13), to:ago(7) })).status, 409);
   assert.equal((await t.call(MANAGER, "/api/query-change", { action:"compare", watchId:"w1", version:1 })).status, 409);
   assert.equal((await t.call(MANAGER, "/api/query-change", { action:"list" })).status, 200);
@@ -293,4 +295,11 @@ test("rollback safety: a candidate never has a reachable effective date, so an o
     // The 57b106b queryAt: every version, sorted by date, the last one on or before the day.
     const old = st.watches.find(x => x.id === id).versions.slice().sort((a, b) => a.effectiveFrom.localeCompare(b.effectiveFrom)).filter(x => x.effectiveFrom <= ago(0)).at(-1);
     assert.equal(old.version, 1, "an older build still finds the approved v1"); }
+});
+
+test("query governance: a molecule never pulled has no delivered work to drift from, so its edit applies directly", async () => {
+  const t = await makeEnv(team({ runs:[] }));
+  await t.call(MANAGER, "/api/watch", { portfolio:"Navinta", molecule:"carmustine", query:"bcnu" });
+  const w = (await t.state()).watches.find(x => x.id === "w1");
+  assert.equal(w.query, "bcnu"); assert.equal(w.versions.at(-1).status, undefined); assert.equal(w.proposedQuery, undefined);
 });
