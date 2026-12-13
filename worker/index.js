@@ -29,6 +29,7 @@ import * as P1 from "./modules/p1.js";
 import * as P2 from "./modules/p2.js";
 import * as P3 from "./modules/p3.js";
 import { P3_SCRIPT } from "./modules/p3-client.js";
+import { P4_SCRIPT, P4_CSS } from "./modules/p4-client.js";
 import * as OPS from "./modules/ops.js";
 const { liveVersions } = CO;
 const CLINICAL_VERSION = 3;
@@ -8585,6 +8586,16 @@ async function v4Route(request, env, path, { state, viewer, email, manager, serv
   };
   return intelApi(request, path, { state, viewer, email, manager, service, mayAccess, caseVisible, flagOn, json, bucket:env.BUCKET, deps, execute, runApproved, busy, savePolicy, saveGateway, saveTopic });
 }
+// P4: the random secret behind the browser-copy keys, created on first use. Changing or deleting it makes every browser copy unreadable.
+const CACHE_SECRET_KEY = "system/local-cache-secret", CACHE_GATES = new WeakMap();
+async function cacheSecret(env) {
+  const o = await env.BUCKET.get(CACHE_SECRET_KEY);
+  if (o) { const t = (await o.text()).trim(); if (/^[0-9a-f]{64}$/.test(t)) return Uint8Array.from(t.match(/../g).map(h => parseInt(h, 16))); }
+  const b = crypto.getRandomValues(new Uint8Array(32)), hex = [...b].map(x => x.toString(16).padStart(2, "0")).join("");
+  await env.BUCKET.put(CACHE_SECRET_KEY, hex, { httpMetadata:{ contentType:"text/plain" } });
+  const again = (await (await env.BUCKET.get(CACHE_SECRET_KEY)).text()).trim();   // two first requests at once: both use what was stored
+  return Uint8Array.from(again.match(/../g).map(h => parseInt(h, 16)));
+}
 // P3: summaries of the last state answers per viewer, for refreshes that send only the differences (see worker/modules/p3.js).
 const STATE_DELTAS = new WeakMap(), deltasFor = bucket => { let m = STATE_DELTAS.get(bucket); if (!m) STATE_DELTAS.set(bucket, m = P3.deltaMemo()); return m; };
 async function apiCore(request, env, path) {
@@ -8596,6 +8607,20 @@ async function apiCore(request, env, path) {
   if (path === "/api/v3/sync" && email && request.method === "GET") {
     const object = typeof env.BUCKET.head === "function" ? await env.BUCKET.head(KEY) : await env.BUCKET.get(KEY);
     return new Response(JSON.stringify({ etag:object?.etag || "" }), { headers:{ "Content-Type":"application/json", "Cache-Control":"no-store" } });
+  }
+  // P4 (pilot, flag local_cache): the key that encrypts this person's copy of the state in their browser. Derived from a random secret kept in
+  // the store (never in the state) and the person's email; the browser keeps it in memory only. Only an active profile gets it. Answered
+  // before the state is read: whether the flag is on and who is active is remembered per state version tag.
+  if (path === "/api/p4/cache-key" && email && request.method === "GET") {
+    const noStore = { "Cache-Control":"no-store" }, head = typeof env.BUCKET.head === "function" ? await env.BUCKET.head(KEY) : null, tag = head?.etag || "";
+    let gate = CACHE_GATES.get(env.BUCKET);
+    if (!gate || !tag || gate.tag !== tag) { const st = (await load(env)).state; gate = { tag, on:flagOn(st, "local_cache"), active:new Set((st.profiles || []).filter(p => p.active).map(p => p.email)) }; if (tag) CACHE_GATES.set(env.BUCKET, gate); }
+    if (!gate.active.has(email)) return Response.json({ on:false }, { status:403, headers:noStore });
+    if (!gate.on) return Response.json({ on:false }, { headers:noStore });
+    const hk = await crypto.subtle.importKey("raw", await cacheSecret(env), { name:"HMAC", hash:"SHA-256" }, false, ["sign"]);
+    const raw = new Uint8Array(await crypto.subtle.sign("HMAC", hk, new TextEncoder().encode("literasift-cache|" + email)));
+    const id = (await sha256Hex("literasift-cache-id|" + email)).slice(0, 24);
+    return Response.json({ on:true, id, key:btoa(String.fromCharCode(...raw)) }, { headers:noStore });
   }
   const { object:stateObject, state } = await load(env);
   // The owner initializes the first profile while the Site is owner-private.
@@ -18472,11 +18497,13 @@ function animate(){
   requestAnimationFrame(()=>document.querySelectorAll("[data-width]").forEach(el=>el.style.width=el.dataset.width+"%"));
 }
 async function refresh(){
+  if(!data&&window.lsp4){const c=await window.lsp4.cached().catch(()=>null);if(c){try{data=c;data.accounts={users:{},mail:false};data.stale=true;render();window.lsp4.stale(true);}catch(e){data=undefined;window.lsp4.stale(false);}}}
   const lean=window.lsp3&&data&&data.etag&&flagOnC("delta_refresh")?await window.lsp3.next(data).catch(()=>null):null;
   data=lean||await api("state");
   data.accounts={users:{},mail:false};
   if(data.config.accounts&&data.viewer.role==="manager")data.accounts=await api("/host/users").catch(()=>data.accounts);
   render();
+  if(window.lsp4){window.lsp4.stale(false);if(flagOnC("local_cache"))window.lsp4.save(data);}
 }
 function showLink(title,note,link){
   $("linktitle").textContent=title;$("linknote").textContent=note;$("linkvalue").value=link;
@@ -19334,7 +19361,8 @@ document.addEventListener("submit",async event=>{
   catch(error){message(error.message,true);if(route==="review")$("dialog").close();if(route==="import"||route==="pull")await refresh().catch(()=>{});}
   finally{button.disabled=false;}
 });
-refresh().catch(error=>message(error.message,true));
+// The first load waits for the page's other scripts (P4 paints from the browser copy first); they are inline, so this is immediate.
+{const boot=()=>refresh().catch(error=>{if(window.lsp4)window.lsp4.stale(false);message(error.message,true);});if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",boot);else boot();}
 </script></html>`;
 
 const importTool = {
@@ -19397,7 +19425,7 @@ async function portalPage(request, env, path) {
 }
 // LiteraSift 3.0: the design tokens (--ls-*) and the 3.0 workspace script are added after the main page script. They are joined here, outside
 // the page template, so the script source needs no template escaping; a replacer function keeps "$" sequences in it literal.
-const appPage = html.replace("</script></html>", () => "</script><style>" + tokensCss(":root") + WORKBENCH_CSS + OPS_CSS + P1_CSS + P2_CSS + "</style><script>" + WORKBENCH_SCRIPT + "</script><script>" + OPS_SCRIPT + "</script><script>" + P1_SCRIPT + "</script><script>" + P2_SCRIPT + P3_SCRIPT + "</script></html>");
+const appPage = html.replace("</script></html>", () => "</script><style>" + tokensCss(":root") + WORKBENCH_CSS + OPS_CSS + P1_CSS + P2_CSS + P4_CSS + "</style><script>" + WORKBENCH_SCRIPT + "</script><script>" + OPS_SCRIPT + "</script><script>" + P1_SCRIPT + "</script><script>" + P2_SCRIPT + P3_SCRIPT + P4_SCRIPT + "</script></html>");
 // P2: the light queue page (fast_queue flag). It carries no data; the list comes from /api/p2/queue.
 const QUEUE_PAGE = queuePage(tokensCss(":root"));
 export default {

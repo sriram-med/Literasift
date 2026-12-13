@@ -296,7 +296,7 @@ async function handler(req, res) {
     return send(res, 303, "", { Location: "/", "Set-Cookie": cookieFor(email, users[email].v) });
   }
   if (path === "/logout" && req.method === "POST") { const who = readSession(req)?.email; if (who) await record(who, "logout"); }
-  if (path === "/logout" && req.method === "POST") return send(res, 303, "", { Location: "/login", "Set-Cookie": "ls=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0" + (secureCookie ? "; Secure" : "") });
+  if (path === "/logout" && req.method === "POST") return send(res, 303, "", { Location: "/login", "Set-Cookie": "ls=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0" + (secureCookie ? "; Secure" : ""), "Clear-Site-Data": "\"storage\"" });
 
   // Password recovery: always answers the same way so it cannot be used to discover which emails have accounts.
   if (path === "/forgot" && req.method === "GET") return send(res, 200, forgotPage(), html);
