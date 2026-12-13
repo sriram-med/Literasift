@@ -76,6 +76,21 @@ export const FLAGS = [
   { id:"ops_readiness", area:"Fast and operable (P2 pilot)", default:false,
     label:"Operational readiness",
     description:"An Operations view of which pull, evidence, review or delivery step is blocked and who owns it; opt-in alerts (only for steps a manager approved) that are sent once per set of blockers and carry no article, client or patient details; and the result of the latest isolated restore rehearsal." },
+  { id:"intel_agents", area:"Intelligence (4.0)", default:false,
+    label:"Scheduled intelligence agents",
+    description:"Runs the 4.0 agents on a schedule (every 20 to 60 minutes, never while a pull is running). They read a copy of the data, raise findings with their evidence and propose recovery actions that a manager approves; they change no article, review or case and call no model. When off, a manager can still run an agent from the console." },
+  { id:"intel_surveillance", area:"Intelligence (4.0)", default:true,
+    label:"Surveillance watch agent",
+    description:"Pulls of the last 30 days that did not reconcile, evidence still missing an hour after a pull, and active molecules that no search covers. Proposes the existing pull repair and evidence retry." },
+  { id:"intel_extraction", area:"Intelligence (4.0)", default:true,
+    label:"Clinical evidence builder agent",
+    description:"For open articles with full text: document structure, tables with their headers, references, supplementary files, citation context and language, and a clinical graph scoped to each patient. Flags evidence that crosses between patients and weak source text." },
+  { id:"intel_quality", area:"Intelligence (4.0)", default:true,
+    label:"Consistency checker agent",
+    description:"Statements in a case, or between a case and its article, that cannot both be true. Flags them for the reviewer and never changes the case." },
+  { id:"intel_operations", area:"Intelligence (4.0)", default:true,
+    label:"Operations watch agent",
+    description:"Overdue, ownerless, returned and stuck review items, people above capacity, and how long the open backlog takes at the recent closing rate." },
 ];
 const byId = new Map(FLAGS.map(f => [f.id, f]));
 export function flagOn(state, id) {
