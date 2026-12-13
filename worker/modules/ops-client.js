@@ -64,6 +64,7 @@ export function opsClient() {
       const k = e.target.closest("[data-ls3kind]"); if (k) { ops.kind = ops.kind === k.dataset.ls3kind ? "" : k.dataset.ls3kind; loadOps(); return; }
       const o = e.target.closest("[data-ls3open]"); if (o) { openItem(o.dataset.ls3open); return; }
       const ag = e.target.closest("[data-ls3agent]"); if (ag) { agentAct(ag); return; }
+      const rc = e.target.closest("[data-ls3rc]"); if (rc) { drawRc(rc.dataset.ls3rc); return; }
       if (e.target.closest("[data-ls3more]")) { loadOps(true); return; }
       if (e.target.closest("#ls3opsclose")) d.close();
     });
@@ -103,7 +104,31 @@ export function opsClient() {
       '<div class="ls3-row">' + ov.agents.map(a => '<button type="button" class="btn outline sm" data-ls3agent="run" data-id="' + E(a.id) + '" title="' + E(a.description) + '">Run ' + E(a.label) + (a.openFindings ? " (" + num(a.openFindings) + ")" : "") + "</button>").join("") + "</div>";
     const props = p.proposals.length ? "<h3>Waiting for your approval</h3>" + p.proposals.map(x => '<div class="ls3-prop"><b>' + E(x.label) + "</b><div>" + E(x.reason) + '</div><div class="ls3-row"><button type="button" class="btn sm" data-ls3agent="approve" data-id="' + E(x.id) + '">Approve and run</button><button type="button" class="btn outline sm" data-ls3agent="reject" data-id="' + E(x.id) + '">Reject</button></div></div>').join("") : "";
     const rows = f.findings.length ? '<table class="ls3-otab"><thead><tr><th>Finding</th><th>Severity</th><th>Seen</th><th></th></tr></thead><tbody>' + f.findings.map(x => "<tr><td><b>" + E(x.title) + "</b>" + (x.detail ? '<div class="sub">' + E(x.detail) + "</div>" : "") + "</td><td>" + E(SEV[x.severity] || x.severity) + "</td><td>" + E(time(x.lastSeen)) + (x.occurrences > 1 ? " · " + num(x.occurrences) + "×" : "") + '</td><td><button type="button" class="btn outline sm" data-ls3agent="dismiss" data-id="' + E(x.id) + '">Dismiss</button></td></tr>').join("") + "</tbody></table>" : '<p class="sub">No open findings.</p>';
-    return agents + props + "<h3>Open findings" + (f.total > f.findings.length ? " (first " + num(f.findings.length) + " of " + num(f.total) + ")" : "") + "</h3>" + rows;
+    const views = '<h3>Look closer</h3><div class="ls3-row">' + [["qc", "QC priorities"], ["patterns", "QC patterns"], ["plan", "Due dates and room"], ["signals", "Drug-event patterns"]]
+      .map(([k, l]) => '<button type="button" class="btn outline sm" data-ls3rc="' + k + '">' + l + "</button>").join("") + '</div><div id="ls3rc" aria-live="polite"></div>';
+    return agents + props + views + "<h3>Open findings" + (f.total > f.findings.length ? " (first " + num(f.findings.length) + " of " + num(f.total) + ")" : "") + "</h3>" + rows;
+  }
+  // 4.0 RC views: read-only tables from the /api/v4 routes, inside this tab.
+  async function drawRc(kind) {
+    const box = byId("ls3rc"); if (!box) return; box.innerHTML = '<p class="sub">Loading…</p>';
+    const tbl = (head, rows) => rows.length ? '<table class="ls3-otab"><thead><tr>' + head.map(h => "<th>" + E(h) + "</th>").join("") + "</tr></thead><tbody>" + rows.map(r => "<tr>" + r.map(c => "<td>" + c + "</td>").join("") + "</tr>").join("") + "</tbody></table>" : '<p class="sub">Nothing to show.</p>';
+    const why = f => (f || []).map(x => E(x.text) + " (" + num(x.points) + ")").join("<br>");
+    try {
+      if (kind === "qc") { const r = await getJson("/api/v4/qc/priorities");
+        box.innerHTML = '<p class="sub">' + E(r.note) + "</p>" + tbl(["Item", "Priority", "Why"], r.items.slice(0, 60).map(x => [E(x.kind === "case" ? "Case " + (x.number || x.id) : "PMID " + x.pmid + (x.title ? ": " + x.title : "")), E(x.level) + " · " + num(x.score), why(x.factors)])); }
+      else if (kind === "patterns") { const r = await getJson("/api/v4/qc/patterns");
+        box.innerHTML = '<p class="sub">' + E(r.note) + " Team: " + num(r.team.returned) + " returned of " + num(r.team.checked) + " checked.</p>" +
+          tbl(["Root cause", "Returns", "Trend", "Codes"], r.causes.map(c => [E(c.label), num(c.returns), E(c.trend), c.codes.map(x => E(x.code) + " (" + num(x.n) + ")").join(", ")])) +
+          tbl(["Person", "Checked", "Returned", "Rate", "Most common cause"], r.people.map(p => [E(p.name), num(p.checked), num(p.returned), p.enough ? num(p.rate) + "%" : "fewer than " + num(r.minSample) + " checked", p.topCause ? E(p.topCause.label) : ""])); }
+      else if (kind === "plan") { const r = await getJson("/api/v4/ops/plan");
+        box.innerHTML = '<p class="sub">' + E(r.note) + " " + E(r.late.method) + "</p><p>Open screening and QC work clears in " + (r.simulation.now.daysToClear === null ? "no forecast (no recent decisions)" : num(r.simulation.now.daysToClear) + " days") + " at " + num(r.simulation.now.perDay) + " decisions a day.</p>" +
+          tbl(["PMID", "Holder", "Due", "Done at this pace"], r.late.items.slice(0, 40).map(x => [E(x.pmid), E(who(x.owner)), E(x.dueAt), E(x.projected || "no pace")])) +
+          "<h3>Could move</h3>" + tbl(["PMID", "From", "To", "Why"], r.suggestions.slice(0, 40).map(x => [E(x.pmid), E(x.from ? who(x.from) : "nobody"), E(x.toName), E(x.reason)])); }
+      else if (kind === "signals") { const r = await getJson("/api/v4/signals");
+        box.innerHTML = '<p class="sub">' + E(r.note) + (r.register ? " " + E(r.register) : "") + "</p>" +
+          tbl(["Product", "Event", "Patients", "Serious unlisted", "Why"], r.emerging.patterns.slice(0, 40).map(x => [E(x.product), E(x.event), num(x.patients), num(x.seriousUnlisted), x.reasons.map(y => E(y.text)).join("<br>")])) +
+          "<h3>All pairs, duplicates counted once</h3>" + tbl(["Product", "Event", "Patients", "Reports", "Serious unlisted"], r.pairs.rows.slice(0, 60).map(x => [E(x.product), E(x.event), num(x.patients), num(x.reports), num(x.seriousUnlisted)])); }
+    } catch (err) { box.innerHTML = '<p class="ls3-warn">' + E(err.message) + "</p>"; }
   }
   async function agentAct(b) {
     const id = b.dataset.id, kind = b.dataset.ls3agent, post = (path, body) => fetch(path, { method:"POST", headers:{ "Content-Type":"application/json", Accept:"application/json" }, body:JSON.stringify(body) }).then(async r => { const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error || "HTTP " + r.status); return j; });

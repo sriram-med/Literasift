@@ -87,3 +87,58 @@ Model gateway and provider routing, embeddings and semantic search, medical reas
 ### Rollback
 
 Each part is inert until used. The AI gate changes nothing until a manager saves a provider policy, and deleting `settings.ai.gateway` returns to 3.0 behaviour. Search and reasoning are read-only routes. To remove everything, revert the merge commit.
+
+## 4.0 RC
+
+RC builds on two things already in the product: the signal review register and Operations tab from the P2 pilot (merged on 13 Dec), and the QC sampling policy from 3.0. It adds no new signal workspace and no new operations page. Promoting a pattern to a signal review still goes through Insights and the P2 register, and a medical reviewer decides it.
+
+### What it adds
+
+| Audit items | What was built | Where |
+|---|---|---|
+| G49 pre-submission | **Readiness before approval:** one list for each case, combining its own checks, the literature checks, contradictions (Alpha), open QC flags, missing reviewer causality per product and event, missing listedness, uncoded events and the evidence gaps from causality reasoning (Beta). Items are graded blocking, should or could. It is advice: it blocks nothing, and approval and e-signature keep their own checks. | `intel/qc.js`, `GET /api/v4/case/<id>/readiness` (case access rules) |
+| G50–52 risk-based QC | **QC priority:** fixed points with the reason for each, for cases at QC and screening decisions waiting for QC. The heaviest factor is a rejection where the evidence builder linked a suspect product to an event in the article's own patients. The order is a suggestion only: it does not change who is sampled for QC, and nothing is skipped because of it. The factor based on a screener's history is shown to managers only. | `GET /api/v4/qc/priorities` (managers) |
+| G53, G54, G51 patterns and root causes | **Return rates by root cause:** every QC return code maps to one of seven root-cause classes, using a fixed and visible mapping. "Other" stays unclassified. Each class has a trend between the two halves of the period. Rates per person appear only after 10 checked decisions, and are labelled as not a performance rating. Also shows potential ICSRs that medical review later found not reportable. | `GET /api/v4/qc/patterns` (managers) |
+| H57, H59, H61 drug-event counts | **Drug-event counts:** counts per client, product and event. Duplicates and follow-ups count once, through the case links reviewers confirm. Cases closed as not valid, pulled in error or archived as duplicates are left out. Serious, unlisted and special-situation counts are by patient. Every view is labelled "context only… not incidence… not proof of a signal". | `intel/signals.js`, `GET /api/v4/signals` (only cases the viewer may open) |
+| H58 emerging patterns | **Emerging patterns,** in three kinds: pairs first seen in the last 90 days with at least 2 patients; at least 3 patients and at least twice what the previous 365 days would predict; a first serious unlisted report. The thresholds are returned with every result. | same, and the new **Signal watch** agent (daily) |
+| H60 special situations | **Special situation trends:** patients per month for 12 months, by client, product and situation. | `GET /api/v4/signals` |
+| H64 safety topics | **Safety topics:** managers name a topic and its terms for one client, optionally one product. A term matches only as a whole phrase or one of its listed synonyms, never as one loose word. The Signal watch lists new articles from the last 30 days. | `GET/POST /api/v4/topics`, `GET /api/v4/topics/<id>/matches` |
+| H63 aggregate reporting | **Literature section of a periodic report (PSUR/PBRER), as data for its author:** articles screened, potential ICSRs, exclusions, patients, serious and serious unlisted counts, the reference list with its cases, all drug-event pairs, and pairs new in the period. Available as JSON or CSV. There is no generated narrative; the text and the medical assessment are the author's. | `GET /api/v4/aggregate/literature?client=&from=&to=&product=&format=csv` (managers) |
+| I65–67, I71, I72 planning | **Planning:** each person's pace (screening and QC decisions per day over 14 days), and which open items will probably miss their due date at that pace in the next 14 days. It suggests moving unheld or likely-late screening items to someone who covers the client and has room, within capacity and skipping anyone away. A what-if shows days to clear with people added or away, alongside a short ranked list of what to do next. | `intel/ops-plan.js`, `GET /api/v4/ops/plan` (managers) |
+| A, I70 approval | **Reassignment through approval:** the operations watch now raises each suggested move as a proposal, using a new action `assign.reassign`. It is never approvable in advance; a manager approves each one, and it runs through the existing `/api/reassign` step with its reason check and audit entry. | `intel/orchestrator.js`, `intel/agents.js` |
+| Console | **Look closer:** four buttons inside the existing Agent findings tab: QC priorities, QC patterns, due dates and room, and drug-event patterns. No new page. | `worker/modules/ops-client.js` |
+
+New flag: `intel_signals` (on, but like every agent it runs on a schedule only when `intel_agents` is on).
+
+### Not in RC, and why
+
+- **Disproportionality statistics** (PRR, ROR, EBGM) are not computed. Literature case counts have no valid denominator, so the views show counts with thresholds and say so.
+- **Matching products across brand and ingredient names** in the counts uses the case's own product names, lowercased. The drug knowledge base links names, but counts are not merged through it yet, so one ingredient under two brands shows as two rows.
+- **Safety topics read titles and abstracts only.** Full-text passages are searched in evidence search (Beta) but not in topic monitoring.
+- **A readiness panel inside the case screen** is not added. Readiness is available through the route for now; showing it in the case screen is a Stable item.
+- **The P2 Operations tab and the 4.0 planning** stay separate views of the same queue. Merging them is a Stable item.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| Full suite | 639 tests: 635 pass, 0 fail, 4 skipped. That includes 12 new tests in `test/v4-rc.test.mjs`, and two Alpha tests updated for the fifth agent. |
+| `npm run build` and `npm run validate` | Pass |
+| Access | Readiness follows case access and hides the screener factor from non-managers. Signal counts include only the cases the viewer may open. QC, topics, aggregate and plan views are for managers only. |
+| Reassignment | A proposal moves nothing until a manager approves it. It then runs through `/api/reassign` and appears in the item's history. |
+
+Synthetic benchmarks in this build container, not production (mean of 5 runs, pure computation without storage reads):
+
+| Computation | Size | Time |
+|---|---|---|
+| Duplicate-adjusted pair table | 20,000 cases | 124 ms |
+| Emerging patterns | 20,000 cases | 158 ms |
+| Special situation trends | 20,000 cases | 3 ms |
+| QC records and patterns | 50,000 screening items | 30 ms |
+| Pace, due-date forecast and suggestions | 20,000 open items, 30 people | 28 ms |
+
+The routes also normalise each case before counting, and the QC priority list reads up to 500 article records from storage. Neither was measured at this scale.
+
+### Rollback
+
+All RC routes only read, except saving a safety topic (stored in `intel/topics.json`, audited) and an approved reassignment (the existing step, audited). Turning off `intel_signals` stops the Signal watch. The operations watch raises reassignment proposals only when it runs, and each needs approval. To remove RC entirely, revert the merge commit; `intel/topics.json` is then ignored.
