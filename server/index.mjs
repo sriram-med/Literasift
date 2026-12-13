@@ -580,6 +580,12 @@ env.BACKUP_NOW = async () => { await backupDaily(); return backupStatus(); };
 env.BACKUP_TEST = async () => { const st = await backupStatus(); const f = (st.files || [])[0]; if (!f) return backupStatus({ test: { at: new Date().toISOString(), ok: false, reason: "no backup yet" } }); return backupStatus({ test: { ...(await testBackup(dataDir + "/backups/" + f.name)), file: f.name } }); };
 // P2: restore the newest backup into an isolated temporary folder and check it (state, evidence hashes, signatures, issued packs, resumable jobs).
 env.RESTORE_REHEARSAL = async () => { const report = await rehearseRestore({ dataDir, worker }); await env.BUCKET.put("system/restore-rehearsal.json", JSON.stringify(report), { httpMetadata: { contentType: "application/json" } }); return report; };
+// 4.0 Stable: what the go-live check shows about the host (Node version, free disk under the data folder, memory, store). No paths or names leave the server.
+env.HOST_INFO = async () => {
+  const os = await import("node:os"), { statfs } = await import("node:fs/promises");
+  let diskFreeBytes = null; try { const st = await statfs(dataDir); diskFreeBytes = Number(st.bavail) * Number(st.bsize); } catch { /* not available on this platform */ }
+  return { node: process.version, diskFreeBytes, memFreeBytes: os.freemem(), memTotalBytes: os.totalmem(), uptimeS: Math.round(process.uptime()), store: useSqlite ? "sqlite" : "file" };
+};
 setTimeout(() => backupDaily().catch(err => console.error("Backup:", err.message)), 90000);
 setInterval(() => backupDaily().catch(err => console.error("Backup:", err.message)), 24 * 3600000);
 // Verify the whole audit chain every day and record the result, so tampering is noticed without anyone having to look.

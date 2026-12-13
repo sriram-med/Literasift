@@ -13,7 +13,9 @@ import { lifecycleSnapshot, diffLifecycle, queueLifecycleEvents } from "./module
 import { recordRev } from "./modules/models.js";
 import { v3Api } from "./modules/v3-api.js";
 import { intelApi, makeExecutor } from "./modules/intel/intel-api.js";
-import { runApproved as intelRunApproved, appendEvents as intelAppendEvents } from "./modules/intel/orchestrator.js";
+import { runApproved as intelRunApproved, appendEvents as intelAppendEvents, listJobs as intelListJobs, readJson as intelReadJson } from "./modules/intel/orchestrator.js";
+import { platformChecks } from "./modules/intel/platform.js";
+import { ORG_KEY } from "./modules/org.js";
 import { decide as gatewayDecide, maskMessages as gatewayMask, injectionScan as gatewayScan } from "./modules/intel/gateway.js";
 import { readLifecycle as intelReadLifecycle, reviewState as intelReviewState } from "./modules/lifecycle.js";
 import { rootOf as intelRootOf } from "./modules/intel/signals.js";
@@ -39,9 +41,22 @@ const DAY_FMT = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" });
 let dayCache = { sec:-1, value:"" };
 const day = () => { const sec = Math.floor(Date.now() / 1000); if (sec !== dayCache.sec) dayCache = { sec, value:DAY_FMT.format(new Date(sec * 1000)) }; return dayCache.value; };
 const json = (data, status = 200) => Response.json(data, { status, headers: { "Cache-Control":"no-store" } });
+// 4.0 Stable: the text of the main document as this process last read or wrote it, with its version tag. A load first asks the store for the
+// tag only (head); when it still matches, the text is parsed from memory instead of being read and decoded again. Every load still parses a
+// fresh copy, so a change made by one request never leaks into another. STATE_TEXT_CACHE=off turns it off.
+const stateTexts = new WeakMap();
+const textCacheOn = env => env.STATE_TEXT_CACHE !== "off" && typeof env.BUCKET?.head === "function";
 async function load(env) {
+  const cached = textCacheOn(env) ? stateTexts.get(env.BUCKET) : null;
+  if (cached) {
+    const head = await env.BUCKET.head(KEY).catch(() => null);
+    if (head && head.etag === cached.etag) return { object:head, state: migrateToClients(JSON.parse(cached.text)) };
+  }
   const object = await env.BUCKET.get(KEY);
-  return { object, state: migrateToClients(object ? await object.json() : blank()) };
+  if (!object) return { object, state: migrateToClients(blank()) };
+  const text = await object.text();
+  if (textCacheOn(env)) stateTexts.set(env.BUCKET, { etag:object.etag, text });
+  return { object, state: migrateToClients(JSON.parse(text)) };
 }
 // ---- Clients replace portfolios. A client is the only grouping: molecules belong to a client, people are given roles per client, queues and the Library are
 // grouped by client, then molecule. Internally the old "portfolio" field now always holds the client's name (or "No client"), so every rule keyed on it keeps working.
@@ -122,10 +137,12 @@ async function writeOnce(env, mutate) {
     // 3.0: the workflow state of every review item and case before the change, so the change can be recorded as lifecycle events.
     const track = flagOn(state, "lifecycle_events"), before = track ? lifecycleSnapshot(state) : null;
     const value = mutate(state);
-    const saved = await env.BUCKET.put(KEY, JSON.stringify(state), {
+    const text = JSON.stringify(state);
+    const saved = await env.BUCKET.put(KEY, text, {
       onlyIf: object ? { etagMatches: object.etag } : { etagDoesNotMatch: "*" }
     });
     if (saved) {
+      if (saved.etag && textCacheOn(env)) stateTexts.set(env.BUCKET, { etag:saved.etag, text });
       if (track) { try { const events = diffLifecycle(before, state); if (events.length) { const flushed = queueLifecycleEvents(env.BUCKET, events); if (env.LIFECYCLE_SYNC) await flushed; } } catch { /* recording never blocks the write */ } }
       return value;
     }
@@ -8555,12 +8572,13 @@ async function v4Route(request, env, path, { state, viewer, email, manager, serv
     await write(env, data => { data.settings ||= {}; data.settings.intel = { ...(data.settings.intel || {}), autoApprove:list, autoApproveBy:list.length ? email : "", autoApproveAt:new Date().toISOString() }; });
     await audit(env, { by:email, action:"intel.policy", target:"Agent auto-approval", detail:{ autoApprove:list } });
   };
+  const saveOrgs = async (registry, action, target, detail) => { await env.BUCKET.put(ORG_KEY, JSON.stringify(registry), { httpMetadata:{ contentType:"application/json" } }); await audit(env, { by:email, action:"org." + action, target, detail }); };
   const saveTopic = async (topic, action) => { await audit(env, { by:email, action:"intel.topic." + action, target:topic.label || topic.id, detail:topic }); };
   const saveGateway = async policy => {
     await write(env, data => { data.settings ||= {}; data.settings.ai ||= {}; data.settings.ai.gateway = { ...policy, updatedBy:email, updatedAt:new Date().toISOString() }; });
     await audit(env, { by:email, action:"ai.gateway", target:"AI provider policy", detail:policy });
   };
-  return intelApi(request, path, { state, viewer, email, manager, service, mayAccess, caseVisible, flagOn, json, bucket:env.BUCKET, deps, execute, runApproved, busy, savePolicy, saveGateway, saveTopic });
+  return intelApi(request, path, { state, viewer, email, manager, service, mayAccess, caseVisible, flagOn, json, bucket:env.BUCKET, deps, execute, runApproved, busy, savePolicy, saveGateway, saveTopic, saveOrgs, flagList:FLAGS.map(f => ({ id:f.id, on:flagOn(state, f.id) })) });
 }
 async function apiCore(request, env, path) {
   const email = request.headers.get("oai-authenticated-user-email")?.toLowerCase();
@@ -10003,6 +10021,13 @@ async function apiCore(request, env, path) {
     add("Safety", "Restore test", test?.ok ? "ok" : test ? "fail" : "warn", test ? (test.ok ? "passed " + String(test.at).slice(0, 10) : "failed: " + (test.reason || "")) : "never run", test?.ok ? "" : "Press 'Test the latest backup' in Settings. A backup that was never restored is not proven.");
     let chain = null; try { chain = await verifyAuditChain(env); } catch { /* shown as a warning */ }
     add("Safety", "Audit trail intact", chain?.ok ? "ok" : chain ? "fail" : "warn", chain ? (chain.ok ? chain.entries_checked + " entries verified" : "broken: " + (chain.reason || "")) : "could not be checked", chain?.ok ? "" : "Do not go live until this is understood.");
+    // 4.0 Stable: security, capacity, host, restore rehearsal, agents, organisations and client setup (modules/intel/platform.js).
+    try {
+      const head = env.BUCKET.head ? await env.BUCKET.head(KEY).catch(() => null) : null;
+      const [jobs, registry, rehearsal] = await Promise.all([intelListJobs(env.BUCKET).catch(() => []), intelReadJson(env.BUCKET, ORG_KEY, null).then(r => r.value).catch(() => null), env.BUCKET.get("system/restore-rehearsal.json").then(r => r ? r.json() : null).catch(() => null)]);
+      const host = typeof env.HOST_INFO === "function" ? await env.HOST_INFO().catch(() => null) : null;
+      for (const c of platformChecks({ env, state, stateBytes:Number.isFinite(head?.size) ? head.size : null, host, jobs, registry, rehearsal })) checks.push(c);
+    } catch (err) { add("Safety", "Platform checks", "warn", "could not run: " + String(err?.message || err).slice(0, 120), ""); }
     const order = { fail:0, warn:1, ok:2 }; checks.sort((a, b) => order[a.status] - order[b.status]);
     return json({ checks, counts:{ fail:checks.filter(c => c.status === "fail").length, warn:checks.filter(c => c.status === "warn").length, ok:checks.filter(c => c.status === "ok").length }, at:new Date().toISOString() });
   }
