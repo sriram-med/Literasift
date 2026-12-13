@@ -1,0 +1,29 @@
+# LiteraSift: tests, build, artifact validation and the 4.0 acceptance run on every pull request and on the live branch.
+# Synthetic data only; no secrets are used and nothing is deployed from here (deployment stays with the host's updater after a merge).
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [claude/vigilant-planck-42pjio]
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Tests
+        run: npm test
+      - name: Build
+        run: npm run build
+      - name: Validate the built artifact
+        run: npm run validate
+      - name: Acceptance (4.0 intelligence safety)
+        run: npm run acceptance

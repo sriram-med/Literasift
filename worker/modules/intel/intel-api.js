@@ -16,6 +16,7 @@ import { qcRecords, qcPatterns, crossWorkflow, caseRisk, screeningRisk, submissi
 import { pairTable, emerging, specialTrends, topicMatches, validateTopic, literatureSection, literatureCsv, SIGNALS_VERSION, CONTEXT_NOTE } from "./signals.js";
 import { paceOf, breachForecast, allocationSuggestions, simulate, recommendations, OPS_PLAN_VERSION } from "./ops-plan.js";
 import { update } from "./orchestrator.js";
+import { ORG_KEY, ORG_VERSION, emptyRegistry, validateOrg, validatePlatform, saveOrg, removeOrg, boundaryReport, onboarding, tenantConfig } from "../org.js";
 
 export const AGENTS = registry(ALPHA_AGENTS);
 const settingsOf = state => state.settings?.intel || {};
@@ -129,6 +130,40 @@ export async function intelApi(request, path, ctx) {
 
   // ---- the agent console: managers only ----
   if (!manager) return json({ error:"Manager access required." }, 403);
+
+  // ---- organisations, client onboarding and tenant configuration (4.0 Stable). Recording an organisation moves and hides nothing. ----
+  if (path === "/api/v4/orgs" && method === "GET") {
+    const registry = (await readJson(bucket, ORG_KEY, null)).value || emptyRegistry();
+    return json({ version:ORG_VERSION, registry, boundary:boundaryReport(state, registry),
+      clients:(state.clients || []).map(c => ({ id:c.id, name:c.name, ready:Boolean(onboarding(state, c)?.ready) })) });
+  }
+  if (path === "/api/v4/orgs" && method === "POST") {
+    let registry = (await readJson(bucket, ORG_KEY, null)).value || emptyRegistry();
+    // Once platform managers are named, only they may change the organisations.
+    if ((registry.platform || []).length && !registry.platform.includes(String(email || "").toLowerCase())) return json({ error:"Only a platform manager can change organisations." }, 403);
+    if (body.action === "remove") {
+      const id = String(body.id || "");
+      if (!(registry.organisations || []).some(o => o.id === id)) return json({ error:"Organisation not found." }, 404);
+      registry = removeOrg(registry, id); await ctx.saveOrgs(registry, "removed", id, {});
+    } else if (body.action === "platform") {
+      const r = validatePlatform(body.people); if (r.error) return json({ error:r.error }, 400);
+      if (r.platform.length && !r.platform.includes(String(email || "").toLowerCase())) return json({ error:"Include yourself, so someone can still change organisations." }, 400);
+      registry = { ...registry, platform:r.platform }; await ctx.saveOrgs(registry, "platform", "Platform managers", { people:r.platform });
+    } else {
+      const r = validateOrg(body.org || body, state); if (r.error) return json({ error:r.error }, 400);
+      registry = saveOrg(registry, r.org); await ctx.saveOrgs(registry, "saved", r.org.name, r.org);
+    }
+    return json({ ok:true, registry, boundary:boundaryReport(state, registry) });
+  }
+  if (path === "/api/v4/onboarding" && method === "GET") {
+    const id = q.get("client");
+    if (id) { const ob = onboarding(state, id); return ob ? json(ob) : json({ error:"Client not found." }, 404); }
+    return json({ clients:(state.clients || []).map(c => onboarding(state, c)) });
+  }
+  if (path === "/api/v4/tenant" && method === "GET") {
+    const cfg = tenantConfig(state, q.get("client") || "", { flags:ctx.flagList || [] });
+    return cfg ? json(cfg) : json({ error:"Client not found." }, 404);
+  }
   // ---- 4.0 RC: QC priorities, patterns, safety topics, the literature section and the operations plan (managers) ----
   if (path === "/api/v4/qc/priorities" && method === "GET") {
     const stats = screenerStats(state, ctx.deps), out = [];

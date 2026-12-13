@@ -142,3 +142,58 @@ The routes also normalise each case before counting, and the QC priority list re
 ### Rollback
 
 All RC routes only read, except saving a safety topic (stored in `intel/topics.json`, audited) and an approved reassignment (the existing step, audited). Turning off `intel_signals` stops the Signal watch. The operations watch raises reassignment proposals only when it runs, and each needs approval. To remove RC entirely, revert the merge commit; `intel/topics.json` is then ignored.
+
+## 4.0 Stable
+
+Stable adds the organisation foundation, platform checks, an acceptance framework, CI and a faster save path. Nothing new appears as a page. The organisation, onboarding and tenant routes are manager-only APIs. The platform lines appear in the existing go-live check (Settings, Safety and go-live).
+
+### What it adds
+
+| Audit items | What was built | Where |
+|---|---|---|
+| J73, J76 organisations | **Organisations, recorded and checked.** Managers record organisations: each one has a name, its clients and its people. Platform managers can be named. Once they are, only they can change organisations, and they cannot remove themselves. A boundary check reports each crossing, with up to five names: a client in two organisations; roles held in another organisation's client or in every client; screening work, cases or allocation teams that cross organisations; people or clients that belong to no organisation; and managers who still see everything. Recording an organisation moves and hides nothing. | `worker/modules/org.js`, `GET/POST /api/v4/orgs` (managers), stored in `org/organisations.json` (not in the main document) and audited |
+| J80 onboarding | **Client setup:** for each client, molecules, saved searches, reference safety documents, screeners, QC and medical reviewers, reporting clock and reference policy, each with where to fix it. A client that cannot run end to end gets a line in the go-live check. | `GET /api/v4/onboarding[?client=]` |
+| J75 tenant configuration | **One client's configuration in one view:** molecules and their search, reference documents, roles and their scope, QC policy, AI provider policy, portal link and flags. Read-only. | `GET /api/v4/tenant?client=` |
+| L95, L97, L98, infra validation | **Platform lines in the go-live check:** the service token and audit anchor key (by length only; values are never read out), the size of the main document against limits set from the benchmark, Node version, free disk, memory and the data store as the host reports them, the full restore rehearsal (monthly), failed agent jobs in the last day, and the organisation boundaries. | `worker/modules/intel/platform.js`; the host reports through `env.HOST_INFO` in `server/index.mjs` |
+| L100 acceptance | **Acceptance framework:** 10 criteria, each one rule from the 4.0 brief, run against the real worker with synthetic data. The criteria: agents leave the main document unchanged; consequential actions can't be approved in advance; proposals wait for a manager; no data crosses between clients; manager routes refuse others; unapproved AI providers get nothing; injected instructions in abstracts change nothing; the audit trail verifies and records organisation changes; organisations move nothing; switching agents off stops the tick. | `scripts/acceptance.mjs`, `npm run acceptance` |
+| L99 release engineering | **CI on every pull request and on the live branch:** tests, build, artifact validation and acceptance. It has read-only permissions, uses no secrets and deploys nothing. Deployment stays with the host's updater after a merge. The repository is public, so GitHub Actions minutes cost nothing. | `.github/workflows/ci.yml` |
+| L92, L94 performance | **A faster save path.** Each process keeps the text of the main document with its version tag. A load asks the store for the tag only, and when it matches, it parses the kept text instead of reading and decoding the document again. Every load still parses a fresh copy, so one request's changes never leak into another. A write by another process or a restore changes the tag and is read at once. `STATE_TEXT_CACHE=off` turns it off. | `load` and `writeOnce` in `worker/index.js` |
+
+### Benchmarks (build container, synthetic data, `bench/perf-baseline.mjs`, median of 3 runs each)
+
+Two runs before the change and two after, on the same machine. Production may differ.
+
+| 20,000 articles (22 MB document) | Before | After |
+|---|---|---|
+| Save one review | 280 ms, 301 ms | 233 ms, 227 ms |
+| Save one review, lifecycle events off | 258 ms, 280 ms | 188 ms, 216 ms |
+| Queue page (`/api/v3/reviews`) | 197 ms, 187 ms | 151 ms, 152 ms |
+| Full state (`/api/state`, 20 MB) | 481 ms, 449 ms | 413 ms, 436 ms |
+| **1,000 articles: save one review** | 25 ms, 25 ms | 17 ms, 17 ms |
+
+A profile of the save path at 20,000 articles shows that most of what remains is parsing and writing the whole document. Moving to per-record storage is the next step for scale, and it is not in this release. The go-live check now warns at 30 MB and fails at 80 MB, so the size is visible before saves become slow.
+
+### Not in Stable, and why
+
+- **Isolation between organisations' managers is not enforced.** It would change what every manager sees, so the boundary check comes first. Enforcing it is a separate, flagged change once the check shows no crossings. Screeners, QC and medical reviewers are already limited to their clients' work.
+- **No workflow builder (J77).** The review stages are part of the validated process. Making them configurable needs its own validation and SK's decision.
+- **No per-record storage (L92).** See the benchmarks above.
+- **No OpenTelemetry export (L95).** The go-live check, the background tasks page and the agent console cover monitoring without a paid or external collector.
+- **No dependency scan.** The app has no third-party npm dependencies (`package.json` lists none), so there is nothing to scan. CI runs the full suite instead.
+- **No readiness panel in the case screen, and no single view merging the P2 Operations tab with 4.0 planning.** Both remain available through their routes.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| Full suite | 648 tests: 644 pass, 0 fail, 4 skipped. That includes 9 new tests in `test/v4-stable.test.mjs`. |
+| `npm run build`, `npm run validate` | Pass |
+| `npm run acceptance` | 10 of 10 criteria pass |
+
+### Rollback
+
+- The organisation layer is the file `org/organisations.json`. Deleting it removes every organisation, and nothing else depends on it.
+- To turn off the text cache, set `STATE_TEXT_CACHE=off` on the host.
+- The platform lines only read.
+- CI can be disabled in the repository's Actions settings.
+- To remove Stable entirely, revert the merge commit.
