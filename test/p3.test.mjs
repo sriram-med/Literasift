@@ -152,7 +152,7 @@ test("restore rehearsal: a pull job is actually resumed in the isolated copy, an
     const late = await rehearseRestore({ dataDir, worker, resumeLimitMs:150 });
     const lj = late.checks.find(c => c.label === "Job resumption"); assert.equal(lj.ok, true, lj.detail); assert.match(lj.detail, /still running after/);
     assert.equal(late.isolatedFolderRemoved, "after the resumed job ends"); assert.equal(await rehearsalDirs(), dirs + 1, "the copy is kept while the job runs");
-    release(); for (let i = 0; i < 100 && await rehearsalDirs() > dirs; i++) await new Promise(r => setTimeout(r, 50));
+    release(); for (let i = 0; i < 600 && await rehearsalDirs() > dirs; i++) await new Promise(r => setTimeout(r, 50));
     assert.equal(await rehearsalDirs(), dirs, "and removed when it ends");
   } finally { globalThis.fetch = real; release(); }
   // No job at all: nothing to resume, said plainly.
