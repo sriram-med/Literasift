@@ -67,6 +67,21 @@ export const FLAGS = [
   { id:"client_policy", area:"Unify screening and Synchrony (P1 pilot)", default:true,
     label:"Client policy and label history",
     description:"Reference documents are versioned by product, market, client, assessment type and effective date, and must be approved before use. Each client has an approved policy (default market, whether a global reference applies). A listedness decision uses only the reference the policy resolves, records unknown when it is missing or ambiguous, and pins the rules, the reference version and the quotation. A US label is never used for another market." },
+  { id:"intel_agents", area:"Intelligence (4.0)", default:false,
+    label:"Scheduled intelligence agents",
+    description:"Runs the 4.0 agents on a schedule (every 20 to 60 minutes, never while a pull is running). They read a copy of the data, raise findings with their evidence and propose recovery actions that a manager approves; they change no article, review or case and call no model. When off, a manager can still run an agent from the console." },
+  { id:"intel_surveillance", area:"Intelligence (4.0)", default:true,
+    label:"Surveillance watch agent",
+    description:"Pulls of the last 30 days that did not reconcile, evidence still missing an hour after a pull, and active molecules that no search covers. Proposes the existing pull repair and evidence retry." },
+  { id:"intel_extraction", area:"Intelligence (4.0)", default:true,
+    label:"Clinical evidence builder agent",
+    description:"For open articles with full text: document structure, tables with their headers, references, supplementary files, citation context and language, and a clinical graph scoped to each patient. Flags evidence that crosses between patients and weak source text." },
+  { id:"intel_quality", area:"Intelligence (4.0)", default:true,
+    label:"Consistency checker agent",
+    description:"Statements in a case, or between a case and its article, that cannot both be true. Flags them for the reviewer and never changes the case." },
+  { id:"intel_operations", area:"Intelligence (4.0)", default:true,
+    label:"Operations watch agent",
+    description:"Overdue, ownerless, returned and stuck review items, people above capacity, and how long the open backlog takes at the recent closing rate." },
 ];
 const byId = new Map(FLAGS.map(f => [f.id, f]));
 export function flagOn(state, id) {

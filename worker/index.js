@@ -12,6 +12,9 @@ import { citationRow, citationSearchFields, citationMatches, citationFacets, cit
 import { lifecycleSnapshot, diffLifecycle, queueLifecycleEvents } from "./modules/lifecycle.js";
 import { recordRev } from "./modules/models.js";
 import { v3Api } from "./modules/v3-api.js";
+import { intelApi, makeExecutor } from "./modules/intel/intel-api.js";
+import { runApproved as intelRunApproved } from "./modules/intel/orchestrator.js";
+import { readLifecycle as intelReadLifecycle } from "./modules/lifecycle.js";
 import { qcPolicyFor, sampledReason, normalizeQcPolicy, qcPolicyReport } from "./modules/qc-policy.js";
 import { OPS_SCRIPT, OPS_CSS } from "./modules/ops-client.js";
 import { boundedMemo, memoByArticle } from "./modules/memo.js";
@@ -8360,10 +8363,39 @@ async function api(request, env, path) {
   }
   return response;
 }
+// ---- LiteraSift 4.0: the intelligence agents (worker/modules/intel). They read a snapshot of the state, keep their own records under intel/
+// in the bucket and change no article, review or case. Recovery actions they propose run through the existing routes as the approving manager. ----
+function intelDeps(env, state) {
+  const openPmids = () => uniq(state.assignments.filter(a => !a.archived && a.status !== "Closed").sort((x, y) => String(y.ird || y.createdAt || "").localeCompare(String(x.ird || x.createdAt || ""))).map(a => a.pmid))
+    .filter(id => state.articles[id]?.fullTextKey && state.articles[id]?.fullTextStatus === "Captured").slice(0, 500);
+  return {
+    readiness:run => batchReadiness(state, run),
+    articleIds:openPmids,
+    revision:pmid => { const a = state.articles[pmid] || {}; return String(a.extraction?.source?.articleRevision || a.evidence?.fulltext?.sha256 || a.fullTextKey || ""); },
+    documentXml:async pmid => { const a = state.articles[pmid]; if (!a?.fullTextKey || !/\.xml$/i.test(a.fullTextKey)) return null; const o = await env.BUCKET.get(a.fullTextKey); return o ? await o.text() : null; },
+    extract:async pmid => { const a = state.articles[pmid]; if (!a) return null; return extractionCurrent(a.extraction, a) ? a.extraction : await extractClinical(withSettings(env, state), a, state); },
+    lifecycleEvents:days => intelReadLifecycle(env.BUCKET, { days }),
+    defaultCapacity:DEFAULT_CAPACITY,
+  };
+}
+async function v4Route(request, env, path, { state, viewer, email, manager, service }) {
+  const busy = (state.runs || []).some(r => r.coverage === "running" && Date.now() - Date.parse(r.time || 0) < 7200000);
+  const deps = intelDeps(env, state);
+  const callRoute = (route, body, by) => api(new Request("http://localhost" + route, { method:"POST", headers:{ "oai-authenticated-user-email":by, "Content-Type":"application/json" }, body:JSON.stringify(body) }), env, route);
+  // An action approved by policy runs as the manager who set the policy; without one recorded it stays proposed.
+  const policyBy = state.settings?.intel?.autoApproveBy || "";
+  const execute = makeExecutor({ callRoute, bucket:env.BUCKET, state, deps });
+  const runApproved = async (p, by) => policyBy ? intelRunApproved(env.BUCKET, p, by, (a, params) => execute(a, params, policyBy)) : null;
+  const savePolicy = async list => {
+    await write(env, data => { data.settings ||= {}; data.settings.intel = { ...(data.settings.intel || {}), autoApprove:list, autoApproveBy:list.length ? email : "", autoApproveAt:new Date().toISOString() }; });
+    await audit(env, { by:email, action:"intel.policy", target:"Agent auto-approval", detail:{ autoApprove:list } });
+  };
+  return intelApi(request, path, { state, viewer, email, manager, service, mayAccess, caseVisible, flagOn, json, bucket:env.BUCKET, deps, execute, runApproved, busy, savePolicy });
+}
 async function apiCore(request, env, path) {
   const email = request.headers.get("oai-authenticated-user-email")?.toLowerCase();
   const service = env.RUN_TOKEN && request.headers.get("Authorization") === "Bearer " + env.RUN_TOKEN;
-  if (!email && !(service && ["/api/scheduled","/api/synchrony-tick","/api/synchrony-stage"].includes(path))) return json({ error:"Sign-in required." }, 401);
+  if (!email && !(service && ["/api/scheduled","/api/synchrony-tick","/api/synchrony-stage","/api/v4/tick"].includes(path))) return json({ error:"Sign-in required." }, 401);
   // 3.0 RC: has anything changed since the page loaded? Answered from the state file's version tag alone, without reading the state,
   // so the page can ask every 30 seconds. The tag is a content hash: it tells nothing about the data. (Flag live_sync is checked by the page.)
   if (path === "/api/v3/sync" && email && request.method === "GET") {
@@ -8381,6 +8413,7 @@ async function apiCore(request, env, path) {
   const viewer = state.profiles.find(p => p.email === email && p.active);
   const manager = viewer?.role === "manager";
   if (!viewer && !service) return json({ error:"Your account needs a Literature Bench profile." }, 403);
+  if (path.startsWith("/api/v4/") && (viewer || (service && path === "/api/v4/tick"))) return v4Route(request, env, path, { state, viewer, email, manager, service:Boolean(service) });
   if (path.startsWith("/api/v3/") && viewer) return v3Api(request, path, { state, viewer, email, manager, mayAccess, caseVisible, rolesIn, flagOn, json, bucket:env.BUCKET, defaultCapacity:DEFAULT_CAPACITY });
   if (request.method === "GET" && path === "/api/state") {
     const nameOf = e => e && activeEmail(state, e) ? { email:e, name:state.profiles.find(p => p.email === e)?.name || e } : null;
