@@ -367,7 +367,7 @@ test("each client is pulled on its own schedule (daily or weekly at a time, Indi
   assert.equal(pc.nextPull, ago(-3) + " 09:00"); assert.equal(pc.lastSlotDone, true);
 });
 
-test("a client counted like PubMed alerts is pulled by the date articles enter PubMed; others stay on publication date", async () => {
+test("a client counted like PubMed alerts is pulled by date added OR publication date; others stay on publication date", async () => {
   const { makeEnv: mk, MANAGER: M, fakeNcbi: fk, withFetch: wf } = await import("./helpers.mjs");
   const ago = n => new Date(Date.now() + 5.5 * 3600000 - n * 864e5).toISOString().slice(0, 10);
   const t = await mk({ clients: [{ id: "n", name: "Navinta" }, { id: "l", name: "Laurus" }], schema: { grouping: "client" },
@@ -377,8 +377,8 @@ test("a client counted like PubMed alerts is pulled by the date articles enter P
   const ncbi = fk([{ pmid: "1", date: ago(1) }]);
   await wf(ncbi.handler, () => t.call(M, "/api/scheduled", { force: true }));
   const terms = ncbi.calls.filter(c => c.startsWith("esearch")).map(c => c.slice(13));
-  assert.ok(terms.some(x => x.includes("carmustine") && x.includes("[crdt]") && !x.includes("[mhda]")), "Navinta by the date added to PubMed, with no MeSH date");
-  assert.ok(!terms.some(x => x.includes("carmustine") && x.includes("[dp]")), "no publication-date search or sweep for Navinta");
+  assert.ok(terms.some(x => x.includes("carmustine") && x.includes("[crdt]") && x.includes("[dp]") && !x.includes("[mhda]")), "Navinta by either date, with no MeSH date");
+  assert.ok(!terms.some(x => x.includes("carmustine") && !x.includes("[dp]")), "every Navinta search includes the publication date");
   assert.ok(terms.some(x => x.includes("trientine") && x.includes("[dp]")), "Laurus stays on publication date");
   const st = await t.state(); assert.ok(st.runs.some(x => x.molecule === "carmustine" && x.mode === "monitor" && x.dateField === "crdt"));
   const s = await t.call(M, "/api/scheduler-status", {}); assert.equal(s.body.perClient.find(x => x.id === "n").countBy, "alerts");
@@ -390,18 +390,20 @@ test("a client counted like PubMed alerts is pulled by the date articles enter P
   assert.equal((await t.state()).clients[0].dateBasis, "crdt");
 });
 
-test("a date-range pull, comparison and count for a client counted like PubMed alerts use the date added to PubMed unless another basis is chosen", async () => {
+test("a date-range pull, comparison and count for a client counted like PubMed alerts use either date (added or published) unless publication date is chosen", async () => {
   const { makeEnv: mk, MANAGER: M, fakeNcbi: fk, withFetch: wf } = await import("./helpers.mjs");
   const ago = n => new Date(Date.now() + 5.5 * 3600000 - n * 864e5).toISOString().slice(0, 10);
   const t = await mk({ clients: [{ id: "n", name: "Navinta", dateBasis: "crdt" }], schema: { grouping: "client" }, watches: [{ portfolio: "Navinta", molecule: "carmustine", query: "((carmustine))", names: [], client: "n" }] });
   const ncbi = fk([{ pmid: "1", date: ago(2) }]);
   const p = await wf(ncbi.handler, () => t.call(M, "/api/pull-client", { client: "n", from: ago(7), to: ago(0) }));
-  assert.equal(p.body.results[0].dateBasis, "crdt"); assert.ok(p.body.results[0].term.includes("[crdt]") && !p.body.results[0].term.includes("[dp]") && !p.body.results[0].term.includes("[mhda]"), p.body.results[0].term);
-  assert.match(p.body.results[0].dateBasisLabel, /like PubMed alerts/);
+  assert.equal(p.body.results[0].dateBasis, "any"); assert.ok(p.body.results[0].term.includes("[crdt]") && p.body.results[0].term.includes("[dp]") && !p.body.results[0].term.includes("[mhda]"), p.body.results[0].term);
+  assert.match(p.body.results[0].dateBasisLabel, /Created or published/);
   const c = await wf(ncbi.handler, () => t.call(M, "/api/compare-client", { client: "n", from: ago(7), to: ago(0) }));
-  assert.equal(c.body.dateField, "crdt");
+  assert.equal(c.body.dateField, "any");
   const d = await wf(ncbi.handler, () => t.call(M, "/api/drug-week-stats", { client: "n", from: ago(7), to: ago(0) }));
-  assert.equal(d.body.by, "crdt");
+  assert.equal(d.body.by, "any");
+  const added = await wf(ncbi.handler, () => t.call(M, "/api/pull-client", { client: "n", from: ago(7), to: ago(0), dateField: "crdt" }));
+  assert.equal(added.body.results[0].dateBasis, "any", "a search asked for by date added alone also takes the publication date");
   const pub = await wf(ncbi.handler, () => t.call(M, "/api/pull-client", { client: "n", from: ago(7), to: ago(0), dateField: "pdat" }));
   assert.equal(pub.body.results[0].dateBasis, "pdat", "an explicit choice still wins");
 });

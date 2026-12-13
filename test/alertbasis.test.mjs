@@ -3,15 +3,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { MANAGER, makeEnv, withFetch, fakeNcbi } from "./helpers.mjs";
 
-test("pulls count by the date added to PubMed, with no MeSH date", async () => {
+test("a client counted like PubMed alerts is pulled by date added OR publication date, with no MeSH date", async () => {
   const t = await makeEnv({ clients:[{ id:"c1", name:"Acme" }], watches:[{ portfolio:"Acme", molecule:"calcium", query:"calcium", client:"c1" }], settings:{ countDefault:"alerts" } });
   const ncbi = fakeNcbi([{ pmid:"1", date:"2026-12-01" }]);
   const r = await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/pull-client", { client:"c1", from:"2026-11-30", to:"2026-12-06", searchMode:"pubmed" }));
   const x = r.body.results[0];
-  assert.equal(x.dateBasis, "crdt", JSON.stringify(x));
-  assert.ok(x.term.includes("2026/11/30[crdt]:2026/12/06[crdt]") && !x.term.includes("[mhda]") && !x.term.includes("[edat]"), x.term);
+  assert.equal(x.dateBasis, "any", JSON.stringify(x));
+  assert.ok(x.term.includes("2026/11/30[crdt]:2026/12/06[crdt]") && x.term.includes("2026/11/30[dp]:2026/12/06[dp]") && !x.term.includes("[mhda]") && !x.term.includes("[edat]"), x.term);
   const old = await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/pull-client", { client:"c1", from:"2026-11-30", to:"2026-12-06", dateField:"alert" }));
-  assert.ok(!old.body.results[0].term.includes("[mhda]"), "an old request for the MeSH-date search counts by the date added instead");
+  assert.ok(!old.body.results[0].term.includes("[mhda]") && old.body.results[0].term.includes("[dp]"), "an old request for the MeSH-date search counts by either date instead");
 });
 
 test("a molecule is searched the same way by the scheduled pull, Search & Pull and the count, whatever the page asks", async () => {
@@ -21,9 +21,10 @@ test("a molecule is searched the same way by the scheduled pull, Search & Pull a
   const pulled = await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/pull-client", { client:"c1", from:"2026-11-30", to:"2026-12-06" }));
   const count = await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/saved-search", { key:"Acme|calcium", count:true, from:"2026-11-30", to:"2026-12-06" }));
   const sched = (await t.state()).runs.filter(r => r.mode === "monitor").flatMap(r => (r.windows || []).map(w => w.term));
-  assert.ok(pulled.body.results[0].term.includes("[crdt]") && !pulled.body.results[0].term.includes("[mhda]"), pulled.body.results[0].term);
-  assert.ok(String(count.body.count?.term || "").includes("[crdt]"), JSON.stringify(count.body).slice(0, 400));
-  assert.ok(sched.length && sched.every(x => x.includes("[crdt]") && !x.includes("[mhda]")), JSON.stringify(sched));
+  const either = x => x.includes("[crdt]") && x.includes("[dp]") && !x.includes("[mhda]");
+  assert.ok(either(pulled.body.results[0].term), pulled.body.results[0].term);
+  assert.ok(either(String(count.body.count?.term || "")), JSON.stringify(count.body).slice(0, 400));
+  assert.ok(sched.length && sched.every(either), JSON.stringify(sched));
 });
 
 test("two clients with the same molecule never share a Library folder", async () => {

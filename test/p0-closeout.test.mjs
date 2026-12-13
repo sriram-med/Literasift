@@ -142,6 +142,38 @@ test("midweek query change: windows split at the effective date and the certific
   assert.deepEqual(rows.map(r => [r.queryVersion, r.state]), [[1, "verified"], [2, "verified"]]);
 });
 
+test("every search includes the publication date: an alerts client's runs search either date and certify on that basis; a date-added-only window never certifies", async () => {
+  const t = await makeEnv(team({ clients:[{ id:"c1", name:"Navinta", startFrom:ago(40), dateBasis:"crdt" }, { id:"c2", name:"Orion", startFrom:ago(40) }] }));
+  const ncbi = queryNcbi([{ pmid:"401", date:ago(12), tags:["carmustine"] }]);
+  await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/missed-retry", { portfolio:"Navinta", molecule:"carmustine", from:ago(13), to:ago(7) }));
+  let st = await t.state(); const run = st.runs.find(r => r.molecule === "carmustine" && r.mode === "monitor");
+  assert.ok(run.windows.length && run.windows.every(w => w.term.includes("[crdt]") && w.term.includes("[dp]")), JSON.stringify(run.windows.map(w => w.term)));
+  let cert = await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/coverage-certificate", { client:"c1", from:ago(13), to:ago(7), verify:true }));
+  assert.equal(cert.status, 200, JSON.stringify(cert.body));
+  let carm = cert.body.rows.filter(r => r.molecule === "carmustine" && !r.overlay);
+  assert.deepEqual(carm.map(r => [r.state, r.basis]), [["verified", "any"]], "a scheduled either-date run certifies the alerts client's days");
+  // A run from before the change searched by date added alone: it does not cover the publication date, so its days are not certified.
+  st = await t.state(); const r0 = st.runs.find(r => r.id === run.id);
+  r0.windows = r0.windows.map(w => ({ ...w, term:"(carmustine) AND (" + w.from.replaceAll("-", "/") + "[crdt]:" + w.to.replaceAll("-", "/") + "[crdt])" }));
+  await t.BUCKET.put("bench.json", JSON.stringify(st));
+  cert = await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/coverage-certificate", { client:"c1", from:ago(13), to:ago(7) }));
+  carm = cert.body.rows.filter(r => r.molecule === "carmustine" && !r.overlay);
+  assert.deepEqual(carm.map(r => [r.state, r.basis]), [["never_searched", "any"]], "a date-added-only window never certifies");
+});
+
+test("a publication-date client is certified by publication-date or either-date windows, never by date added alone", async () => {
+  const t = await makeEnv(team()), ncbi = queryNcbi([{ pmid:"501", date:ago(12), tags:["carmustine"] }]);
+  await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/missed-retry", { portfolio:"Navinta", molecule:"carmustine", from:ago(13), to:ago(7) }));
+  const cert = await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/coverage-certificate", { client:"c1", from:ago(13), to:ago(7), verify:true }));
+  assert.deepEqual(cert.body.rows.filter(r => r.molecule === "carmustine" && !r.overlay).map(r => [r.state, r.basis]), [["verified", "pdat"]]);
+  const st = await t.state(), run = st.runs.find(r => r.molecule === "carmustine" && r.mode === "monitor"), span = w => w.from.replaceAll("-", "/") + "[TAG]:" + w.to.replaceAll("-", "/") + "[TAG]";
+  for (const [term, want] of [[w => "(carmustine) AND ((" + span(w).replaceAll("TAG", "crdt") + ") OR (" + span(w).replaceAll("TAG", "dp") + "))", "verified"], [w => "(carmustine) AND (" + span(w).replaceAll("TAG", "crdt") + ")", "never_searched"]]) {
+    const s2 = await t.state(); s2.runs.find(r => r.id === run.id).windows = run.windows.map(w => ({ ...w, term:term(w) })); await t.BUCKET.put("bench.json", JSON.stringify(s2));
+    const c2 = await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/coverage-certificate", { client:"c1", from:ago(13), to:ago(7) }));
+    assert.deepEqual(c2.body.rows.filter(r => r.molecule === "carmustine" && !r.overlay).map(r => r.state), [want], term(run.windows[0]));
+  }
+});
+
 test("certificate and exceptions: failed and omitted windows become owned tasks; a pasted PMID never certifies; retry is bounded and resolves", async () => {
   const t = await makeEnv(team());
   const recs = [{ pmid:"301", date:ago(13), tags:["carmustine"] }, { pmid:"302", date:ago(9), tags:["carmustine"] }];
