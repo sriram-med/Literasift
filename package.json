@@ -7,6 +7,6 @@
     "validate": "node scripts/validate-artifact.mjs",
     "start": "node server/index.mjs",
     "installer": "bash deploy/build-installer.sh",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --import ./test/offline.mjs --test test/*.test.mjs"
   }
 }
