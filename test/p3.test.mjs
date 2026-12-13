@@ -63,8 +63,8 @@ test("delta rules: what changed, and only that, rebuilds the same answer; anythi
 });
 
 // ---------------------------------------------------------------- 1. refreshes that send only what changed
-test("delta refresh: off unless the flag is on; then a refresh after a save rebuilds exactly the full answer from a fraction of the bytes", async () => {
-  { const t = await makeEnv(bigState(30, {})); const r = await getState(t, MANAGER, "anything"); assert.equal(r.body.delta, undefined); assert.equal(r.body.etag, undefined, "flag off: the answer is unchanged"); }
+test("delta refresh: switched off, the answer is unchanged; then a refresh after a save rebuilds exactly the full answer from a fraction of the bytes", async () => {
+  { const t = await makeEnv(bigState(30, { delta_refresh:false })); const r = await getState(t, MANAGER, "anything"); assert.equal(r.body.delta, undefined); assert.equal(r.body.etag, undefined, "flag off: the answer is unchanged"); }
   const t = await makeEnv(bigState(600));
   const first = await getState(t, MANAGER); assert.ok(first.body.etag); assert.equal(first.body.delta, undefined);
   assert.equal((await t.call(MANAGER, "/api/review", { id:"a7", status:"Full text needed", note:"Need the PDF" })).status, 200);

@@ -4,7 +4,7 @@ P3 finishes three items that P2 deferred (see `docs/P2_RELEASE.md`, "Deferred an
 
 | Item | Flag | Default |
 |---|---|---|
-| Refreshes send only what changed | `delta_refresh` (area "Lean app (P3 pilot)") | **off** |
+| Refreshes send only what changed | `delta_refresh` (area "Lean app (P3 pilot)") | **on** (shipped off) |
 | FAERS count fetched from openFDA in a signal review | `signal_register` (P2) | on |
 | Restore rehearsal resumes a pull job in the isolated copy | `ops_readiness` (P2) | on |
 
@@ -88,7 +88,7 @@ P3 finishes three items that P2 deferred (see `docs/P2_RELEASE.md`, "Deferred an
 - Server CPU is unchanged: the server still builds the full answer and compares it. Building only the changed parts would need a change log in the store, which would be the next step.
 - Live openFDA was not reached from the build sandbox; only the error path was seen in the browser (screenshot in `docs/p3-screens/`). The production server reached openFDA before for the existing FAERS context tool.
 - The resume rehearsal has not run against real PubMed or a production backup yet.
-- `delta_refresh` ships **off**.
+- `delta_refresh` shipped off and is now on by default. The "data changed" notice (`live_sync`) is now off by default.
 
 ## Changed files
 
