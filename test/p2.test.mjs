@@ -66,8 +66,8 @@ test("alerts: only approved steps, only people who opted in, once per set of blo
 });
 
 // ---------------------------------------------------------------- 7. fast queue
-test("fast queue: off by default; the page and its reads need the flag", async () => {
-  const s = bigState(20); s.settings.flags = {};
+test("fast queue: switched off, the page and its reads need the flag", async () => {
+  const s = bigState(20); s.settings.flags = { fast_queue:false, signal_register:false, ops_readiness:false };
   const t = await makeEnv(s);
   assert.equal((await getJson(t, MANAGER, "/api/p2/queue")).status, 409);
   assert.doesNotMatch((await getText(t, MANAGER, "/queue")).text, /<title>Queue · LiteraSift<\/title>/, "the full app answers /queue while the flag is off");

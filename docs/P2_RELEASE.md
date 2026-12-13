@@ -1,6 +1,6 @@
 # P2 pilot: fast and operable
 
-Three pilot features from Brief 1, items 7 to 9. Each sits behind its own flag, and all three flags are **off by default**. With the flags off, every existing route and screen behaves as before; the new routes answer 409 ("pilot not enabled"). Turn them on per environment in Admin → Settings → Flags, area "Fast and operable (P2 pilot)".
+Three pilot features from Brief 1, items 7 to 9. Each sits behind its own flag, and all three flags are **on by default** since `p2-flags-on` (they shipped off). With the flags off, every existing route and screen behaves as before; the new routes answer 409 ("pilot not enabled"). Turn them on per environment in Admin → Settings → Flags, area "Fast and operable (P2 pilot)".
 
 | Flag | What it turns on |
 |---|---|
