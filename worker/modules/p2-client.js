@@ -40,7 +40,8 @@ export function p2Client() {
     const ctx = s.context || {}, open = sg.open === s.id, closed = s.status === "closed";
     let h = '<article class="p2-card" id="p2s-' + E(s.id) + '"><header class="p2-head"><button type="button" class="p2-toggle" data-p2sopen="' + E(s.id) + '" aria-expanded="' + open + '"><b>' + E(s.drug) + " · " + E(s.event) + "</b></button> " +
       pill(stateLabel(s.status), STATE_TONE[s.status] || "gray") + ' <span class="sub">' + E(s.id) + " · " + E(s.clientName) + " · owner " + E(s.ownerName) + (s.dueAt && !closed ? " · due " + E(s.dueAt) : "") + "</span></header>" +
-      '<div class="p2-ctx"><span><b>' + E(ctx.articles || 0) + "</b> articles</span><span><b>" + E(ctx.cases || 0) + "</b> cases</span>" + (ctx.faers ? "<span><b>" + E(ctx.faers.count) + "</b> FAERS reports</span>" : "") +
+      '<div class="p2-ctx"><span><b>' + E(ctx.articles || 0) + "</b> articles</span><span><b>" + E(ctx.cases || 0) + "</b> cases</span>" + (ctx.faers ? "<span><b>" + E(ctx.faers.count) + "</b> FAERS reports" + (ctx.faers.drugReports != null ? " of " + E(ctx.faers.drugReports) + " for the drug" : "") + '<span class="sub"> (' + (ctx.faers.fetched ? "openFDA" : "typed") + (ctx.faers.at ? ", " + E(time(ctx.faers.at)) : "") + ")</span></span>" : "") +
+      (open && !closed && s.mayEdit ? '<button type="button" class="btn outline sm" data-p2faers="' + E(s.id) + '">' + (ctx.faers && ctx.faers.fetched ? "Fetch the FAERS count again" : "Fetch the FAERS count from openFDA") + "</button>" : "") +
       '<span class="sub">' + E(ctx.note || "") + "</span></div>";
     if (s.decision) h += '<div class="p2-decision"><b>' + E(decLabel(s.decision.value)) + '</b><div class="p2-why">' + E(s.decision.rationale) + '</div><div class="sub">' + E(s.decision.byName) + ", " + E(time(s.decision.at)) + "</div></div>";
     if (!open) return h + "</article>";
@@ -63,7 +64,7 @@ export function p2Client() {
     let h = '<div class="p2-forms">';
     if (!s.decision) h += '<form class="p2-form" data-own data-p2ev="' + E(s.id) + '"><h4>Add evidence</h4><div class="p2-row"><label>Side<select name="side" required><option value="">Choose…</option>' + opt(m.sides || []) + "</select></label>" +
       '<label>Reference<select name="ref"><option value="">None</option>' + opt(refs) + '</select></label></div><label>What it shows<textarea name="text" rows="2" minlength="10" required></textarea></label><label>Quotation (optional)<input name="quote"></label><button class="btn sm">Add evidence</button></form>';
-    h += '<form class="p2-form" data-own data-p2upd="' + E(s.id) + '"><h4>Owner, due date and context</h4><div class="p2-row"><label>Owner<select name="owner">' + opt((m.people || []).map(p => [p.email, p.name]), s.owner) + "</select></label>" +
+    h += '<form class="p2-form" data-own data-p2upd="' + E(s.id) + '" data-faers0="' + E(s.context && s.context.faers ? s.context.faers.count : "") + '"><h4>Owner, due date and context</h4><div class="p2-row"><label>Owner<select name="owner">' + opt((m.people || []).map(p => [p.email, p.name]), s.owner) + "</select></label>" +
       '<label>Due<input type="date" name="dueAt" value="' + E(s.dueAt || "") + '"></label><label>FAERS reports (context)<input type="number" min="0" name="faers" value="' + E(s.context && s.context.faers ? s.context.faers.count : "") + '"></label>' +
       '<label>RMP safety concern<select name="rmp"><option value="">Not mapped</option>' + opt((m.concerns || []).filter(c => c.client === s.client).map(c => [c.id, c.concern + " (" + c.product + ")"]), s.rmpConcern || "") + "</select></label></div>" +
       '<label>Alternative explanations, one per line<textarea name="alternatives" rows="2">' + E((s.alternatives || []).join("\n")) + '</textarea></label><button class="btn outline sm">Save</button></form>';
@@ -134,7 +135,7 @@ export function p2Client() {
     if (isManager()) { const rr = op.rehearsal || {}, last = rr.last;
       h += '<section class="p2-card"><h3>Restore rehearsal</h3>' + (rr.error ? '<div class="sub">' + E(rr.error) + "</div>" : last ? '<div>' + pill(last.ok ? "Passed" : "Problems found", last.ok ? "green" : "red") + " " + E(time(last.at)) + ' <span class="sub">backup ' + E(last.backup || "") + "</span></div>" +
         '<ul class="p2-checks">' + (last.checks || []).map(c => "<li>" + pill(c.ok ? "OK" : "Check", c.ok ? "green" : "red") + " <b>" + E(c.label) + "</b> " + E(c.detail || "") + "</li>").join("") + "</ul>" : '<div class="sub">No rehearsal has run yet.</div>') +
-        (rr.available ? '<button type="button" class="btn outline sm" data-p2rehearse>Rehearse a restore now</button> <span class="sub">Restores the newest backup into a separate folder and checks it. The live data is not touched.</span>' : '<div class="sub">Run on the server: node server/store-admin.mjs rehearse-restore</div>') + "</section>"; }
+        (rr.available ? '<button type="button" class="btn outline sm" data-p2rehearse>Rehearse a restore now</button> <span class="sub">Restores the newest backup into a separate folder, checks it and resumes one pull job in it (up to 40 seconds). The live data is not touched.</span>' : '<div class="sub">Run on the server: node server/store-admin.mjs rehearse-restore</div>') + "</section>"; }
     box.innerHTML = h;
   }
 
@@ -156,7 +157,7 @@ export function p2Client() {
     try {
       if ("p2promote" in ds) { const r = await post("/api/signal-review", { action:"promote", client:v.client, drug:ins.f.drug, event:ins.f.event }); say(r.existing ? "An open review already exists: " + r.id : "Signal review " + r.id + " opened with " + (r.item.refs || []).length + " references."); sg.open = r.id; sg.meta = null; tab = "Signals"; render(); return; }
       if (ds.p2ev) await post("/api/signal-review", { action:"evidence", id:ds.p2ev, side:v.side, text:v.text, quote:v.quote, ref:v.ref });
-      if (ds.p2upd) await post("/api/signal-review", { action:"update", id:ds.p2upd, owner:v.owner, dueAt:v.dueAt || undefined, faers:v.faers === "" ? null : { count:Number(v.faers), source:"FAERS (openFDA), entered by the reviewer", at:new Date().toISOString() }, rmpConcern:v.rmp || null, alternatives:String(v.alternatives || "").split("\n") });
+      if (ds.p2upd) await post("/api/signal-review", { action:"update", id:ds.p2upd, owner:v.owner, dueAt:v.dueAt || undefined, ...(f.dataset.faers0 === String(v.faers) ? {} : { faers:v.faers === "" ? null : { count:Number(v.faers), source:"FAERS (openFDA), entered by the reviewer", at:new Date().toISOString() } }), rmpConcern:v.rmp || null, alternatives:String(v.alternatives || "").split("\n") });
       if (ds.p2dec) await post("/api/signal-review", { action:"decide", id:ds.p2dec, decision:v.decision, rationale:v.rationale });
       if (ds.p2fu) await post("/api/signal-review", { action:"followup", id:ds.p2fu, text:v.text, owner:v.owner, dueAt:v.dueAt });
       if (ds.p2fudone) { const [id, fid] = ds.p2fudone.split("|"); await post("/api/signal-review", { action:"followup-done", id, fid, note:v.note }); }
@@ -167,17 +168,18 @@ export function p2Client() {
     } catch (e) { say(e.message, true); } finally { if (btn) btn.disabled = false; }
   }, true);
   document.addEventListener("click", async ev => {
-    const t = ev.target.closest && ev.target.closest("[data-p2sopen],[data-p2sf],[data-p2close],[data-p2rmpok],[data-p2rmpret],[data-p2step],[data-p2go],[data-p2rehearse]"); if (!t) return;
+    const t = ev.target.closest && ev.target.closest("[data-p2sopen],[data-p2sf],[data-p2close],[data-p2faers],[data-p2rmpok],[data-p2rmpret],[data-p2step],[data-p2go],[data-p2rehearse]"); if (!t) return;
     const ds = t.dataset;
     try {
       if (ds.p2sopen !== undefined) { sg.open = sg.open === ds.p2sopen ? "" : ds.p2sopen; paintSignals(); }
       else if (ds.p2sf !== undefined) { sg.filter = ds.p2sf; paintSignals(); }
+      else if (ds.p2faers) { t.disabled = true; t.textContent = "Asking openFDA…"; const r = await post("/api/signal-review", { action:"faers", id:ds.p2faers }); const fx = r.item && r.item.context && r.item.context.faers; say(fx ? "FAERS: " + fx.count + " reports name the drug and the event (" + fx.drugReports + " name the drug). Context, not incidence." : "Fetched."); await loadSignals(); }
       else if (ds.p2close) { await post("/api/signal-review", { action:"close", id:ds.p2close }); say("Closed."); await loadSignals(); }
       else if (ds.p2rmpok || ds.p2rmpret) { await post("/api/rmp-concerns", { action:ds.p2rmpok ? "approve" : "retire", id:ds.p2rmpok || ds.p2rmpret }); rmp.items = null; await loadSignals(); }
       else if (ds.p2step !== undefined) { op.step = ds.p2step; paintOps(); }
       else if (ds.p2go) { if (ds.p2item && typeof openReview === "function" && D() && D().assignments.some(a => a.id === ds.p2item)) { openReview(ds.p2item); return; } tab = ds.p2go; render(); }
       else if (ds.p2rehearse !== undefined) { t.disabled = true; t.textContent = "Rehearsing…"; op.rehearsal = { last:await post("/api/restore-rehearsal", { run:true }), available:true }; paintOps(); }
-    } catch (e) { say(e.message, true); if (ds.p2rehearse !== undefined) { t.disabled = false; t.textContent = "Rehearse a restore now"; } }
+    } catch (e) { say(e.message, true); if (ds.p2rehearse !== undefined) { t.disabled = false; t.textContent = "Rehearse a restore now"; } if (ds.p2faers) { t.disabled = false; t.textContent = "Fetch the FAERS count from openFDA"; } }
   });
 
   function mount(tabName) {

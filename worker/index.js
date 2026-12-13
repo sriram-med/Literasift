@@ -29,6 +29,8 @@ import { tokensCss } from "./modules/design-tokens.js";
 import * as CO from "./modules/closeout.js";
 import * as P1 from "./modules/p1.js";
 import * as P2 from "./modules/p2.js";
+import * as P3 from "./modules/p3.js";
+import { P3_SCRIPT } from "./modules/p3-client.js";
 import * as OPS from "./modules/ops.js";
 const { liveVersions } = CO;
 const CLINICAL_VERSION = 3;
@@ -6456,6 +6458,27 @@ function opsBlockers(state, viewer, { now = Date.now() } = {}) {
 // The checks of a restore rehearsal (P2), run against a restored copy: the state reads, every evidence file matches its recorded SHA-256, every
 // active signature still matches the signed content, every issued client pack matches its hash, and every unfinished pull job carries what it
 // needs to be resumed. `bucket` is the restored store; nothing is written.
+// P3: job resumption, actually run in the restored copy (never in the live data). One pull job is resumed by the same code the scheduler uses:
+// the copy's unfinished job, or else a copy of the newest finished one. Other open jobs in the copy are left alone. It runs against PubMed
+// for real, but writes only into the isolated copy, with no mail, AI or capture service configured. When it takes longer than the limit, the
+// report says so and `pending` settles when it ends, so the caller removes the copy only afterwards.
+async function rehearseJobResume(bucket, { limitMs = 40000 } = {}) {
+  const env = { BUCKET:bucket, NOTIFY_EMAIL:"off", MISSED_CHECK:"off" }, label = "Job resumption";
+  const { state } = await load(env), jobs = state.pullJobs || [], usable = j => j && j.route && j.by && typeof j.body === "object" && j.body;
+  const open = jobs.find(j => ["running", "resuming", "queued"].includes(j.state) && usable(j)), done = jobs.find(j => j.state === "done" && usable(j));
+  const base = open || done;
+  if (!base) return { check:{ label, ok:true, detail:"No pull job in this backup to resume, so there was nothing to run." }, pending:null };
+  const id = crypto.randomUUID(), now = Date.now();
+  await write(env, d => { d.pullJobs = [{ ...base, id, state:"running", heartbeat:0, rehearsal:true, rehearsalOf:base.id }, ...(d.pullJobs || []).map(j => ["running", "resuming", "queued"].includes(j.state) ? { ...j, heartbeat:now } : j)].slice(0, 100); });
+  const started = Date.now(), run = resumePullJobs(env).then(ids => ({ ids }), e => ({ error:String(e?.message || e) }));
+  const out = await Promise.race([run, new Promise(r => setTimeout(() => r({ timeout:true }), limitMs))]);
+  const after = ((await load(env).catch(() => ({ state:{} }))).state.pullJobs || []).find(j => j.id === id) || {}, secs = Math.round((Date.now() - started) / 1000);
+  const what = (open ? "the unfinished job " : "a copy of the newest finished job ") + base.id.slice(0, 8) + " (" + base.route + ")";
+  if (out.timeout) return { check:{ label, ok:after.state === "resuming", detail:"The scheduler's resume code picked up " + what + "; it was still running after " + secs + " s. The isolated copy is removed when it ends." }, pending:run };
+  if (out.error) return { check:{ label, ok:false, detail:"Resuming " + what + " failed: " + out.error.slice(0, 200) }, pending:null };
+  const ok = after.resumed === true && ["done", "failed"].includes(after.state);
+  return { check:{ label, ok, detail:ok ? "Resumed " + what + " in the isolated copy: " + (after.state === "done" ? "it finished" : "the resume ran, the pull itself failed" + (after.error ? " (" + String(after.error).slice(0, 120) + ")" : "")) + " in " + secs + " s." : "The resume code did not pick up " + what + " (state " + (after.state || "missing") + ")." }, pending:null };
+}
 async function restoreChecks(bucket) {
   const checks = [], add = (label, ok, detail, failures = []) => checks.push({ label, ok, detail, ...(failures.length ? { failures:failures.slice(0, 20) } : {}) });
   const o = await bucket.get(KEY); if (!o) { add("State document", false, "The restored copy has no state document."); return { ok:false, checks }; }
@@ -8580,6 +8603,8 @@ async function v4Route(request, env, path, { state, viewer, email, manager, serv
   };
   return intelApi(request, path, { state, viewer, email, manager, service, mayAccess, caseVisible, flagOn, json, bucket:env.BUCKET, deps, execute, runApproved, busy, savePolicy, saveGateway, saveTopic, saveOrgs, flagList:FLAGS.map(f => ({ id:f.id, on:flagOn(state, f.id) })) });
 }
+// P3: summaries of the last state answers per viewer, for refreshes that send only the differences (see worker/modules/p3.js).
+const STATE_DELTAS = new WeakMap(), deltasFor = bucket => { let m = STATE_DELTAS.get(bucket); if (!m) STATE_DELTAS.set(bucket, m = P3.deltaMemo()); return m; };
 async function apiCore(request, env, path) {
   const email = request.headers.get("oai-authenticated-user-email")?.toLowerCase();
   const service = env.RUN_TOKEN && request.headers.get("Authorization") === "Bearer " + env.RUN_TOKEN;
@@ -8611,7 +8636,7 @@ async function apiCore(request, env, path) {
     const visibleCases = (state.cases || []).filter(c => caseVisible(state, viewer, c));
     const byPmid = new Map(); for (const x of state.assignments) { if (!byPmid.has(x.pmid)) byPmid.set(x.pmid, []); byPmid.get(x.pmid).push(x); }
     const assignments = state.assignments.filter(a => !a.archived && mayAccess(state, viewer, a)).map(a => ({ ...((byPmid.get(a.pmid) || []).length > 1 ? { others:sameArticleElsewhere(state, a, byPmid) } : {}), ...a, ird:irdOf(state, a), wdLeft:a.dueAt ? workingDaysBetween(day(), a.dueAt, timelines(state)) : null, ...(a.synchrony ? { synchrony:{ status:a.synchrony.status, mode:a.synchrony.mode, at:a.synchrony.at, issues:a.synchrony.issues, patients:a.synchrony.patients, created:a.synchrony.created, ai:a.synchrony.ai, shadowCount:a.synchrony.shadowCount, error:a.synchrony.error } } : {}), ...screenFieldsFor(state.articles[a.pmid], a.molecules, !a.disposition), client:clientIdFor(state, a), ...((a.molecules || []).length > 1 ? { countedUnder:primaryMolecule(a.molecules), overlap:overlapOf(state, clientIdFor(state, a)) } : {}) }));
-    return json({ viewer, clients:(state.clients || []).map(c => ({ ...c, portal:c.portal ? { createdAt:c.portal.createdAt, expires:c.portal.expires, views:c.portal.views || 0, lastView:c.portal.lastView || "" } : undefined, molecules:state.watches.filter(w => w.client === c.id).map(w => ({ portfolio:w.portfolio, molecule:w.molecule || "", ...(w.overlap ? { overlap:w.overlap } : {}) })) })), library:manager ? libraryLayout(state) : (() => { const ok = new Set(state.assignments.filter(a => mayAccess(state, viewer, a)).map(a => a.pmid)); return libraryLayout(state).filter(e => ok.has(e.pmid)); })(),
+    const full = { viewer, clients:(state.clients || []).map(c => ({ ...c, portal:c.portal ? { createdAt:c.portal.createdAt, expires:c.portal.expires, views:c.portal.views || 0, lastView:c.portal.lastView || "" } : undefined, molecules:state.watches.filter(w => w.client === c.id).map(w => ({ portfolio:w.portfolio, molecule:w.molecule || "", ...(w.overlap ? { overlap:w.overlap } : {}) })) })), library:manager ? libraryLayout(state) : (() => { const ok = new Set(state.assignments.filter(a => mayAccess(state, viewer, a)).map(a => a.pmid)); return libraryLayout(state).filter(e => ok.has(e.pmid)); })(),
       cases:await Promise.all(visibleCases.map(async c => { const a = localAssessment(c.data); return { ...c, evidenceReviewPending:caseEvidenceDelta(state, c).changes.length>0, canEdit:canEditCase(state, viewer, c), signature_intact:await signatureIntact("case", c, state.articles[c.pmid]), assessment:{ valid:a.validity.valid_icsr, missing:a.validity.missing, score:a.qc.score, ready:a.qc.ready_for_medical_review } }; })),
       routing, archivedArticles, missedAlerts, missedCheck:state.missedCheck || null, dictionaries:manager ? (state.dictionaries || {}) : {}, memberships:manager ? (state.memberships || []) : [], meddraInfo:state.meddra || null, stages:STAGE_LABEL, caseMeta:Object.fromEntries(visibleCases.map(c => [c.id, { timeline:caseTimeline(state, c), clinical:clinicalSummary(c), triage:triageFor(state, c), ird:caseIrd(state, c), stageDue:caseStageDue(state, c), wdLeft:(() => { const d = caseStageDue(state, c); return d ? workingDaysBetween(day(), d, timelines(state)) : null; })(), client:watchFor(state, c.portfolio, c.molecule || "")?.client || "" }])), assignmentStages:Object.fromEntries(state.assignments.filter(a => mayAccess(state, viewer, a)).map(a => [a.id, stageOf(a)])), caseFolders:state.caseFolders || [], standardTags:STANDARD_TAGS, archiveReasons:ARCHIVE_REASONS, deletedCases:manager ? (state.deletedCases || []).slice(-200) : [], viewerRoles:[...new Set([...(state.memberships || []).filter(m => m.email === viewer?.email).map(m => m.role), ...(state.profiles.find(p => p.email === viewer?.email && p.role === "reviewer" && !p.roles && legacyScreens(state, p)) ? ["screener"] : [])])],
       notify:(() => { const mine = (state.notifications || []).filter(n => n.to === email); return { unread:mine.filter(n => !n.read).length, items:mine.slice(-20).reverse() }; })(), monitoring:monitoringCounts(state, viewer), caseQc:{ codes:CASE_QC_CODES, checklist:DEFAULT_QC_CHECKLIST, mrChecklist:DEFAULT_MR_CHECKLIST },
@@ -8619,7 +8644,14 @@ async function apiCore(request, env, path) {
       unpaywallEmail:manager ? state.settings?.unpaywallEmail || "" : "" },
       profiles:manager ? state.profiles : [viewer], people:state.profiles.filter(p => p.active).map(p => ({ email:p.email, name:p.name, role:p.role, active:true })), clientAdmin:manager || viewer.canManageClients === true, watches:manager ? state.watches : (viewer.canManageClients === true ? state.watches : state.watches.filter(w => myPf.includes(w.portfolio))).map(w => ({ portfolio:w.portfolio, molecule:w.molecule || "", client:w.client || "" })),
       runs:manager ? state.runs : [], assignments,
-      articles:Object.fromEntries((manager ? Object.entries(state.articles || {}) : [...assignments.map(a => a.pmid), ...visibleCases.map(c => c.pmid)].map(pmid => [pmid, state.articles[pmid]])).filter(([, x]) => x).map(([k, x]) => [k, slimArticle(x)])) });
+      articles:Object.fromEntries((manager ? Object.entries(state.articles || {}) : [...assignments.map(a => a.pmid), ...visibleCases.map(c => c.pmid)].map(pmid => [pmid, state.articles[pmid]])).filter(([, x]) => x).map(([k, x]) => [k, slimArticle(x)])) };
+    // P3 (pilot, flag delta_refresh): with ?since=<the version tag the page holds>, only what changed since the answer this viewer was given then.
+    const tag = stateObject?.etag || "", since = new URL(request.url).searchParams.get("since") || "";
+    if (!tag || !flagOn(state, "delta_refresh")) return json(full);
+    full.etag = tag;
+    const sig = P3.stateSignature(full), memo = deltasFor(env.BUCKET), prev = since ? memo.get(email, since) : null;
+    memo.put(email, tag, sig);
+    return json(prev ? P3.stateDelta(prev.sig, full, sig, { etag:tag, since }) : full);
   }
   // ---- P2 (pilot): fast queue reads. One authorized filter feeds the page of rows, the totals and the charts; filters come from the address, so a
   // link opens the same view. Answers carry an ETag (state version + viewer + filter), so an unchanged view costs a 304 and no body. ----
@@ -9182,6 +9214,14 @@ async function apiCore(request, env, path) {
           if (body.rmpConcern && (!r || r.status !== "approved" || r.client !== sg.client)) problem ||= "Map only to an approved RMP safety concern of the same client."; else patch.rmpConcern = r ? r.id : null; }
         if (sg.status === "open") patch.status = "in_review";
         note = Object.keys(patch).filter(k => k !== "status").join(", ") || "status";
+      } else if (action === "faers") {
+        // P3: the FAERS count fetched from openFDA for the review's drug (and the names the drug knowledge base knows for it) and event.
+        // Spontaneous reports: context, never incidence. Cached for a day like the FAERS context tool.
+        const cfg = withSettings(env, state), kb = await loadKb(env).catch(() => null), names = [...new Set([sg.drug, ...(kb ? kbExpand(kb, sg.drug) : [])].map(fdaTerm).filter(Boolean))].slice(0, 6);
+        let f;
+        try { f = await P3.faersPair(q => openfdaTotal(cfg, q), { names, event:sg.event }); }
+        catch (e) { return json({ error:"openFDA could not be reached (" + String(e.message || e).slice(0, 120) + "). Try again later, or type the count." }, 502); }
+        patch = { context:P2.signalContext(sg.refs || [], { ...f, fetched:true }), ...(sg.status === "open" ? { status:"in_review" } : {}) }; note = "FAERS count fetched: " + f.count + " of " + f.drugReports + " reports for the drug";
       } else if (action === "evidence") {
         if (sg.decision) problem = "The review is decided; record new evidence as a follow-up.";
         else { const ev = P2.cleanEvidence(body); if (ev.problems.length) problem = ev.problems.join(" ");
@@ -18457,7 +18497,8 @@ function animate(){
   requestAnimationFrame(()=>document.querySelectorAll("[data-width]").forEach(el=>el.style.width=el.dataset.width+"%"));
 }
 async function refresh(){
-  data=await api("state");
+  const lean=window.lsp3&&data&&data.etag&&flagOnC("delta_refresh")?await window.lsp3.next(data).catch(()=>null):null;
+  data=lean||await api("state");
   data.accounts={users:{},mail:false};
   if(data.config.accounts&&data.viewer.role==="manager")data.accounts=await api("/host/users").catch(()=>data.accounts);
   render();
@@ -19381,12 +19422,12 @@ async function portalPage(request, env, path) {
 }
 // LiteraSift 3.0: the design tokens (--ls-*) and the 3.0 workspace script are added after the main page script. They are joined here, outside
 // the page template, so the script source needs no template escaping; a replacer function keeps "$" sequences in it literal.
-const appPage = html.replace("</script></html>", () => "</script><style>" + tokensCss(":root") + WORKBENCH_CSS + OPS_CSS + P1_CSS + P2_CSS + "</style><script>" + WORKBENCH_SCRIPT + "</script><script>" + OPS_SCRIPT + "</script><script>" + P1_SCRIPT + "</script><script>" + P2_SCRIPT + "</script></html>");
+const appPage = html.replace("</script></html>", () => "</script><style>" + tokensCss(":root") + WORKBENCH_CSS + OPS_CSS + P1_CSS + P2_CSS + "</style><script>" + WORKBENCH_SCRIPT + "</script><script>" + OPS_SCRIPT + "</script><script>" + P1_SCRIPT + "</script><script>" + P2_SCRIPT + P3_SCRIPT + "</script></html>");
 // P2: the light queue page (fast_queue flag). It carries no data; the list comes from /api/p2/queue.
 const QUEUE_PAGE = queuePage(tokensCss(":root"));
 export default {
   sptk:{ verifiedPmidSet, independentPullSet, spTokens, spCheck, spFormat, spNormalize, spStats, spDiff, spTermRows, spOrParts, spPmids, spDateClause, spWindowPlan, spRequests, spCatalog, SP_TOOLS, SP_RULES },
-  restoreChecks, opsAlertsTick, pushNote, manualReview, buildPdf, logoLockup, FAVICON, parseDmeWorkbook, parseEuActions, euActionsFor, nextPaderPeriod, paderDue, suggestDecision, readAlertEmail, alertTermList, searchSpec, scheduleSlots, primaryMolecule, overlapCounts, pdfToText, buildFullTextEvidence, autoAdvance, addWorkingDays, workingDaysBetween, workItems, timelines, dashboardFor, deskQueues, assessmentMatrix, formatAgreement, jobsBoard, evidenceKind, deadlineBasis, istStamp, extractInvestigations, extractClinical, zipFiles, stageOf, eventSeriousness, redactPhi, phiLeaks, prrStats, naranjoScore, whoUmcCategory, mergeDiscovered, buildUnits, segmentPatients, rolesIn, mayAccess, buildNarrative, validateE2b, assessMinimumCriteria, duplicateSignals, diffCaseData, execute, libraryLayout, maskPii, parsePmidList, captureFromPreprint, captureFromWiley, captureFromElsevier, captureFromCore, captureFromRxiv, applyDetection, seriesSummary, robustHikes, ciomsPdf, fhirBundle, lineListing, e2bBatch, caseNarrativeText, normalizeCase, readXlsx, parseImeWorkbook, audit, verifyAuditChain, auditAnchor,
+  restoreChecks, rehearseJobResume, opsAlertsTick, pushNote, manualReview, buildPdf, logoLockup, FAVICON, parseDmeWorkbook, parseEuActions, euActionsFor, nextPaderPeriod, paderDue, suggestDecision, readAlertEmail, alertTermList, searchSpec, scheduleSlots, primaryMolecule, overlapCounts, pdfToText, buildFullTextEvidence, autoAdvance, addWorkingDays, workingDaysBetween, workItems, timelines, dashboardFor, deskQueues, assessmentMatrix, formatAgreement, jobsBoard, evidenceKind, deadlineBasis, istStamp, extractInvestigations, extractClinical, zipFiles, stageOf, eventSeriousness, redactPhi, phiLeaks, prrStats, naranjoScore, whoUmcCategory, mergeDiscovered, buildUnits, segmentPatients, rolesIn, mayAccess, buildNarrative, validateE2b, assessMinimumCriteria, duplicateSignals, diffCaseData, execute, libraryLayout, maskPii, parsePmidList, captureFromPreprint, captureFromWiley, captureFromElsevier, captureFromCore, captureFromRxiv, applyDetection, seriesSummary, robustHikes, ciomsPdf, fhirBundle, lineListing, e2bBatch, caseNarrativeText, normalizeCase, readXlsx, parseImeWorkbook, audit, verifyAuditChain, auditAnchor,
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
     if (path === "/mcp" && request.method === "POST") return mcp(request,env);

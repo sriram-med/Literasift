@@ -160,7 +160,8 @@ export function decideSignalProblems(sig, { decision, rationale }) {
 }
 export const signalContext = (refs, faers) => ({
   articles: refs.filter(r => r.kind === "article").length, cases: refs.filter(r => r.kind === "case").length,
-  ...(faers && Number.isFinite(Number(faers.count)) ? { faers: { count: Math.max(0, Math.round(Number(faers.count))), source: String(faers.source || "FAERS (openFDA)").slice(0, 120), at: String(faers.at || "").slice(0, 30) } } : {}),
+  ...(faers && Number.isFinite(Number(faers.count)) ? { faers: { count: Math.max(0, Math.round(Number(faers.count))), source: String(faers.source || "FAERS (openFDA)").slice(0, 120), at: String(faers.at || "").slice(0, 30),
+    ...(Number.isFinite(Number(faers.drugReports)) ? { drugReports: Math.max(0, Math.round(Number(faers.drugReports))) } : {}), ...(faers.fetched ? { fetched: true } : {}) } } : {}),
   note: CONTEXT_NOTE });
 
 // ---------------------------------------------------------------- 9. operational readiness
