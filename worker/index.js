@@ -15,7 +15,8 @@ import { v3Api } from "./modules/v3-api.js";
 import { intelApi, makeExecutor } from "./modules/intel/intel-api.js";
 import { runApproved as intelRunApproved, appendEvents as intelAppendEvents } from "./modules/intel/orchestrator.js";
 import { decide as gatewayDecide, maskMessages as gatewayMask, injectionScan as gatewayScan } from "./modules/intel/gateway.js";
-import { readLifecycle as intelReadLifecycle } from "./modules/lifecycle.js";
+import { readLifecycle as intelReadLifecycle, reviewState as intelReviewState } from "./modules/lifecycle.js";
+import { rootOf as intelRootOf } from "./modules/intel/signals.js";
 import { qcPolicyFor, sampledReason, normalizeQcPolicy, qcPolicyReport } from "./modules/qc-policy.js";
 import { OPS_SCRIPT, OPS_CSS } from "./modules/ops-client.js";
 import { boundedMemo, memoByArticle } from "./modules/memo.js";
@@ -8504,6 +8505,42 @@ function intelDeps(env, state) {
     lifecycleEvents:days => intelReadLifecycle(env.BUCKET, { days }),
     defaultCapacity:DEFAULT_CAPACITY,
     dictionaryGroups:portfolios => portfolios.flatMap(pf => (state.dictionaries?.[pf]?.products || []).map(dictNames)).filter(g => g.length > 1).slice(0, 2000),
+    // 4.0 RC. Cases as counting items for the signal views: one per case, its client, suspect and interacting products, events (PT when
+    // coded), seriousness and listedness as recorded, special situations, receipt date, and the first case of its duplicate or follow-up
+    // chain. Cases closed as not valid, pulled in error or archived as duplicates are left out of every count.
+    signalItems:(keep = () => true) => {
+      const all = state.cases || [], root = intelRootOf(all), low = x => String(x || "").trim().toLowerCase();
+      return all.filter(c => !c.deleted && keep(c)).map(c => { const d = normalizeCase(c.data), cls = caseClass(c);
+        return { id:c.id, number:c.number || "", pmid:c.pmid || "", portfolio:c.portfolio || "", client:watchFor(state, c.portfolio, c.molecule || "")?.client || clientIdFor(state, { portfolio:c.portfolio, molecules:c.molecule ? [c.molecule] : [] }) || "",
+          products:[...new Set(d.products.filter(p => p.role !== "concomitant").map(p => low(v(p.name))).filter(Boolean))], events:[...new Set(d.events.map(e => low(v(e.pt) || v(e.verbatim))).filter(Boolean))],
+          serious:cls.serious, listedness:cls.listedness, special:d.special_situations || [], date:String(caseIrd(state, c) || c.createdAt || "").slice(0, 10), root:root(c),
+          skip:c.status === "Closed: not a valid ICSR" || ["Duplicate", "Not a valid ICSR", "Pulled in error"].includes(c.archived?.reason) }; });
+    },
+    portfoliosOf:client => uniq(state.watches.filter(w => (w.client || "") === client).map(w => w.portfolio)),
+    // Title and abstract of the articles received in the last `days` days, per client, for safety topic monitoring.
+    topicDocs:({ days = 30 } = {}) => { const since = addDays(day(), -days), out = [];
+      for (const a of state.assignments) { if (a.archived) continue; const art = state.articles[a.pmid], d = String(a.ird || a.createdAt || "").slice(0, 10); if (!art || d < since) continue;
+        out.push({ pmid:a.pmid, client:clientIdFor(state, a), products:(a.molecules || []).map(m => String(m).toLowerCase()), date:d, title:String(art.title || ""), kind:"abstract", text:String(art.title || "") + ". " + String(art.abstract || "").slice(0, 8000) }); }
+      return out; },
+    // The review queue as the planner needs it: open items with their stage, holder and due date; active people with capacity and load.
+    planInputs:() => {
+      const items = state.assignments.filter(a => !a.archived).map(a => ({ a, s:intelReviewState(a) })).filter(x => x.s !== "closed")
+        .map(({ a, s }) => ({ id:a.id, pmid:a.pmid, portfolio:a.portfolio, client:clientIdFor(state, a), state:s, owner:OPS.ownerOf(a, s), dueAt:a.dueAt || "" }));
+      const open = new Map(); for (const it of items) if (it.owner) open.set(it.owner, (open.get(it.owner) || 0) + 1);
+      const today = day(), people = state.profiles.filter(p => p.active).map(p => ({ email:p.email, name:p.name || p.email, capacity:Number(p.capacity) > 0 ? Number(p.capacity) : DEFAULT_CAPACITY,
+        open:open.get(p.email) || 0, away:Boolean(p.awayFrom && p.awayFrom <= today && (!p.awayUntil || p.awayUntil >= today)) }));
+      return { items, people, canScreen:(email, pf) => { const p = state.profiles.find(x => x.email === email); return Boolean(p && isScreenerFor(state, p, pf)); } };
+    },
+    caseChecks:c => { const d = normalizeCase(c.data); return { checks:icsrQc(d).findings, literature:literatureChecks(d), class:caseClass(c), special:d.special_situations || [] }; },
+    caseClient:c => watchFor(state, c.portfolio, c.molecule || "")?.client || clientIdFor(state, { portfolio:c.portfolio, molecules:c.molecule ? [c.molecule] : [] }) || "",
+    assignmentClient:a => clientIdFor(state, a),
+    // Articles of one client decided in a period, for the literature section of a periodic report.
+    periodArticles:(client, from, to) => state.assignments.filter(a => clientIdFor(state, a) === client && a.disposition?.at && String(a.disposition.at).slice(0, 10) >= from && String(a.disposition.at).slice(0, 10) <= to)
+      .map(a => ({ pmid:a.pmid, title:state.articles[a.pmid]?.title || "", citation:articleCitation(state.articles[a.pmid]), decision:a.disposition.value, decidedAt:a.disposition.at, products:(a.molecules || []).map(m => String(m).toLowerCase()) })),
+    // What the evidence builder recorded for an article: suspected or interacting drug-event links in its own patients, and how well the
+    // text was read. Both null when the article has no record yet.
+    articleIntel:async pmid => { const rec = await env.BUCKET.get("intel/articles/" + encodeURIComponent(pmid) + ".json"); if (!rec) return { links:null, level:null };
+      try { const r = JSON.parse(await rec.text()), de = r.graph?.counts?.drugEvent || {}; return { links:(de.suspected || 0) + (de.interacting || 0), level:r.document?.confidence?.level || null }; } catch { return { links:null, level:null }; } },
   };
 }
 async function v4Route(request, env, path, { state, viewer, email, manager, service }) {
@@ -8518,11 +8555,12 @@ async function v4Route(request, env, path, { state, viewer, email, manager, serv
     await write(env, data => { data.settings ||= {}; data.settings.intel = { ...(data.settings.intel || {}), autoApprove:list, autoApproveBy:list.length ? email : "", autoApproveAt:new Date().toISOString() }; });
     await audit(env, { by:email, action:"intel.policy", target:"Agent auto-approval", detail:{ autoApprove:list } });
   };
+  const saveTopic = async (topic, action) => { await audit(env, { by:email, action:"intel.topic." + action, target:topic.label || topic.id, detail:topic }); };
   const saveGateway = async policy => {
     await write(env, data => { data.settings ||= {}; data.settings.ai ||= {}; data.settings.ai.gateway = { ...policy, updatedBy:email, updatedAt:new Date().toISOString() }; });
     await audit(env, { by:email, action:"ai.gateway", target:"AI provider policy", detail:policy });
   };
-  return intelApi(request, path, { state, viewer, email, manager, service, mayAccess, caseVisible, flagOn, json, bucket:env.BUCKET, deps, execute, runApproved, busy, savePolicy, saveGateway });
+  return intelApi(request, path, { state, viewer, email, manager, service, mayAccess, caseVisible, flagOn, json, bucket:env.BUCKET, deps, execute, runApproved, busy, savePolicy, saveGateway, saveTopic });
 }
 async function apiCore(request, env, path) {
   const email = request.headers.get("oai-authenticated-user-email")?.toLowerCase();

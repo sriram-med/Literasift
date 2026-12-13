@@ -12,7 +12,7 @@
 // Storage is the object bucket with compare-and-swap writes, so this module runs the same on the file store, SQLite and in tests.
 
 export const ORCH_VERSION = "orchestrator/1";
-export const KEYS = { jobs:"intel/jobs.json", findings:"intel/findings.json", proposals:"intel/proposals.json", eventDay:d => "intel/events/" + d + ".ndjson", article:pmid => "intel/articles/" + encodeURIComponent(pmid) + ".json" };
+export const KEYS = { jobs:"intel/jobs.json", findings:"intel/findings.json", proposals:"intel/proposals.json", eventDay:d => "intel/events/" + d + ".ndjson", article:pmid => "intel/articles/" + encodeURIComponent(pmid) + ".json", topics:"intel/topics.json" };
 const MAX_JOBS = 300, MAX_FINDINGS = 3000, MAX_PROPOSALS = 1000;
 export const JOB_STATES = ["queued", "running", "succeeded", "failed", "dead", "skipped"];
 export const DEFAULT_LIMITS = { maxItems:500, maxMs:20000, maxModelCalls:0, maxAttempts:3, leaseMs:120000, backoffMs:60000 };
@@ -64,6 +64,9 @@ export const ACTIONS = {
   "run.repair":     { label:"Re-run unreconciled windows of a pull and fetch missing records", safe:true, consequential:false, route:"/api/run-repair", params:["runId"] },
   "article.extract":{ label:"Build the clinical graph for an article", safe:true, consequential:false, internal:true, params:["pmid"] },
   "review.attention":{ label:"Ask a reviewer to look at a record", safe:false, consequential:false, internal:true, params:["subject"] },
+  // 4.0 RC: moves one screening item to the suggested person through the existing reassignment endpoint (which needs a reason and an
+  // active receiver, and audits the move). Never safe for advance approval: a manager approves each one.
+  "assign.reassign":{ label:"Move a screening item to someone with room", safe:false, consequential:false, route:"/api/reassign", params:["ids", "to", "reason"] },
 };
 
 // ---- the registry ----

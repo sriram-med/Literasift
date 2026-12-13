@@ -9,6 +9,8 @@ import { buildArticleGraph, GRAPH_VERSION } from "./graph.js";
 import { analyseDocument, DOC_INTEL_VERSION } from "./doc-intel.js";
 import { contradictionReport, CONTRADICTION_VERSION } from "./contradictions.js";
 import { KEYS, readJson } from "./orchestrator.js";
+import { emerging, topicMatches, SIGNALS_VERSION } from "./signals.js";
+import { paceOf, breachForecast, allocationSuggestions } from "./ops-plan.js";
 
 const DAY = 86400000;
 const iso = t => new Date(t).toISOString();
@@ -131,8 +133,8 @@ export const qualityAgent = {
 // ---- 4. Operations: exceptions, bottlenecks, overloaded people and a plain backlog forecast ----
 export const operationsAgent = {
   id:"operations", label:"Operations watch",
-  description:"Reads the review queue: items overdue, without an owner, returned by QC and not reworked, or stuck; people above their capacity; and how many days the open backlog takes at the closing rate of the last seven days. Raises findings only; it reassigns nothing.",
-  reads:["assignments", "profiles", "lifecycle"], actions:[], everyMinutes:60,
+  description:"Reads the review queue: items overdue, without an owner, returned by QC and not reworked, or stuck; people above their capacity; and how many days the open backlog takes at the closing rate of the last seven days. It also looks ahead at due dates and suggests moving screening work to someone with room; each move waits for a manager's approval.",
+  reads:["assignments", "profiles", "lifecycle"], actions:["assign.reassign"], everyMinutes:60,
   limits:{ maxItems:50000, maxMs:15000 },
   async run({ state, deps, budget, now = Date.now() }) {
     const items = state.assignments || []; budget.take(Math.min(items.length, 1));
@@ -153,9 +155,54 @@ export const operationsAgent = {
     if (open > 0 && (forecast.daysToClear === null || forecast.daysToClear > 14)) findings.push({ kind:"backlog_forecast", severity:forecast.daysToClear === null ? "medium" : "low", subject:{ type:"queue", id:"backlog", label:"Backlog" },
       title:forecast.daysToClear === null ? open + " items open and none closed in the last 7 days" : "At the current rate the open backlog takes about " + forecast.daysToClear + " days to clear",
       detail:forecast.method + ".", evidence:[{ source:"forecast", ...forecast }], fingerprint:String(forecast.daysToClear === null ? "none" : Math.floor(forecast.daysToClear / 7)) });
-    return { findings, proposals:[], summary:{ exceptions:ex.items.length, forecast } };
+    // 4.0 RC: items that will probably be late at the holder's pace, and screening work that could move to someone with room. Each move
+    // is a proposal a manager approves; the existing reassignment endpoint then does it.
+    const proposals = [];
+    if (deps.planInputs) {
+      const today = iso(now).slice(0, 10), plan = deps.planInputs(), pace = paceOf(items, { today });
+      const late = breachForecast(plan.items, { today, pace });
+      if (late.total) findings.push({ kind:"deadline_forecast", severity:late.items.some(x => x.dueAt <= today) ? "high" : "medium", subject:{ type:"queue", id:"deadlines", label:"Due dates" },
+        title:late.total + " open item" + (late.total === 1 ? " is" : "s are") + " likely to miss the due date at the current pace", detail:late.method,
+        evidence:late.items.slice(0, 10).map(x => ({ source:"assignment", id:x.id, pmid:x.pmid, owner:x.owner, dueAt:x.dueAt, projected:x.projected, perDay:x.perDay })), fingerprint:String(Math.ceil(late.total / 5)) });
+      for (const s of allocationSuggestions(plan.items, plan.people, { today, pace, canScreen:plan.canScreen, late:late.items, limit:20 }))
+        proposals.push({ action:"assign.reassign", params:{ ids:[s.id], to:s.to, reason:s.reason }, reason:s.reason,
+          evidence:[{ source:"assignment", id:s.id, pmid:s.pmid, from:s.from || "nobody", dueAt:s.dueAt, receiverOpen:s.toOpen, receiverCapacity:s.toCapacity }] });
+    }
+    return { findings, proposals, summary:{ exceptions:ex.items.length, forecast, reassignments:proposals.length } };
   },
 };
 
-export const ALPHA_AGENTS = [surveillanceAgent, extractionAgent, qualityAgent, operationsAgent];
-export const AGENT_FLAG = { surveillance:"intel_surveillance", extraction:"intel_extraction", quality:"intel_quality", operations:"intel_operations" };
+// ---- 5. Signals (4.0 RC): emerging drug-event patterns and safety topics, for a medical reviewer ----
+export const signalAgent = {
+  id:"signals", label:"Signal watch",
+  description:"Counts the platform's own cases by drug and event, with duplicates and follow-ups counted once, and raises pairs reported more often than the year before, pairs seen for the first time and first serious unlisted reports. It also lists new articles that mention a watched safety topic. It opens no signal review and decides nothing: a medical reviewer does.",
+  reads:["cases", "articles", "intel.topics"], actions:[], everyMinutes:24 * 60,
+  limits:{ maxItems:100000, maxMs:20000 },
+  async run({ state, deps, bucket, budget, now = Date.now() }) {
+    const today = iso(now).slice(0, 10), items = deps.signalItems ? deps.signalItems() : [], findings = [];
+    budget.take(1);
+    const cname = id => (state.clients || []).find(c => c.id === id)?.name || "No client";
+    const em = emerging(items, { today });
+    for (const p of em.patterns) {
+      const first = p.reasons.some(r => r.code === "first_serious_unlisted");
+      findings.push({ kind:"emerging_pattern", severity:first ? "high" : p.reasons.some(r => r.code === "more_often") ? "medium" : "low",
+        subject:{ type:"pair", id:p.client + "|" + p.product + "|" + p.event, label:cname(p.client) + ": " + p.product + " and " + p.event },
+        title:p.reasons.map(r => r.text).join("; "), detail:em.note, evidence:[{ source:"cases", patients:p.patients, reports:p.reports, seriousUnlisted:p.seriousUnlisted, cases:p.cases.slice(0, 10), baselinePatients:p.baselinePatients }],
+        fingerprint:p.reasons.map(r => r.code).join(",") + ":" + p.patients });
+    }
+    const topics = ((await readJson(bucket, KEYS.topics, { topics:[] })).value?.topics || []).filter(t => t.status === "active");
+    if (topics.length && deps.topicDocs) {
+      const docs = deps.topicDocs({ days:30 });
+      for (const t of topics) {
+        if (!budget.take()) break;
+        const hits = topicMatches(t, docs, { dictionary:deps.dictionaryGroups ? deps.dictionaryGroups(deps.portfoliosOf ? deps.portfoliosOf(t.client) : []) : [], since:t.since || "" });
+        if (hits.length) findings.push({ kind:"topic_match", severity:"low", subject:{ type:"topic", id:t.id, label:t.label }, title:hits.length + " article" + (hits.length === 1 ? "" : "s") + " in the last 30 days mention " + t.label,
+          detail:"Terms watched: " + t.terms.join(", ") + ". Matched as whole phrases or listed synonyms.", evidence:hits.slice(0, 10).map(h => ({ source:"article", pmid:h.pmid, title:h.title.slice(0, 200), terms:h.terms })), fingerprint:hits.map(h => h.pmid).sort().join(",").slice(0, 300) });
+      }
+    }
+    return { findings, proposals:[], summary:{ cases:items.length, patterns:em.patterns.length, topics:topics.length, version:SIGNALS_VERSION } };
+  },
+};
+
+export const ALPHA_AGENTS = [surveillanceAgent, extractionAgent, qualityAgent, operationsAgent, signalAgent];
+export const AGENT_FLAG = { surveillance:"intel_surveillance", extraction:"intel_extraction", quality:"intel_quality", operations:"intel_operations", signals:"intel_signals" };
