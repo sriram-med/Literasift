@@ -6026,6 +6026,13 @@ const articleSource = a => a?.source || "PubMed";
 // ---- Library: a folder per molecule and a subfolder per pull's date range ----
 const safeName = value => String(value || "").replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_").replace(/\s+/g, " ").trim().replace(/^\.+/, "").slice(0, 80) || "unnamed";
 // Folders are Source / Molecule / Date range. Each article sits in the first (oldest) date range that imported it, once per source and molecule.
+// The Library folders this person may see: every entry for a manager, otherwise only the articles of assignments they can reach.
+// Used by /api/state (lean_state off) and by the paged /api/library (5.0 Phase 2c), so both give the same entries.
+function libraryFor(state, viewer, manager) {
+  if (manager) return libraryLayout(state);
+  const ok = new Set(state.assignments.filter(a => mayAccess(state, viewer, a)).map(a => a.pmid));
+  return libraryLayout(state).filter(e => ok.has(e.pmid));
+}
 function libraryLayout(state, by = "range") {
   const seen = new Set(), pastedSeen = new Set(), out = [];
   const watches = new Map(state.watches.map(w => [watchKey(w),w]));
@@ -8981,7 +8988,7 @@ async function apiCore(request, env, path) {
     const visibleCases = (state.cases || []).filter(c => caseVisible(state, viewer, c));
     const byPmid = new Map(); for (const x of state.assignments) { if (!byPmid.has(x.pmid)) byPmid.set(x.pmid, []); byPmid.get(x.pmid).push(x); }
     const assignments = state.assignments.filter(a => !a.archived && mayAccess(state, viewer, a)).map(a => ({ ...((byPmid.get(a.pmid) || []).length > 1 ? { others:sameArticleElsewhere(state, a, byPmid) } : {}), ...a, ird:irdOf(state, a), wdLeft:a.dueAt ? workingDaysBetween(day(), a.dueAt, timelines(state)) : null, ...waitField(state, a), ...(a.synchrony ? { synchrony:{ status:a.synchrony.status, mode:a.synchrony.mode, at:a.synchrony.at, issues:a.synchrony.issues, patients:a.synchrony.patients, created:a.synchrony.created, ai:a.synchrony.ai, shadowCount:a.synchrony.shadowCount, error:a.synchrony.error } } : {}), ...screenFieldsFor(state.articles[a.pmid], a.molecules, !a.disposition), client:clientIdFor(state, a), ...((a.molecules || []).length > 1 ? { countedUnder:primaryMolecule(a.molecules), overlap:overlapOf(state, clientIdFor(state, a)) } : {}) }));
-    const full = { viewer, clients:clientsFor(state, viewer, { assignments, cases:visibleCases }).map(c => ({ ...c, portal:c.portal ? { createdAt:c.portal.createdAt, expires:c.portal.expires, views:c.portal.views || 0, lastView:c.portal.lastView || "" } : undefined, molecules:state.watches.filter(w => w.client === c.id).map(w => ({ portfolio:w.portfolio, molecule:w.molecule || "", ...(w.overlap ? { overlap:w.overlap } : {}) })) })), library:manager ? libraryLayout(state) : (() => { const ok = new Set(state.assignments.filter(a => mayAccess(state, viewer, a)).map(a => a.pmid)); return libraryLayout(state).filter(e => ok.has(e.pmid)); })(),
+    const full = { viewer, clients:clientsFor(state, viewer, { assignments, cases:visibleCases }).map(c => ({ ...c, portal:c.portal ? { createdAt:c.portal.createdAt, expires:c.portal.expires, views:c.portal.views || 0, lastView:c.portal.lastView || "" } : undefined, molecules:state.watches.filter(w => w.client === c.id).map(w => ({ portfolio:w.portfolio, molecule:w.molecule || "", ...(w.overlap ? { overlap:w.overlap } : {}) })) })), ...(flagOn(state, "lean_state") ? { libraryPaged:true } : { library:libraryFor(state, viewer, manager) }),
       cases:await Promise.all(visibleCases.map(async c => { const a = localAssessment(c.data); return { ...c, evidenceReviewPending:caseEvidenceDelta(state, c).changes.length>0, canEdit:canEditCase(state, viewer, c), signature_intact:await signatureIntact("case", c, state.articles[c.pmid]), assessment:{ valid:a.validity.valid_icsr, missing:a.validity.missing, score:a.qc.score, ready:a.qc.ready_for_medical_review } }; })),
       routing, archivedArticles, missedAlerts, missedCheck:state.missedCheck || null, dictionaries:manager ? (state.dictionaries || {}) : {}, memberships:manager ? (state.memberships || []) : [], meddraInfo:state.meddra || null, stages:STAGE_LABEL, caseMeta:Object.fromEntries(visibleCases.map(c => [c.id, { timeline:caseTimeline(state, c), clinical:clinicalSummary(c), triage:triageFor(state, c), ird:caseIrd(state, c), stageDue:caseStageDue(state, c), wdLeft:(() => { const d = caseStageDue(state, c); return d ? workingDaysBetween(day(), d, timelines(state)) : null; })(), client:watchFor(state, c.portfolio, c.molecule || "")?.client || "" }])), assignmentStages:Object.fromEntries(state.assignments.filter(a => mayAccess(state, viewer, a)).map(a => [a.id, stageOf(a)])), caseFolders:state.caseFolders || [], standardTags:STANDARD_TAGS, archiveReasons:ARCHIVE_REASONS, deletedCases:manager ? (state.deletedCases || []).slice(-200) : [], viewerRoles:[...new Set([...(state.memberships || []).filter(m => m.email === viewer?.email).map(m => m.role), ...(state.profiles.find(p => p.email === viewer?.email && p.role === "reviewer" && !p.roles && legacyScreens(state, p)) ? ["screener"] : [])])],
       notify:(() => { const mine = (state.notifications || []).filter(n => n.to === email); return { unread:mine.filter(n => !n.read).length, items:mine.slice(-20).reverse() }; })(), monitoring:monitoringCounts(state, viewer), caseQc:{ codes:CASE_QC_CODES, checklist:DEFAULT_QC_CHECKLIST, mrChecklist:DEFAULT_MR_CHECKLIST },
@@ -12538,6 +12545,13 @@ async function apiCore(request, env, path) {
     const offset = Math.max(0, Math.floor(Number(body.offset) || 0)), limit = Math.min(5000, Math.max(1, Math.floor(Number(body.limit) || 2000))), page = rows.slice(offset, offset + limit);
     return json({ head:LINE_HEAD, rows:page, total:rows.length, offset, limit, more:offset + page.length < rows.length, cases:list.length, snapshot:manager ? (state.lineListingSnapshot || null) : null, generatedAt:new Date().toISOString() });
   }
+  // 5.0 Phase 2c: the Library entries in pages (offset, limit up to 20000), so the Library tab can load them on its own and
+  // /api/state can leave them out (flag lean_state). Same entries and the same access rule as /api/state.
+  if (path === "/api/library" && viewer) {
+    const all = libraryFor(state, viewer, manager);
+    const offset = Math.max(0, Math.floor(Number(body.offset) || 0)), limit = Math.min(20000, Math.max(1, Math.floor(Number(body.limit) || 5000))), page = all.slice(offset, offset + limit);
+    return json({ items:page, total:all.length, offset, limit, more:offset + page.length < all.length, etag:stateObject?.etag || "" });
+  }
   if (path === "/api/cases-export" && viewer) {
     const wanted = Array.isArray(body.ids) ? new Set(body.ids.map(String)) : null, list = (state.cases || []).filter(c => caseVisible(state, viewer, c) && (!wanted || wanted.has(c.id)));
     if (!list.length) return json({ error:"No cases to export." }, 404);
@@ -14275,6 +14289,7 @@ const paths = {
   Signals:'<path d="M3 12h4l3-8 4 16 3-8h4"/>',
   Operations:'<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/>',
   Library:'<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+  "Background tasks":'<path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5M12 7v5l3 2"/>',
   Account:'<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
   Team:'<circle cx="9" cy="8" r="4"/><path d="M2 21a7 7 0 0 1 14 0M17 4a4 4 0 0 1 0 8M22 21a7 7 0 0 0-4-6"/>',
   Discover:'<circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5z"/>',
@@ -17341,6 +17356,27 @@ async function loadAudit(){
 let libMode="", libModeSet=false;
 let libTraceOut="",libTraceClient="";
 const libKeys=()=>libMode==="country"?["source","country","label"]:libMode==="client"?["client","molecule","range"]:["source","label","range"];
+// 5.0 Phase 2c (flag lean_state): the state leaves the Library entries out (libraryPaged), and the Library tab loads them in pages from
+// /api/library. The last full load is kept with the state version it was read at, shown at once, and read again when the state has changed.
+let libCache={etag:"",items:null,loading:false,error:""};
+async function loadLibrary(){
+  if(libCache.loading)return;libCache.loading=true;
+  const at=(data&&data.etag)||"";
+  try{const all=[];let off=0;
+    for(let k=0;k<100;k++){const r=await api("library",{offset:off,limit:20000});all.push(...(r.items||[]));if(!r.more||!(r.items||[]).length)break;off+=r.items.length;}
+    libCache={etag:at,items:all,loading:false,error:""};
+  }catch(e){libCache.loading=false;libCache.error=String(e&&e.message||e);if(libCache.items)libCache.etag=at;}
+  if(tab==="Library")render();
+}
+// True while the Library entries are still being loaded for the first time. Puts the loaded entries on data.library, so the rest of the page reads them as before.
+// Answers "wait" (first load running), "error" (first load failed) or "" (entries ready, or the state carries them as before).
+function libWait(){
+  if(!data||!data.libraryPaged)return "";
+  if(libCache.items)data.library=libCache.items;
+  if(!libCache.items&&libCache.error)return "error";
+  if((!libCache.items||libCache.etag!==(data.etag||""))&&!libCache.loading)loadLibrary();
+  return libCache.items?"":"wait";
+}
 const libIds=path=>{const parts=path==="/"?[]:path.split("/"),keys=libKeys();return [...new Set((data.library||[]).filter(e=>parts.every((p,i)=>e[keys[i]]===p)).map(e=>e.pmid))];};
 function drawProgress(){
   const box=$("progress");if(!box)return;
@@ -17440,7 +17476,7 @@ let toastTimer;
 const message = (value, error=false) => { const t=$("toast"); t.textContent=value; t.className="show"+(error?" err":""); clearTimeout(toastTimer); toastTimer=setTimeout(()=>t.className="",error?6000:2800); };
 // Requests that only read are tried again when the server is briefly unreachable (HTTP 502/503/504 from the proxy, or a dropped connection),
 // so a progress check during a busy moment does not mark a pull that is still running as failed. Requests that change data are never repeated.
-const API_READS=/^(pull-job|pulls-live|background-tasks|surveillance-completeness|scheduler-status|state|run-summary|team-counts|this-week|dashboard|planner|saved-searches|alerts-preview|watch-preview|drug-lookup|search|abstracts|pulled-articles|alert-map|case-versions|drug-week-stats|meddra-search|library-trace)$/;
+const API_READS=/^(pull-job|pulls-live|background-tasks|surveillance-completeness|scheduler-status|state|run-summary|team-counts|this-week|dashboard|planner|saved-searches|alerts-preview|watch-preview|drug-lookup|search|abstracts|pulled-articles|alert-map|case-versions|drug-week-stats|meddra-search|library-trace|library)$/;
 async function api(route, body) {
   const url=route.startsWith("/")?route:"/api/"+route, opts=body === undefined ? {} : { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body) };
   const tries=API_READS.test(String(route).replace("/api/","").split("?")[0])||(body&&body.action==="list"&&route==="alert-map")?4:1;
@@ -18837,7 +18873,10 @@ function render() {
     html=panel("Audit trail",'<div class="filters" style="padding:0 0 14px;border:0"><select id="auditmonth" aria-label="Month">'+months.map(m=>'<option'+(m===auditMonth?" selected":"")+'>'+m+'</option>').join("")+'</select><input id="auditq" placeholder="Search user, target, detail…" value="'+esc(auditQ)+'"><select id="auditaction" aria-label="Action"><option value="">All actions</option>'+["login","logout","password","account","review","bulk-status","pull","import","scheduled","watch","molecule","profile","export","download","settings","access","sign","audit","memory"].map(a=>'<option'+(auditAction===a?" selected":"")+'>'+a+'</option>').join("")+'</select></div><div id="auditbody"></div>',
       "Every sign-in, review decision, assignment, pull, export, download, account change and setting is recorded with the user and time. Entries are chained by hash, so edits or deletions show up as a broken chain.");
   }
-  if(tab==="Library"){
+  const libState=tab==="Library"?libWait():"";
+  if(libState==="wait")html=panel("Library",'<div class="skel"></div><div class="sub">Loading the library folders…</div>');
+  if(libState==="error")html=panel("Library",'<div class="empty">The library could not be loaded: '+esc(libCache.error)+' <button type="button" class="btn sm" data-libretry="1">Try again</button></div>');
+  if(tab==="Library"&&!libState){
     if(!libModeSet||!libMode){libMode=(data.clients||[]).length?"client":"range";}
     const lib=data.library||[], keys=libKeys(), tree={};
     lib.forEach(e=>{(((tree[e[keys[0]]]||={})[e[keys[1]]]||={})[e[keys[2]]]||=new Set()).add(e.pmid);});
@@ -19148,7 +19187,7 @@ document.addEventListener("click",event=>{
   const lc=event.target.closest&&event.target.closest("[data-llcsv]");
   if(lc){fetch("/api/cases-export",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({format:"csv"})}).then(async res=>{if(!res.ok)throw new Error((await res.json().catch(()=>({}))).error||"Nothing to export.");const a=document.createElement("a");a.href=URL.createObjectURL(await res.blob());a.download="literasift-line-listing-"+istToday()+".csv";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),4000);}).catch(e=>message(e.message,true));return;}
   const sl=event.target.closest&&event.target.closest("[data-setsec]");if(sl){setSec=sl.dataset.setsec;setQ="";render();return;}
-  const target=event.target.closest("[data-bgopen],[data-bgf],[data-bglib],[data-wllib],[data-amdel],[data-emmap],[data-emextra],[data-apsave],[data-apon],[data-apoff],[data-apallon],[data-apnountil],[data-wlcimg],[data-wlccopy],[data-wlhr],[data-wlhcheck],[data-wlhpull],[data-wlsave],[data-wlall],[data-wlcopy],[data-wlcsv],[data-oadd],[data-orem],[data-outopen],[data-outexp],[data-repdl],[data-wlsel],[data-wlf],[data-wlpick],[data-wlpickall],[data-wlbulk],[data-wlusv],[data-wlusvs],[data-wldup],[data-emadopt],[data-emreplace],[data-emcopy],[data-assignmol],[data-wldefsave],[data-runsum],[data-docreq],[data-docnew],[data-wlopen],[data-wlclose],[data-wlnames],[data-wlcopyq],[data-glrun],[data-intakego],[data-intakeall],[data-intakepick],[data-clksave],[data-qclsave],[data-mrlsave],[data-rvprev],[data-rvnext],[data-exclword],[data-excllist],[data-irdapply],[data-ptmake],[data-ptrevoke],[data-ptcopy],[data-crsave],[data-mspull],[data-msdismiss],[data-msdismissall],[data-mscheck],[data-empull],[data-emrec],[data-emrecx],[data-artrestore],[data-arcagreed],[data-arcclear],[data-alopen],[data-alrange],[data-alcheck],[data-alpull],[data-ssbulkclear],[data-rcgo],[data-ccsched],[data-ssbulk],[data-ccdel],[data-ccdays],[data-ccopen],[data-ccall],[data-dwxlsx],[data-dwpng],[data-dwbuild],[data-dwrange],[data-dwcsv],[data-freeall],[data-freenone],[data-freedel],[data-ssdates],[data-ssdatesoff],[data-ssrange],[data-sscount],[data-ssedit],[data-sspreview],[data-sssave],[data-pickevent],[data-codesuggest],[data-codeapply],[data-libmode],[data-imeup],[data-imeclear],[data-imepromo],[data-imeunpromo],[data-masave],[data-pvremove],[data-opencase],[data-newcase],[data-icsrintake],[data-synfilter],[data-synview],[data-plwf],[data-syncmode],[data-showkey],[data-wsuse],[data-wsrun],[data-wsall],[data-wsadd],[data-person],[data-teamrole],[data-chpf],[data-mqwf],[data-mqview],[data-mqby],[data-addmol],[data-cpsweeks],[data-cpsexport],[data-moldates],[data-clientrange],[data-wlby],[data-cppull],[data-cpcompare],[data-cpretry],[data-cppullsame],[data-runrepair],[data-recocsv],[data-qbuild],[data-xlsx],[data-sptab],[data-sprange],[data-btclient],[data-clientpull],[data-go-clients],[data-dvf],[data-godash],[data-drugkind],[data-drugresolve],[data-plview],[data-plday],[data-planchor],[data-pldate],[data-dbwf],[data-plgo],[data-impdoc],[data-discsyn],[data-aireview],[data-aiflag],[data-refack],[data-ftupload],[data-memremove],[data-monitor],[data-clearspecial],[data-qspecial],[data-qlikely],[data-qime],[data-qclinclear],[data-qclin],[data-rvind],[data-rvddi],[data-rvins],[data-qinsights],[data-dispsave],[data-qcdec],[data-exdec],[data-p3],[data-p4],[data-p5],[data-p6],[data-p7],[data-p8],[data-p9],[data-syncat],[data-synfolder],[data-reassign],[data-resume],[data-evretry],[data-batchzip],[data-dictedit],[data-wpreview],[data-wapply],[data-libdel],[data-articledel],[data-memdel],[data-unfetched],[data-keyremove],[data-bulkft],[data-authornote],[data-ftpaste],[data-backtolit],[data-autoassign],[data-synexport],[data-caseact],[data-ncbiremove],[data-rkadd],[data-rkdel],[data-rkpreview],[data-rkapply],[data-auditcsv],[data-auditverify],[data-auditanchor],[data-signopen],[data-signgo],[data-signsup],[data-tab],[data-export],[data-review],[data-pdf],[data-pdfrun],[data-zip],[data-cite],[data-retrieval],[data-suggest],[data-addsyn],[data-resetlink],[data-revoke],[data-libopen],[data-libzip],[data-libpdf],[data-libris],[data-delwatch]");
+  const target=event.target.closest("[data-bgopen],[data-bgf],[data-bglib],[data-wllib],[data-amdel],[data-emmap],[data-emextra],[data-apsave],[data-apon],[data-apoff],[data-apallon],[data-apnountil],[data-wlcimg],[data-wlccopy],[data-wlhr],[data-wlhcheck],[data-wlhpull],[data-wlsave],[data-wlall],[data-wlcopy],[data-wlcsv],[data-oadd],[data-orem],[data-outopen],[data-outexp],[data-repdl],[data-wlsel],[data-wlf],[data-wlpick],[data-wlpickall],[data-wlbulk],[data-wlusv],[data-wlusvs],[data-wldup],[data-emadopt],[data-emreplace],[data-emcopy],[data-assignmol],[data-wldefsave],[data-runsum],[data-docreq],[data-docnew],[data-wlopen],[data-wlclose],[data-wlnames],[data-wlcopyq],[data-glrun],[data-intakego],[data-intakeall],[data-intakepick],[data-clksave],[data-qclsave],[data-mrlsave],[data-rvprev],[data-rvnext],[data-exclword],[data-excllist],[data-irdapply],[data-ptmake],[data-ptrevoke],[data-ptcopy],[data-crsave],[data-mspull],[data-msdismiss],[data-msdismissall],[data-mscheck],[data-empull],[data-emrec],[data-emrecx],[data-artrestore],[data-arcagreed],[data-arcclear],[data-alopen],[data-alrange],[data-alcheck],[data-alpull],[data-ssbulkclear],[data-rcgo],[data-ccsched],[data-ssbulk],[data-ccdel],[data-ccdays],[data-ccopen],[data-ccall],[data-dwxlsx],[data-dwpng],[data-dwbuild],[data-dwrange],[data-dwcsv],[data-freeall],[data-freenone],[data-freedel],[data-ssdates],[data-ssdatesoff],[data-ssrange],[data-sscount],[data-ssedit],[data-sspreview],[data-sssave],[data-pickevent],[data-codesuggest],[data-codeapply],[data-libmode],[data-imeup],[data-imeclear],[data-imepromo],[data-imeunpromo],[data-masave],[data-pvremove],[data-opencase],[data-newcase],[data-icsrintake],[data-synfilter],[data-synview],[data-plwf],[data-syncmode],[data-showkey],[data-wsuse],[data-wsrun],[data-wsall],[data-wsadd],[data-person],[data-teamrole],[data-chpf],[data-mqwf],[data-mqview],[data-mqby],[data-addmol],[data-cpsweeks],[data-cpsexport],[data-moldates],[data-clientrange],[data-wlby],[data-cppull],[data-cpcompare],[data-cpretry],[data-cppullsame],[data-runrepair],[data-recocsv],[data-qbuild],[data-xlsx],[data-sptab],[data-sprange],[data-btclient],[data-clientpull],[data-go-clients],[data-dvf],[data-godash],[data-drugkind],[data-drugresolve],[data-plview],[data-plday],[data-planchor],[data-pldate],[data-dbwf],[data-plgo],[data-impdoc],[data-discsyn],[data-aireview],[data-aiflag],[data-refack],[data-ftupload],[data-memremove],[data-monitor],[data-clearspecial],[data-qspecial],[data-qlikely],[data-qime],[data-qclinclear],[data-qclin],[data-rvind],[data-rvddi],[data-rvins],[data-qinsights],[data-dispsave],[data-qcdec],[data-exdec],[data-p3],[data-p4],[data-p5],[data-p6],[data-p7],[data-p8],[data-p9],[data-syncat],[data-synfolder],[data-reassign],[data-resume],[data-evretry],[data-batchzip],[data-dictedit],[data-wpreview],[data-wapply],[data-libdel],[data-articledel],[data-memdel],[data-unfetched],[data-keyremove],[data-bulkft],[data-authornote],[data-ftpaste],[data-backtolit],[data-autoassign],[data-synexport],[data-caseact],[data-ncbiremove],[data-rkadd],[data-rkdel],[data-rkpreview],[data-rkapply],[data-auditcsv],[data-auditverify],[data-auditanchor],[data-signopen],[data-signgo],[data-signsup],[data-tab],[data-export],[data-review],[data-pdf],[data-pdfrun],[data-zip],[data-cite],[data-retrieval],[data-suggest],[data-addsyn],[data-resetlink],[data-revoke],[data-libopen],[data-libretry],[data-libzip],[data-libpdf],[data-libris],[data-delwatch]");
   if(!target)return;
   if(target.dataset.codesuggest!==undefined){
     collectCase();const i=Number(target.dataset.codesuggest),ev=curCase.data.events[i],box=$("codesug"+i);
@@ -19514,6 +19553,7 @@ document.addEventListener("click",event=>{
     return;
   }
   if(target.dataset.libopen){event.preventDefault();libPath=target.dataset.libopen;render();return;}
+  if(target.dataset.libretry){event.preventDefault();libCache.error="";render();return;}
   if(target.dataset.delwatch){
     if(!confirm("Delete this watchlist? It stops pulling new articles. Articles, files and past pulls are kept."))return;
     api("delete-watch",{watch:target.dataset.delwatch}).then(()=>{message("Watchlist deleted.");return refresh();}).catch(e=>message(e.message,true));
