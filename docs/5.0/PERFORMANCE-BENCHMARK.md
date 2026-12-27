@@ -52,3 +52,16 @@ Measured on Dec 27, 2026, same synthetic data, manager, server time only (second
 | 100,000 | 7,792 ms / 98,852 KB | 413 ms / 357 KB | 344 ms / 358 KB |
 
 The endpoint filters and orders the stored assignments, then builds full rows for the page only. The tabs still use `/api/state`; moving them over (and then leaving assignments out of `/api/state`) is the next step of 2d.
+
+
+## Phase 2d, step 2a: every filter on the server, and a larger screening cache
+
+Measured on Dec 27, 2026, same synthetic data, manager, server time only, second call.
+
+| Citations | `GET /api/state` | 500 rows by PMID (stored fields only) | 500 rows by score | 500 overdue rows by score |
+|---|---|---|---|---|
+| 20,000 | 712 ms | 241 ms | 247 ms | 225 ms |
+| 100,000, cache 60,000 (before) | 8,129 ms | 413 ms | 5,386 ms | 5,691 ms |
+| 100,000, cache 120,000 (after) | 3,491 ms | 520 ms | 1,222 ms | 1,241 ms |
+
+The screening cache held 60,000 articles and was emptied whenever it filled, so at 100,000 every load scored every article again. It now holds 120,000 (about 0.5 KB an entry). Filters on the wait, MAH, clinical, indication or "special" fields, and the score or likely-case order, build full rows for every visible assignment; filters on stored fields with a PMID order build only the page.

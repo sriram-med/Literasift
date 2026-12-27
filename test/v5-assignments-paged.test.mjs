@@ -46,3 +46,28 @@ test("a screener's /api/assignments holds only what they may reach, as in /api/s
   assert.ok(r.rows.every(x => x.portfolio === "USV") && !r.articles["2"]);
   assert.deepEqual((await t.call(SCREENER, "/api/assignments", { scope:"mine" })).body.rows.map(x => x.id).sort(), ["a", "c"]);
 });
+
+test("/api/assignments takes every All Assignments filter, with the page's own rules", async () => {
+  const { rowMatches, rowOrder } = await import("../worker/modules/queue-filter.js");
+  const t = await makeEnv({ clients:[{ id:"u", name:"USV" }], schema:{ grouping:"client" }, watches:[{ portfolio:"USV", molecule:"metformin", query:"m", client:"u" }],
+    articles:{ 1:{ pmid:"1", title:"A", clinical:{ routes:[{ code:"048", term:"Oral" }], temporal:{ category:"after", bucket:"1to7" } } }, 2:{ pmid:"2", title:"B" }, 3:{ pmid:"3", title:"C", indicationCheck:{ status:"on_label", indication:"diabetes" } } },
+    assignments:[{ id:"a", pmid:"1", portfolio:"USV", molecules:["metformin"], status:"Pending", dueAt:"2020-01-01" },
+      { id:"b", pmid:"2", portfolio:"USV", molecules:["metformin"], status:"Pending", reviewer:SCREENER, dueAt:"2099-01-01" },
+      { id:"c", pmid:"3", portfolio:"USV", molecules:["metformin"], status:"Complete", qc:{ status:"returned" } }] });
+  const state = await (await t.get(MANAGER, "/api/state")).json();
+  const today = new Date(Date.now() + 19800000).toISOString().slice(0, 10), ctx = { today, me:MANAGER, oneLc:false, LC:{}, pendingEvidence:new Set() };
+  for (const f of [{ due:"overdue" }, { due:"week" }, { special:"unassigned" }, { special:"qcreturned" }, { route:"048" }, { route:"none" }, { tto:"1to7" }, { timing:"after" }, { label:"on_label" }, { sort:"score" }, { sort:"likely", status:"Pending" }]) {
+    const want = state.assignments.filter(a => rowMatches(a, state.articles[a.pmid], f, ctx)).sort(rowOrder(f, a => state.articles[a.pmid], null)).map(a => a.id);
+    const got = (await t.call(MANAGER, "/api/assignments", f)).body;
+    assert.deepEqual(got.rows.map(a => a.id), f.sort ? want : [...want].sort((x, y) => Number(state.assignments.find(a => a.id === y).pmid) - Number(state.assignments.find(a => a.id === x).pmid)), JSON.stringify(f));
+    assert.equal(got.total, want.length, JSON.stringify(f));
+  }
+  assert.deepEqual((await t.call(MANAGER, "/api/assignments", { due:"overdue" })).body.rows.map(a => a.id), ["a"]);
+  assert.deepEqual((await t.call(MANAGER, "/api/assignments", { route:"048" })).body.rows.map(a => a.id), ["a"]);
+  assert.deepEqual((await t.call(MANAGER, "/api/assignments", { special:"qcreturned" })).body.rows.map(a => a.id), ["c"]);
+});
+
+test("the page filters with the same source as the server", async () => {
+  const { html } = await import("./helpers.mjs").then(async h => ({ html:await (await (await h.makeEnv({})).get(MANAGER, "/")).text() }));
+  assert.ok(html.includes("const QF=(()=>{function isOpenItem(") && html.includes("QF.rowMatches(a,art(a),filt,ctx)"), "applyFilter uses the shared filters");
+});
