@@ -1,4 +1,4 @@
-# Safety Finder and the local safety engine (flag `local_engine`, off)
+# Safety Finder and the local safety engine (flag `local_engine`, on)
 
 ## What it does
 

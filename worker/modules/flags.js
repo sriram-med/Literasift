@@ -109,7 +109,7 @@ export const FLAGS = [
   { id:"mah_filter", area:"Assignments and screening (pilot)", default:true,
     label:"Only MAH countries",
     description:"Clients can list the countries where they hold marketing authorisations. All Assignments, My Queue and one-by-one screening then have a tick to show only articles tied to those countries. It only hides; nothing is excluded or closed. Articles without a known country are counted and can be shown." },
-  { id:"local_engine", area:"Assignments and screening (pilot)", default:false,
+  { id:"local_engine", area:"Assignments and screening (pilot)", default:true,
     label:"Safety Finder",
     description:"Ask PubMed in ordinary words. A set of language rules on this server reads the abstracts and picks out drug-event pairs with what the authors say about the cause, lack of effect, off-label use and individual patients, each with its sentence. No AI tokens, nothing sent to an AI service. The same findings show while screening. Everything is a proposal to confirm." },
   { id:"allocation_engine", area:"Assignments and screening (pilot)", default:true,
