@@ -43,10 +43,11 @@ export function mobileClient() {
     }
     if (aside) drawer(aside);
     let nav = byId("mwnav"); if (!nav) { nav = make("nav", { id:"mwnav", "aria-label":"Main tabs" }); document.body.appendChild(nav);
-      nav.addEventListener("click", e => { const b = e.target.closest("button"); if (!b) return; if (b.dataset.mwtab) goTo(b.dataset.mwtab); else openMenu(); }); }
+      nav.addEventListener("click", e => { const b = e.target.closest("button"); if (!b) return; if (b.dataset.mwpip) window.pipToggle(); else if (b.dataset.mwtab) goTo(b.dataset.mwtab); else openMenu(); }); }
     const tabs = ["My Queue", "My Desk", curTabs.includes("All Assignments") ? "All Assignments" : "Screened"].filter(t => curTabs.includes(t));
     const mine = myOpenCount();
-    nav.innerHTML = tabs.map(t => '<button type="button" data-mwtab="' + t + '"' + (t === tab ? ' aria-current="page"' : "") + ">" + ICON[t] + "<span>" + SHORT[t] + "</span>" + (t === "My Queue" && mine ? '<b aria-label="' + mine + ' to screen">' + (mine > 99 ? "99+" : mine) + "</b>" : "") + "</button>").join("") +
+    const pip = flagOnC("assistant") && window.pipMark ? '<button type="button" data-mwpip="1">' + window.pipMark(26) + "<span>Pip</span></button>" : "";
+    nav.innerHTML = tabs.map((t, i) => (i === 2 ? pip : "") + '<button type="button" data-mwtab="' + t + '"' + (t === tab ? ' aria-current="page"' : "") + ">" + ICON[t] + "<span>" + SHORT[t] + "</span>" + (t === "My Queue" && mine ? '<b aria-label="' + mine + ' to screen">' + (mine > 99 ? "99+" : mine) + "</b>" : "") + "</button>").join("") + (tabs.length < 3 ? pip : "") +
       '<button type="button"' + (tabs.includes(tab) ? "" : ' aria-current="page"') + ">" + ICON.menu + "<span>Menu</span></button>";
   }
 
