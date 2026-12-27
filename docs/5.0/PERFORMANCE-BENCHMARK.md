@@ -28,3 +28,15 @@ What this shows:
 Not measured yet (Phase 2 adds them): browser time to first paint, concurrent saves by several reviewers, SQLite store, `/api/screened`, `/api/line-listing`, Library and Synchrony tabs.
 
 Spec 41 requires actual measurements, not claims: each later phase adds its rows to this file, measured with the same script.
+
+
+## Phase 2c: Library left out of `/api/state` (flag `lean_state`)
+
+Measured on Dec 27, 2026 with `GET /api/state` as a manager, the same synthetic data as above (one molecule per client, three clients), one run each, server time only.
+
+| Citations | `lean_state` off: size / time | `lean_state` on: size / time | Size saved |
+|---|---|---|---|
+| 20,000 | 19,721 KB / 1,770 ms | 14,646 KB / 1,517 ms | 5,075 KB (26%) |
+| 100,000 | 98,852 KB / 8,462 ms | 73,396 KB / 7,590 ms | 25,456 KB (26%) |
+
+With the flag on, the Library tab reads the same entries from `POST /api/library` in pages of up to 20,000, only when it is opened. The time saved is small because the server still reads the whole document; assignments (53%) and articles (19%) are the next steps (2d, 2e).
