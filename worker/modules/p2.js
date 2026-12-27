@@ -79,7 +79,8 @@ export function queueItems(index, f, { may, me, today }) {
     const a = x.a;
     if (!may(a)) continue;
     if (f.scope === "mine" && !isMine(a, x.stage, me)) continue;
-    if (f.open && !x.open) continue;
+    // Asking for the waiting step by name shows it, although waiting is not open work.
+    if (f.open && !x.open && !(x.one && f.stage === "full_text_needed")) continue;
     if (f.stage && x.stage !== f.stage) continue;
     if (f.disposition && (f.disposition === "none" ? Boolean(a.disposition?.value) : a.disposition?.value !== f.disposition)) continue;
     if (f.client && x.client !== f.client) continue;
