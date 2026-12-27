@@ -69,6 +69,30 @@ export function rowOrder(f, artOf, numbers) {
   const base = f.sort === "number" && numbers ? (x, y) => num(x) - num(y) : f.sort === "newest" ? (x, y) => pm(y) - pm(x) : f.sort === "oldest" ? (x, y) => pm(x) - pm(y) : (x, y) => (y.score || 0) - (x.score || 0) || pm(y) - pm(x);
   return f.sort === "likely" ? (x, y) => Number(isLikely(artOf(y))) - Number(isLikely(artOf(x))) || (y.score || 0) - (x.score || 0) : base;
 }
+// 5.0 Phase 2d: what the list header shows for a whole tab (not one page): the counts on the quick chips and the summary, and the
+// choices the filter menus offer. rows are full rows as /api/state sends them; ctx.LC also carries isWaiting.
+export function queueFacets(rows, artOf, ctx) {
+  const n = { total:rows.length, open:0, late:0, waiting:0, unassigned:0, qcreturned:0, qcpending:0, nodecision:0, likely:0, ime:0 };
+  const mols = new Set(), people = new Set(), countries = new Set(), routes = new Map();
+  for (const a of rows) {
+    const art = artOf(a) || {};
+    if (isOpenItem(a, ctx)) n.open++;
+    if (isLateItem(a, ctx)) n.late++;
+    if (ctx.oneLc && ctx.LC.isWaiting && ctx.LC.isWaiting(a)) n.waiting++;
+    if (isUnassignedItem(a, ctx)) n.unassigned++;
+    if (a.qc && a.qc.status === "returned") n.qcreturned++;
+    if (a.qc && a.qc.status === "pending") n.qcpending++;
+    if (a.status === "Complete" && !a.disposition && !a.stage) n.nodecision++;
+    if (isLikely(art)) n.likely++;
+    if (art.imeCount > 0) n.ime++;
+    for (const m of a.molecules || []) if (m) mols.add(m);
+    if (a.reviewer) people.add(a.reviewer);
+    countries.add(artCountry(art) || "Unknown");
+    for (const r of ((art.clinical || {}).routes || [])) routes.set(r.code, r.term);
+  }
+  const abc = (x, y) => String(x).localeCompare(String(y));
+  return { counts:n, molecules:[...mols].sort(abc), people:[...people].sort(abc), countries:[...countries].sort(abc), routes:[...routes].sort((x, y) => abc(x[1], y[1])) };
+}
 export const FILTER_KEYS = ["client", "status", "portfolio", "molecule", "mols", "assignee", "due", "mah", "mahU", "oa", "ft", "source", "country", "ime", "q", "special", "route", "tto", "combo", "label", "timing", "sort"];
 export const QUEUE_FILTER_SRC = "(()=>{" + [isOpenItem, isLateItem, isUnassignedItem, dueOk, mahOk, specialOk, indStatusOf, clinOk, isLikely, oaGroup, ftGroup, sourceOf, artCountry, articleOk, molsOk, rowMatches, rowOrder].map(String).join("") +
   "return {isOpenItem,isLateItem,isUnassignedItem,dueOk,mahOk,specialOk,indStatusOf,clinOk,isLikely,oaGroup,ftGroup,sourceOf,artCountry,articleOk,molsOk,rowMatches,rowOrder};})()";
