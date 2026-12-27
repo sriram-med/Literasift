@@ -7610,7 +7610,7 @@ async function readLegacyAudit(env, month) {
   return { entries, ok };
 }
 const auditDetailText = d => d && typeof d === "object" ? (d.text ?? Object.entries(d).map(([k, v]) => k + ": " + (typeof v === "object" ? JSON.stringify(v) : v)).join("; ")) : String(d ?? "");
-async function readAudit(env, month) {
+async function readAudit(env, month, opts = {}) {
   const object = await env.BUCKET.get(auditMonthKey(month)), raw = parseAuditLines(object ? await object.text() : ""), entries = raw.filter(Boolean);
   // Month-level check: contiguous sequence numbers, linkage and recomputed hashes within this month's file.
   let verified = raw.every(Boolean);
@@ -7621,7 +7621,11 @@ async function readAudit(env, month) {
   }
   const legacy = await readLegacyAudit(env, month), verification = await env.BUCKET.get("audit2/verification.json");
   const shown = [...entries.map(e => ({ sequence:e.sequence, at:e.occurred_at, by:e.actor.replace(/^user:/, ""), action:e.action, entityType:e.entity_type, target:e.entity_id, detail:auditDetailText(e.detail), hash:e.hash, legacy:false })), ...legacy.entries].reverse();
-  return { month, total:shown.length, verified:verified && legacy.ok, legacyEntries:legacy.entries.length, entries:shown.slice(0, 5000), lastVerification:verification ? await verification.json() : null };
+  // 5.0 Phase 2: filtered on the server and paged, so no entry beyond the first 5000 is silently missing from the view or the export.
+  const q = String(opts.q || "").trim().toLowerCase().slice(0, 200), act = String(opts.action || "").slice(0, 60);
+  const matched = q || act ? shown.filter(e => (!act || String(e.action).split(".")[0] === act) && (!q || (e.by + " " + e.action + " " + e.target + " " + e.detail).toLowerCase().includes(q))) : shown;
+  const offset = Math.max(0, Math.floor(Number(opts.offset) || 0)), limit = Math.min(5000, Math.max(1, Math.floor(Number(opts.limit) || 5000))), page = matched.slice(offset, offset + limit);
+  return { month, total:shown.length, matched:matched.length, offset, limit, more:offset + page.length < matched.length, verified:verified && legacy.ok, legacyEntries:legacy.entries.length, entries:page, lastVerification:verification ? await verification.json() : null };
 }
 // The anchor is the chain head, signed when the host provides a key. Keep copies off the server: a later rewrite of the whole log cannot match them.
 async function hmacHex(key, text) {
@@ -13313,7 +13317,7 @@ async function apiCore(request, env, path) {
   if (path === "/api/audit-anchor-check") return json(await checkAnchor(env, body.anchor));
   if (path === "/api/audit") {
     const month = /^\d{4}-\d{2}$/.test(String(body.month || "")) ? body.month : new Date().toISOString().slice(0, 7);
-    return json(await readAudit(env, month));
+    return json(await readAudit(env, month, { q:body.q, action:body.action, offset:body.offset, limit:body.limit }));
   }
   if (path === "/api/rank-list" || path === "/api/assign-ranges") {
     const [portfolio, molecule = ""] = String(body.watch || "").split("|").map(v => { try { return decodeURIComponent(v); } catch { return v; } });
@@ -17203,12 +17207,12 @@ function drawAudit(){
   const q=auditQ.trim().toLowerCase();
   const rows=auditData.entries.filter(e=>(!auditAction||e.action.split(".")[0]===auditAction)&&(!q||(e.by+" "+e.action+" "+e.target+" "+e.detail).toLowerCase().includes(q)));
   const lv=auditData.lastVerification, vtext=lv?'Last full verification: '+esc(istT(lv.at))+' · '+(lv.ok?'passed ('+lv.checked+' entries)':'<b style="color:var(--red)">FAILED: '+esc(lv.reason||"")+'</b>'):'The whole chain has not been verified yet.';
-  box.innerHTML='<div class="row" style="padding:0 0 10px;flex-wrap:wrap"><span>'+auditData.total+' entries in '+esc(auditData.month)+' · '+(auditData.verified?'<span class="badge green">This month is intact</span>':'<span class="badge red">This month was altered</span>')+(auditData.legacyEntries?' <span class="badge">'+auditData.legacyEntries+' earlier entries</span>':'')+'</span><span style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn outline sm" data-auditverify="1">Verify whole chain</button><button class="btn outline sm" data-auditanchor="get">Download anchor</button><button class="btn outline sm" data-auditanchor="check">Check an anchor</button><button class="btn outline sm" data-auditcsv="1">Export CSV</button></span></div><div class="sub" style="padding:0 0 10px" id="auditverdict">'+vtext+'</div>'+
+  box.innerHTML='<div class="row" style="padding:0 0 10px;flex-wrap:wrap"><span>'+auditData.total+' entries in '+esc(auditData.month)+(auditData.more?' (the first '+auditData.entries.length+' are shown here and in the CSV)':'')+' · '+(auditData.verified?'<span class="badge green">This month is intact</span>':'<span class="badge red">This month was altered</span>')+(auditData.legacyEntries?' <span class="badge">'+auditData.legacyEntries+' earlier entries</span>':'')+'</span><span style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn outline sm" data-auditverify="1">Verify whole chain</button><button class="btn outline sm" data-auditanchor="get">Download anchor</button><button class="btn outline sm" data-auditanchor="check">Check an anchor</button><button class="btn outline sm" data-auditcsv="1">Export CSV</button></span></div><div class="sub" style="padding:0 0 10px" id="auditverdict">'+vtext+'</div>'+
     table(["#","Time","User","Action","Entity","Detail"],rows.slice(0,500).map(e=>['<span class="sub">'+(e.sequence==null?"earlier":e.sequence)+'</span>','<span class="sub">'+esc(istT(e.at))+'</span>',esc(e.by),'<span class="badge">'+esc(e.action)+'</span>',esc((e.entityType?e.entityType+" ":"")+e.target),'<span class="sub">'+esc(e.detail)+'</span>']),"No entries match.")+(rows.length>500?'<p class="sub">Showing 500 of '+rows.length+'. Narrow the filters or export the CSV.</p>':"");
 }
 async function loadAudit(){
   auditData=null;drawAudit();
-  try{auditData=await api("audit",{month:auditMonth});}catch(e){message(e.message,true);auditData={month:auditMonth,total:0,verified:true,entries:[]};}
+  try{auditData=await api("audit",{month:auditMonth});while(auditData.more&&auditData.entries.length<50000){const nx=await api("audit",{month:auditMonth,offset:auditData.entries.length});auditData.entries=auditData.entries.concat(nx.entries);auditData.more=nx.more;}}catch(e){message(e.message,true);auditData={month:auditMonth,total:0,verified:true,entries:[]};}
   drawAudit();
 }
 let libMode="", libModeSet=false;
