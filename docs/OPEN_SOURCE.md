@@ -126,3 +126,7 @@ These were cloned shallowly outside this repository. "Integrated" means code or 
 | [OpenGxPTools/MintQMS](https://github.com/OpenGxPTools/MintQMS) | AGPL-3.0 | `c926fdc` | **Not integrated.** It is an ASP.NET quality management system. Copying its code into LiteraSift, a network service, would require releasing all of LiteraSift under AGPL. Its pharmacovigilance module (adverse events, literature monitoring, signals, PSUR) covers ground LiteraSift already has. |
 | [GoelPri25/clinical-nlp-adverse-drug-event-extraction](https://github.com/GoelPri25/clinical-nlp-adverse-drug-event-extraction) | none | `d13b7c1` | **Not integrated.** There is no licence file, so there is no right to copy its code. It trains CRF and transformer taggers on CADEC, a dataset under licence and not included. LiteraSift's drug–event extraction already covers this step. |
 | [inab-certh/PVClinical](https://github.com/inab-certh/PVClinical) | Apache-2.0 with Commons Clause | `1fa85d7` | **Not integrated.** The Commons Clause forbids selling the software or a service whose value comes from it. Its openFDA disproportionality apps match LiteraSift's FAERS PRR context, which already exists. Its OHDSI ATLAS and Twitter components are outside literature screening. |
+
+## ade-lora (idea only)
+
+The drug-event pair task in `worker/modules/safety-engine.js` was prompted by https://github.com/Animesh352/ade-lora (MIT). No code, data or model weights from it are included.
