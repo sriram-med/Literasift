@@ -592,6 +592,8 @@ function mayWorkOn(state, email, portfolio, step = "de") {
   return rolesIn(state, email, portfolio).size > 0;
 }
 const noRoleError = (state, email, portfolio, step) => (state.profiles.find(p => p.email === email)?.name || email) + " has no role for " + ((state.clients || []).find(c => c.id === (state.watches.find(w => samePf(w, portfolio) && w.client) || {}).client)?.name || portfolio) + ". Add the role in Team first.";
+// 5.0: PMIDs that are part of an issued client pack (the pack's own PMID list). With protect_signed_records on, no delete path removes them.
+const issuedPmids = state => { const out = new Set(); for (const p of state.issuedPacks || []) for (const id of p.pmids || []) out.add(String(id)); return out; };
 const isPortfolioManager = (state, viewer, portfolio) => viewer?.role === "manager" || rolesIn(state, viewer?.email, portfolio).has("manager");
 // Synchrony cases are edited only by the person they are routed to (and managers). Seeing a case is not editing it: a screener who has no case routed to them sees nothing and edits nothing.
 const canEditCase = (state, viewer, c) => Boolean(viewer && c && (viewer.role === "manager" || c.assignee === viewer.email || isPortfolioManager(state, viewer, c.portfolio)));
@@ -9322,7 +9324,7 @@ async function apiCore(request, env, path) {
       if (!keep.length && !removeOnly) return json({ error:"There are no articles to keep." }, 400);
       if (!removeOnly && body.expected !== undefined && Number(body.expected) !== keep.length) return json({ error:"The list has " + keep.length + " articles, not the " + Number(body.expected) + " expected. Nothing was changed." }, 409);
       const keepSet = new Set(keep);
-      const old = mine.filter(a => !keepSet.has(a.pmid)), worked = a => Boolean(a.disposition || a.qc), protectedIds = body.includeScreened === true ? [] : old.filter(worked), removable = old.filter(a => !protectedIds.includes(a));
+      const old = mine.filter(a => !keepSet.has(a.pmid)), worked = a => Boolean(a.disposition || a.qc), issuedIds = flagOn(state, "protect_signed_records") ? issuedPmids(state) : new Set(), protectedIds = old.filter(a => issuedIds.has(String(a.pmid)) || (body.includeScreened !== true && worked(a))), removable = old.filter(a => !protectedIds.includes(a));
       const heldKeep = new Set(mine.filter(a => keepSet.has(a.pmid)).map(a => a.pmid)), toAdd = keep.filter(id => !heldKeep.has(id));
       const doomedArticles = uniq(removable.filter(a => (a.molecules || []).every(m => m === w.molecule)).map(a => a.pmid)).filter(id => !withCase.has(id) && !state.assignments.some(b => b.pmid === id && !removable.includes(b)));
       const preview = { molecule:w.molecule, keep:keep.length, alreadyHeld:heldKeep.size, toAdd:toAdd.length, remove:removable.length, protectedCount:protectedIds.length, deleteArticles:doomedArticles.length, sample:removable.slice(0, 12).map(a => ({ pmid:a.pmid, title:String(state.articles[a.pmid]?.title || "").slice(0, 90) })) };
@@ -10465,6 +10467,7 @@ async function apiCore(request, env, path) {
     for (const c of doomed) { const ks = keysOf(c); let b = 0; for (const key of ks) b += await sizeOf(key); bytes += b; rows.push({ id:c.id, number:c.number, stage:stageOf(c), status:c.status, archived:Boolean(c.archived), protected:protectedOf(c), signedBy:signedOf(c).map(x => x.signer_id).filter(Boolean), objects:ks.length, bytes:b }); }
     let articleBytes = 0; for (const id of articleIds) for (const key of articleKeys(id)) articleBytes += await sizeOf(key);
     if (path === "/api/cases-purge-preview") return json({ cases:rows, bytes, articleBytes, articles:articleIds.length, protectedCount:rows.filter(r => r.protected).length });
+    if (flagOn(state, "protect_signed_records") && rows.some(r => r.protected)) return json({ error:"Approved, signed or exported cases cannot be deleted: " + rows.filter(r => r.protected).map(r => r.number).slice(0, 10).join(", ") + ". Archive them instead.", protected:rows.filter(r => r.protected).map(r => r.number) }, 409);
     const anyProtected = rows.some(r => r.protected), quick = body.quick === true && !anyProtected, reason = String(body.reason || "").trim() || (quick ? "Removed to free space" : "");
     if (!quick && reason.length < (anyProtected ? 10 : 5)) return json({ error:"Give a reason of at least " + (anyProtected ? 10 : 5) + " characters. It is recorded in the audit trail." }, 400);
     const typed = String(body.confirm || "").trim(); if (!quick && (doomed.length === 1 ? typed !== doomed[0].number : typed !== "DELETE " + doomed.length)) return json({ error:doomed.length === 1 ? "Type the case number to confirm." : "Type DELETE " + doomed.length + " to confirm." }, 400);
@@ -10695,6 +10698,7 @@ async function apiCore(request, env, path) {
       const name = "PADER-" + safeName(rep.meta.product || "product").replace(/\s+/g, "-") + "-" + rep.from + "-to-" + rep.to + (draft ? "-DRAFT" : "") + "." + fmt;
       return new Response(bytes, { headers:{ "Content-Type":fmt === "pdf" ? "application/pdf" : "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "Cache-Control":"no-store", "Content-Disposition":'attachment; filename="' + name + '"' } });
     }
+    if (action === "delete" && rep.issuedAt && flagOn(state, "protect_signed_records")) return json({ error:"This PADER was issued on " + String(rep.issuedAt).slice(0, 10) + " and is kept. Issued reports cannot be deleted." }, 409);
     if (action === "delete") { await write(env, d => { d.paderReports = (d.paderReports || []).filter(x => x.id !== rep.id); }); await audit(env, { by:email, action:"pader.delete", target:rep.id }); return json({ ok:true }); }
     return json({ error:"Unknown action." }, 400);
   }
@@ -11821,6 +11825,7 @@ async function apiCore(request, env, path) {
     const typed = String(body.confirm || "").trim(); if (doomed.length === 1 ? typed !== doomed[0].number : typed !== "DELETE " + doomed.length) return json({ error:doomed.length === 1 ? "Type the case number to confirm." : "Type DELETE " + doomed.length + " to confirm." }, 400);
     const protectedCase = doomed.find(c => (c.signatures || []).some(x => !x.superseded) || c.approval || c.data?.approval || (c.versions || []).some(x => x.action === "exported" || x.action === "approved"));
     if (protectedCase && !doomed.every(c => c.archived)) return json({ error:protectedCase.number + " was approved, signed or exported. Archive it first, then delete it from the archive." }, 409);
+    if (protectedCase && flagOn(state, "protect_signed_records")) return json({ error:protectedCase.number + " was approved, signed or exported and is kept: signed records cannot be deleted. It stays in the archive." }, 409);
     const tombs = []; for (const c of doomed) tombs.push({ number:c.number, pmid:c.pmid, portfolio:c.portfolio || "", status:c.status, hash:(c.versions || []).at(-1)?.hash || "", createdAt:c.createdAt, deletedAt:at, deletedBy:email, reason:reason.slice(0, 300) });
     await write(env, data => { const gone = new Set(doomed.map(c => c.id)); data.cases = data.cases.filter(c => !gone.has(c.id)); (data.deletedCases ||= []).push(...tombs); });
     await audit(env, { by:email, action:"case.deleted", target:doomed.length + " case" + (doomed.length === 1 ? "" : "s"), detail:{ cases:doomed.map(c => c.number + " (PMID " + c.pmid + ")").slice(0, 50).join(", "), reason:reason.slice(0, 300) } });
@@ -12414,6 +12419,7 @@ async function apiCore(request, env, path) {
     const reason = String(body.reason || "").trim(); if (reason.length < 5) return json({ error:"Give a reason of at least 5 characters. It is recorded in the audit trail." }, 400);
     if (!doomed.length && !doomedCases.length) return json({ error:"Nothing matches." }, 400);
     if (String(body.confirm || "").trim() !== "DELETE " + (doomed.length + doomedCases.length)) return json({ error:"Type DELETE " + (doomed.length + doomedCases.length) + " to confirm." }, 400);
+    if (flagOn(state, "protect_signed_records") && (protectedCases.length || doomed.some(id => issuedPmids(state).has(String(id))))) return json({ error:(protectedCases.length ? protectedCases.length + " approved, signed or exported case" + (protectedCases.length === 1 ? "" : "s") : "Articles in an issued client pack") + " would be removed. Signed and issued records cannot be deleted; narrow the selection or archive instead.", protectedCases:protectedCases.length }, 409);
     if (protectedCases.length && body.acknowledgeSigned !== true) return json({ error:protectedCases.length + " case" + (protectedCases.length === 1 ? " was" : "s were") + " approved, signed or exported. Confirm that you understand this removes a regulatory record.", needsAck:true }, 409);
     const gone = new Set(doomed), at = new Date().toISOString(), tombs = doomedCases.map(c => ({ id:c.id, number:c.number, pmid:c.pmid, portfolio:c.portfolio || "", molecule:c.molecule || "", status:c.status, hash:(c.versions || []).at(-1)?.hash || "", approvalHash:c.approval?.hash || "", signed:signedOf(c).map(x => ({ signer:x.signer_id || "", at:x.signed_at || "", meaning:x.meaning || "", contentSha256:x.content_sha256 || "" })), createdAt:c.createdAt, deletedAt:at, deletedBy:email, reason:reason.slice(0, 300), purged:true }));
     await write(env, data => {
@@ -12435,7 +12441,7 @@ async function apiCore(request, env, path) {
     const wanted = [...new Set((Array.isArray(body.pmids) ? body.pmids : []).map(String))].filter(id => state.articles[id]).slice(0, 2000);
     if (!wanted.length) return json({ error:"Nothing to delete." }, 400);
     // Articles behind a case are kept: a case, its signatures and its audit trail refer to the source article.
-    const withCase = new Set((state.cases || []).map(c => c.pmid)), blocked = wanted.filter(id => withCase.has(id)), doomed = wanted.filter(id => !withCase.has(id));
+    const withCase = new Set((state.cases || []).map(c => c.pmid)), issued = flagOn(state, "protect_signed_records") ? issuedPmids(state) : new Set(), blocked = wanted.filter(id => withCase.has(id) || issued.has(id)), doomed = wanted.filter(id => !withCase.has(id) && !issued.has(id));
     const names = ["pubmed.png", "fulltext.txt", "pmc.pdf", "pmc.xml", "europepmc.xml", "unpaywall.pdf", "wiley.pdf", "elsevier.xml", "core.pdf", "core.txt", "rxiv.xml", "preprint.xml", "uploaded.pdf", "uploaded.docx", "uploaded.xml", "uploaded.txt"];
     const files = new Set();
     for (const id of doomed) { const a = state.articles[id]; for (const key of [a.fullTextKey, a.fullTextTextKey, a.screenshotKey]) if (key) files.add(key); for (const name of names) files.add("evidence/" + id + "/" + name); }
