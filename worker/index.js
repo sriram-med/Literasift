@@ -33,6 +33,7 @@ import * as P3 from "./modules/p3.js";
 import { P3_SCRIPT } from "./modules/p3-client.js";
 import { P4_SCRIPT, P4_CSS } from "./modules/p4-client.js";
 import * as OPS from "./modules/ops.js";
+import * as LEASES from "./modules/leases.js";
 const { liveVersions } = CO;
 const CLINICAL_VERSION = 3;
 const indKey = (drugs, indication) => [...drugs].map(d => String(d).toLowerCase()).sort().join("+") + "#" + String(indication || "").toLowerCase().trim();
@@ -8514,9 +8515,30 @@ async function synchronyApi(env, state, viewer, body) {
   return json({ok:true,id:saved.id});
 }
 
+// 5.0: the jobs the host runs on a timer hold a persisted lease (worker/modules/leases.js), so a second server process on the same store skips a job
+// another one is running instead of running it twice. The lease record also keeps each job's health for Background Tasks. A read-only probe takes none.
+async function leaseFor(request, path) {
+  if (request.method !== "POST") return "";
+  if (path === "/api/evidence") return "evidence";
+  if (path === "/api/synchrony-tick") return "synchrony";
+  if (path === "/api/v4/tick") return "intel-agents";
+  if (path !== "/api/scheduled") return "";
+  const body = await request.clone().json().catch(() => ({}));
+  return body.probe === true ? "" : body.continuous === true ? "continuous-discovery" : "pubmed-scheduler";
+}
 async function api(request, env, path) {
   const copy = request.method === "POST" ? request.clone() : null;
+  const leaseName = env.LEASES === "off" ? "" : await leaseFor(request, path), leaseStart = Date.now();
+  if (leaseName) {
+    const got = await LEASES.acquire(env.BUCKET, leaseName).catch(error => ({ ok:true, unavailable:String(error.message || error) }));
+    if (!got.ok) return json({ results:[], remaining:0, skipped:"lease", job:leaseName, heldBy:got.heldBy ? "another server process" : "", until:got.expiresAt || null, note:"Another server process is running this job; it was not started twice." });
+  }
   const response = await apiCore(request, env, path);
+  if (leaseName) {
+    let error = response.ok ? "" : "HTTP " + response.status;
+    if (response.headers.get("content-type")?.includes("json")) { const b = await response.clone().json().catch(() => null); if (b?.error) error = String(b.error); }
+    await LEASES.finish(env.BUCKET, leaseName, { ok:!error, error, startedAt:leaseStart }).catch(() => {});
+  }
   const rule = copy && response.status < 400 && auditRules[path];
   if (rule) {
     try {
@@ -19558,6 +19580,7 @@ const appPage = html.replace("</script></html>", () => "</script><style>" + toke
 const QUEUE_PAGE = queuePage(tokensCss(":root"));
 export default {
   sptk:{ verifiedPmidSet, independentPullSet, spTokens, spCheck, spFormat, spNormalize, spStats, spDiff, spTermRows, spOrParts, spPmids, spDateClause, spWindowPlan, spRequests, spCatalog, SP_TOOLS, SP_RULES },
+  leases:{ ...LEASES, async run(env, name, fn) { const got = await LEASES.acquire(env.BUCKET, name).catch(() => ({ ok:true })); if (!got.ok) return { skipped:true }; const t0 = Date.now(); try { const out = await fn(); await LEASES.finish(env.BUCKET, name, { ok:true, startedAt:t0 }).catch(() => {}); return out; } catch (error) { await LEASES.finish(env.BUCKET, name, { ok:false, error:String(error?.message || error), startedAt:t0 }).catch(() => {}); throw error; } } },
   restoreChecks, rehearseJobResume, persistDeltas, opsAlertsTick, pushNote, manualReview, buildPdf, logoLockup, FAVICON, parseDmeWorkbook, parseEuActions, euActionsFor, nextPaderPeriod, paderDue, suggestDecision, readAlertEmail, alertTermList, searchSpec, scheduleSlots, primaryMolecule, overlapCounts, pdfToText, buildFullTextEvidence, autoAdvance, addWorkingDays, workingDaysBetween, workItems, timelines, dashboardFor, deskQueues, assessmentMatrix, formatAgreement, jobsBoard, evidenceKind, deadlineBasis, istStamp, extractInvestigations, extractClinical, zipFiles, stageOf, eventSeriousness, redactPhi, phiLeaks, prrStats, naranjoScore, whoUmcCategory, mergeDiscovered, buildUnits, segmentPatients, rolesIn, mayAccess, buildNarrative, validateE2b, assessMinimumCriteria, duplicateSignals, diffCaseData, execute, libraryLayout, maskPii, parsePmidList, captureFromPreprint, captureFromWiley, captureFromElsevier, captureFromCore, captureFromRxiv, applyDetection, seriesSummary, robustHikes, ciomsPdf, fhirBundle, lineListing, e2bBatch, caseNarrativeText, normalizeCase, readXlsx, parseImeWorkbook, audit, verifyAuditChain, auditAnchor,
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
