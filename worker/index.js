@@ -9,6 +9,7 @@ import { OVERLAP_DEFAULTS, overlapDays, manifestOf, gzipJson, heatmap, gapInterv
 import { controller as ncbiController, buildRequest as buildNcbiRequest, parseRetryAfter, NcbiError, backoffMs as ncbiBackoff } from "./modules/ncbi-controller.js";
 import { labelIndicationCheck, indicationsIn, bestStatus, IND_STATUS } from "./modules/indication.js";
 import { citationRow, citationSearchFields, citationMatches, citationFacets, citationTable, CITATION_PREFIXES } from "./modules/citation-fields.js";
+import { QUEUE_FILTER_SRC, rowMatches as qfRowMatches, rowOrder as qfRowOrder, FILTER_KEYS as QF_KEYS } from "./modules/queue-filter.js";
 import { lifecycleSnapshot, diffLifecycle, queueLifecycleEvents, CLOSING_STATUSES, decidedStatus, workStep, stepOf, oneLifecycle, stageOfStep, isOpenStep, isOpenWork, needsScreening, isLateScreening, isClosedWork, WORK_STEP_SRC } from "./modules/lifecycle.js";
 import { FULLTEXT_DAYS, tracksWait, retrieverFor, waitStart, heldBecause, returnToScreening, isWaiting } from "./modules/fulltext-wait.js";
 import { recordRev } from "./modules/models.js";
@@ -7620,7 +7621,8 @@ async function smpcAuto(env, article, molecules) {
 // The tags shown on every screening row: serious or non-serious (from the detected events and their sentences, never invented), the IME terms, and the stored automatic SmPC check.
 // What the page shows beside each article in its list (score, suggested decision, manual-review hint, seriousness tag). These are pure functions of the
 // article and its molecules, and recomputing them for every article on every page load was a third of GET /api/state, so results are remembered by content.
-const SCREEN_MEMO = boundedMemo(60000);
+// 5.0 Phase 2d: room for 100,000 articles (the spec's target), so a full list at that size is computed once and not every time; about 0.5 KB an entry.
+const SCREEN_MEMO = boundedMemo(120000);
 function screenFieldsFor(article, molecules, undecided) {
   return memoByArticle(SCREEN_MEMO, undecided ? "open" : "decided", article, molecules, (art, mols) => ({ ...scoreArticle(art, mols), ...(undecided ? (sg => ({ suggest:sg, ...(sg ? {} : { manual:manualReview(art, mols, sg) || undefined }), tag:screenTag(art) }))(suggestDecision(art, mols)) : {}) }));
 }
@@ -12643,21 +12645,28 @@ async function apiCore(request, env, path) {
   // articles they show. Filters on exact fields: scope (all, or mine = assigned to me), status, client (an id, or none), molecule,
   // assignee (an email, me or none) and q (PMID, title or molecule). Order: newest PMID first, or oldest. Nothing is changed.
   if (path === "/api/assignments" && viewer) {
-    const str = v => String(v ?? "").slice(0, 200), q = str(body.q).trim().toLowerCase();
-    const f = { scope:body.scope === "mine" ? "mine" : "all", status:str(body.status), client:str(body.client), molecule:str(body.molecule), assignee:str(body.assignee) };
-    const who = f.assignee === "me" ? email : f.assignee;
-    // Filtered and ordered on the stored assignments, and only the page is built into full rows, so a page stays quick at 100,000.
-    let rows = state.assignments.filter(a => !a.archived && (manager || mayAccess(state, viewer, a))).map(a => ({ ...a, client:clientIdFor(state, a) })).filter(a => (f.scope !== "mine" || a.reviewer === email) && (!f.status || a.status === f.status)
-      && (!f.client || (f.client === "none" ? !a.client : a.client === f.client)) && (!f.molecule || (a.molecules || []).includes(f.molecule))
-      && (!f.assignee || (f.assignee === "none" ? !a.reviewer : a.reviewer === who))
-      && (!q || (a.pmid + " " + (state.articles[a.pmid]?.title || "") + " " + (a.molecules || []).join(" ")).toLowerCase().includes(q)));
-    const pm = a => Number(a.pmid) || 0;
-    rows = rows.sort(body.sort === "oldest" ? (x, y) => pm(x) - pm(y) || String(x.id).localeCompare(String(y.id)) : (x, y) => pm(y) - pm(x) || String(x.id).localeCompare(String(y.id)));
-    const offset = Math.max(0, Math.floor(Number(body.offset) || 0)), limit = Math.min(5000, Math.max(1, Math.floor(Number(body.limit) || 500)));
-    const stored = new Map(state.assignments.map(a => [a.id, a])), page = assignmentRowsFor(state, viewer, null, rows.slice(offset, offset + limit).map(a => stored.get(a.id)));
+    const str = v => String(v ?? "").slice(0, 200);
+    const f = Object.fromEntries(QF_KEYS.map(k => [k, str(body[k])])); f.q = f.q.trim().toLowerCase(); f.sort = ["oldest", "score", "likely"].includes(f.sort) ? f.sort : "newest";
+    const scope = body.scope === "mine" ? "mine" : "all", offset = Math.max(0, Math.floor(Number(body.offset) || 0)), limit = Math.min(5000, Math.max(1, Math.floor(Number(body.limit) || 500)));
+    const ctx = { today:day(), me:email, oneLc:oneLifecycle(state), LC:{ isOpenWork, isLateScreening, needsScreening }, pendingEvidence:f.special === "pendingevidence" ? new Set(monitoringCounts(state, viewer).pendingEvidenceIds || []) : null };
+    const artOf = a => state.articles[a.pmid], visible = a => !a.archived && (manager || mayAccess(state, viewer, a)) && (scope !== "mine" || a.reviewer === email);
+    // Filters on stored fields with a PMID order: filtered and ordered on the stored assignments, and only the page is built into
+    // full rows, so a page stays quick at 100,000. Any other filter or order needs the full rows (wait, MAH, score), built for all.
+    const quick = ["due", "mah", "special", "route", "tto", "combo", "label", "timing"].every(k => !f[k]) && (f.sort === "newest" || f.sort === "oldest");
+    let page, total;
+    if (quick) {
+      const pm = a => Number(a.pmid) || 0, tie = (x, y) => String(x.id).localeCompare(String(y.id));
+      const rows = state.assignments.filter(visible).map(a => ({ row:{ ...a, client:clientIdFor(state, a) }, a })).filter(x => qfRowMatches(x.row, artOf(x.a), f, ctx))
+        .sort(f.sort === "oldest" ? (x, y) => pm(x.a) - pm(y.a) || tie(x.a, y.a) : (x, y) => pm(y.a) - pm(x.a) || tie(x.a, y.a));
+      total = rows.length; page = assignmentRowsFor(state, viewer, null, rows.slice(offset, offset + limit).map(x => x.a));
+    } else {
+      const rows = assignmentRowsFor(state, viewer, null, state.assignments.filter(visible)).filter(a => qfRowMatches(a, artOf(a), f, ctx)).sort(qfRowOrder(f, artOf, null));
+      total = rows.length; page = rows.slice(offset, offset + limit);
+    }
     const articles = Object.fromEntries([...new Set(page.map(a => a.pmid))].map(id => [id, state.articles[id]]).filter(([, x]) => x).map(([k, x]) => [k, slimArticle(x)]));
-    return json({ rows:page, articles, total:rows.length, offset, limit, more:offset + page.length < rows.length, filter:{ ...f, q, sort:body.sort === "oldest" ? "oldest" : "newest" }, etag:stateObject?.etag || "" });
+    return json({ rows:page, articles, total, offset, limit, more:offset + page.length < total, filter:{ ...f, scope }, etag:stateObject?.etag || "" });
   }
+
   if (path === "/api/cases-export" && viewer) {
     const wanted = Array.isArray(body.ids) ? new Set(body.ids.map(String)) : null, list = (state.cases || []).filter(c => caseVisible(state, viewer, c) && (!wanted || wanted.has(c.id)));
     if (!list.length) return json({ error:"No cases to export." }, 404);
@@ -17791,15 +17800,9 @@ function queueView(items){
 }
 const Q_TTO=[["lt1","Under 1 day"],["1to7","1 to 7 days"],["8to30","8 to 30 days"],["31to90","31 to 90 days"],["91to365","91 to 365 days"],["gt365","Over 1 year"],["unknown","Not stated"]];
 const artClin=a=>(data.articles[a.pmid]||{}).clinical||null;
-const indStatusOf=art=>(art&&art.indicationCheck&&art.indicationCheck.status&&!art.indicationCheck.failedAt?art.indicationCheck.status:(art&&art.clinical&&art.clinical.indication)||(art&&art.indicationCheck&&art.indicationCheck.indication)?"unchecked":"none");
+const indStatusOf=art=>QF.indStatusOf(art);
 const indTextOf=art=>(art&&art.indicationCheck&&art.indicationCheck.indication)||(art&&art.clinical&&art.clinical.indication&&art.clinical.indication.text)||"";
-const clinOk=a=>{if(!filt.route&&!filt.tto&&!filt.combo&&!filt.label&&!filt.timing)return true;
-  if(filt.label&&indStatusOf(data.articles[a.pmid]||{})!==filt.label)return false;
-  const c=artClin(a);if(!c)return !filt.route&&!filt.tto&&!filt.combo&&!filt.timing;
-  if(filt.timing&&((c.temporal||{}).category||"unknown")!==filt.timing)return false;
-  if(filt.route&&!(filt.route==="none"?!(c.routes||[]).length:(c.routes||[]).some(r=>r.code===filt.route)))return false;
-  if(filt.tto&&((c.temporal||{}).bucket||"unknown")!==filt.tto)return false;
-  if(filt.combo&&((c.combination||{}).kind||"")!==filt.combo)return false;return true;};
+const clinOk=a=>QF.clinOk(data.articles[a.pmid]||{},filt);
 function clinChips(a){const c=artClin(a);if(!c||!flagOnC("clinical_insights"))return "";const t=c.temporal||{},k=(c.combination||{}).kind||"",out=[];
   (c.routes||[]).slice(0,2).forEach(r=>out.push('<span class="badge cc-route" title="Route of administration, ICH E2B code '+esc(r.code)+(r.evidence?": "+esc(r.evidence):"")+'">'+esc(r.term)+'</span>'));
   if(t.latencyDays!=null)out.push('<span class="badge cc-tto'+(t.category==="before"?" amber":"")+'" title="'+esc((t.categoryLabel||"")+(t.basis?" · "+t.basis:""))+'">'+(t.category==="before"?"⚠ Onset before drug":"Onset "+esc(fmtDays(t.latencyDays)))+'</span>');
@@ -17809,36 +17812,35 @@ function clinChips(a){const c=artClin(a);if(!c||!flagOnC("clinical_insights"))re
   return out.join("");}
 function fmtDays(d){if(d==null)return "";const n=Math.abs(d);return n<1?"under 1 day":n<60?Math.round(n)+" d":n<730?Math.round(n/30.4)+" mo":(n/365).toFixed(1)+" y";}
 const noDecision=a=>a.status==="Complete"&&!a.disposition&&!a.stage;
-const specialOk=a=>!filt.special||({nodecision:noDecision(a),unassigned:isUnassignedItem(a),overdue:isLateItem(a),qcreturned:a.qc&&a.qc.status==="returned",qcpending:a.qc&&a.qc.status==="pending",pendingevidence:((data.monitoring||{}).pendingEvidenceIds||[]).includes(a.pmid)}[filt.special]);
+const specialOk=a=>QF.specialOk(a,filt,qctx());
 const DISPO_LABEL={potential_icsr:"Potential ICSR",full_text_needed:"Full text needed",aggregate_safety:"Aggregate safety relevance",excluded:"Excluded"};
 // The step an article is in, from the same source as the server (modules/lifecycle.js). Flag one_lifecycle; off keeps the old status checks.
 const LC=${WORK_STEP_SRC}, oneLc=()=>flagOnC("one_lifecycle");
-const todayStr=()=>istToday(), isOpenItem=a=>oneLc()?LC.isOpenWork(a)||Boolean(a.ftw):!["Complete","Full text needed"].includes(a.status);
-const dueOk=a=>{if(!filt.due)return true;if(filt.due==="overdue")return isLateItem(a);if(!isOpenItem(a)||!a.dueAt)return false;const t=todayStr();if(filt.due==="today")return a.dueAt.slice(0,10)===t;const w=new Date(Date.parse(t+"T00:00:00Z")+7*864e5).toISOString().slice(0,10);return a.dueAt.slice(0,10)>=t&&a.dueAt.slice(0,10)<=w;};
-const isLateItem=a=>a.ftw?a.ftw.due<todayStr():oneLc()?LC.isLateScreening(a,todayStr()):isOpenItem(a)&&a.dueAt&&a.dueAt<todayStr();
+// 5.0 Phase 2d: the queue filters come from modules/queue-filter.js, the same source the server filters /api/assignments with.
+const QF=${QUEUE_FILTER_SRC}, qctx=()=>({today:todayStr(),me:data.viewer.email,oneLc:oneLc(),LC,pendingEvidence:new Set((data.monitoring||{}).pendingEvidenceIds||[])});
+const todayStr=()=>istToday(), isOpenItem=a=>QF.isOpenItem(a,{today:todayStr(),oneLc:oneLc(),LC});
+const dueOk=a=>QF.dueOk(a,filt,{today:todayStr(),oneLc:oneLc(),LC});
+const isLateItem=a=>QF.isLateItem(a,{today:todayStr(),oneLc:oneLc(),LC});
 const isDoneItem=a=>oneLc()?LC.isClosedWork(a):a.status==="Complete";
 // Full text needed as a tracked wait (flag fulltext_wait): the server adds ftw {owner,start,due,left} to each waiting article.
 const ftwOn=()=>flagOnC("fulltext_wait")&&oneLc(), myOpenCount=()=>(data.assignments||[]).filter(a=>a.ftw?a.ftw.owner===data.viewer.email:a.reviewer===data.viewer.email&&toScreen(a)).length;
 const arrivedTag=a=>a.fullTextArrived&&!a.disposition&&toScreen(a)?'<span class="badge green" title="'+esc("Stored "+istD(a.fullTextArrived.at)+(a.fullTextArrived.origin?", "+a.fullTextArrived.origin:"")+(a.fullTextArrived.note?". Earlier note: "+a.fullTextArrived.note:""))+'">Full text arrived</span>':"";
 // "Only MAH countries" (flag mah_filter). a.mah comes from the server, only for clients with a list: s is in, out or unknown.
-const mahOk=a=>!filt.mah||!a||!a.mah||a.mah.s==="in"||(filt.mahU==="1"&&a.mah.s==="unknown");
+const mahOk=a=>QF.mahOk(a,filt);
 const mahTag=a=>a.mah?(a.mah.s==="in"?'<span class="badge green" title="Named in: '+esc(a.mah.by)+'">MAH: '+esc(a.mah.c)+'</span>':a.mah.s==="out"?'<span class="badge" title="'+esc(a.mah.c+", "+a.mah.by)+'">Outside MAH</span>':'<span class="badge amber" title="No usable author affiliation is stored">Country not known</span>'):"";
 function mahBar(items){if(!(data.clients||[]).some(c=>(c.mahCountries||[]).length)||!(filt.mah||items.some(a=>a&&a.mah)))return "";
   const n=s=>items.filter(a=>a&&a.mah&&a.mah.s===s).length,out=n("out"),unk=n("unknown");
   return '<div class="mahbar"><label><input type="checkbox" data-mahtick="1"'+(filt.mah?" checked":"")+'>Only MAH countries</label><span class="sub" role="status">'+(filt.mah?out+" outside hidden"+(unk?" · "+unk+" with no known country "+(filt.mahU?"shown":"hidden"):""):n("in")+" inside · "+out+" outside"+(unk?" · "+unk+" with no known country":""))+'</span>'+(filt.mah&&unk?'<button type="button" class="linkbtn" data-mahu="1">'+(filt.mahU?"Hide":"Show")+' those '+unk+'</button>':"")+'</div>';}
 const isWaitingItem=a=>oneLc()&&LC.isWaiting(a);
-const isUnassignedItem=a=>a.ftw?!a.ftw.owner:!a.reviewer&&(!oneLc()||LC.needsScreening(a));
+const isUnassignedItem=a=>QF.isUnassignedItem(a,{today:todayStr(),oneLc:oneLc(),LC});
 const toScreen=a=>oneLc()?LC.needsScreening(a):a.status!=="Complete";
 const undecided=a=>!a.disposition&&(oneLc()?LC.needsScreening(a):a.status!=="Complete"&&a.status!=="Full text needed");
 // Screened: the screener has recorded a decision and it was not sent back (waiting for full text is not screened yet).
 const isScreenedItem=a=>oneLc()?!LC.needsScreening(a)&&!LC.isWaiting(a):a.status==="Complete";
-const isLikely=a=>{const art=data.articles[a.pmid]||{},f=art.caseFacts||{};return Boolean(f.caseReport&&(f.minimum||{}).patient&&(art.events||[]).length&&(art.caseFacts.patient||{}).count!==undefined&&((art.caseFacts.patient||{}).count||1)<=1);};
+const isLikely=a=>QF.isLikely(data.articles[a.pmid]);
 function applyFilter(items,skipLd){
-  const q=filt.q.trim().toLowerCase();
-  const pm=a=>Number(a.pmid)||0, num=a=>libNumbers?libNumbers[a.pmid]||0:0;
-  const order=filt.sort==="number"&&libNumbers?(x,y)=>num(x)-num(y):filt.sort==="newest"?(x,y)=>pm(y)-pm(x):filt.sort==="oldest"?(x,y)=>pm(x)-pm(y):(x,y)=>(y.score||0)-(x.score||0)||pm(y)-pm(x);
-  return items.filter(a=>(!filt.client||(filt.client==="none"?!a.client:a.client===filt.client))&&(!filt.status||a.status===filt.status)&&(!filt.portfolio||a.portfolio===filt.portfolio)&&(!filt.molecule||(a.molecules||[]).includes(filt.molecule))&&(!filt.assignee||(filt.assignee==="none"?!a.reviewer:filt.assignee==="me"?a.reviewer===data.viewer.email:a.reviewer===filt.assignee))&&dueOk(a)&&mahOk(a)&&(!filt.oa||oaGroup(data.articles[a.pmid]||{})===filt.oa)&&(!filt.ft||ftGroup(data.articles[a.pmid]||{})===filt.ft)&&(!filt.source||(filt.source==="pubmed")===(sourceOf(data.articles[a.pmid])==="PubMed"))&&(!filt.country||(artCountry(data.articles[a.pmid])||"Unknown")===filt.country)&&(!filt.ime||(filt.ime==="ime"?(data.articles[a.pmid]&&data.articles[a.pmid].imeCount>0):(data.articles[a.pmid]&&data.articles[a.pmid].caseFacts&&data.articles[a.pmid].caseFacts.minimum.verdict==="Valid ICSR candidate")))&&
-    (!q||(a.pmid+" "+(data.articles[a.pmid]?.title||"")+" "+(a.molecules||[]).join(" ")).toLowerCase().includes(q))&&specialOk(a)&&clinOk(a)&&(skipLd||!ld.q.ids||ld.q.ids.has(a.id))).sort(filt.sort==="likely"?(x,y)=>Number(isLikely(y))-Number(isLikely(x))||(y.score||0)-(x.score||0):order);
+  const ctx=qctx(),art=a=>data.articles[a.pmid];
+  return items.filter(a=>QF.rowMatches(a,art(a),filt,ctx)&&(skipLd||!ld.q.ids||ld.q.ids.has(a.id))).sort(QF.rowOrder(filt,art,libNumbers));
 }
 let setSec="Safety",setQ="";
 const SET_GROUPS=[["Safety","Safety and go-live",["Go-live check","Backups"]],["Access","Access & permissions",["User permissions"]],
