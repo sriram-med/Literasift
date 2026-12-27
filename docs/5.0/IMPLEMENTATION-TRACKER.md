@@ -36,4 +36,15 @@ Production branch `claude/vigilant-planck-42pjio` deploys on every push. 5.0 wor
 | Discover → Synchrony enters screening | built | c3a83e0: recorded as the sender's decision under screening rules (no overwrite, QC policy applies), flag `synchrony_import_screening`; tests: test/v5-sync-intake.test.mjs |
 | Multi-patient article never becomes one mixed case | built | c3a83e0: `makeCases` uses the per-patient builder in every intake path, flag `case_per_patient`; tests: test/v5-per-patient.test.mjs |
 
-Phase 1 check at c3a83e0: npm test 703 tests, 699 pass, 0 fail, 4 skipped; npm run build and npm run validate pass. Not yet checked signed in or in a browser on literasift.tech.
+Phase 1 check at c3a83e0: npm test 703 tests, 699 pass, 0 fail, 4 skipped; npm run build and npm run validate pass. Merged on SK's yes (Dec 27) as 2023f87; literasift.tech/healthz reports 2023f871c673, the sign-in page loads and signed-out API calls are refused. Not yet checked signed in.
+
+## Phase 2: shared backend, indexed storage, pagination
+
+| Item | State | Evidence |
+|---|---|---|
+| Audit log paged and filtered on the server | built | 70121fa; tests: test/v5-audit-paging.test.mjs |
+| Line listing paged | built | c13eb10; tests: test/v5-audit-paging.test.mjs |
+| Library from a paged endpoint, left out of /api/state (lean_state) | planned | ARCHITECTURE.md section 4, step 2c |
+| Queue tabs from paged endpoints, assignments left out of /api/state | planned | step 2d |
+| Split storage with dual write, backfill, verify and rollback (split_store) | planned | MIGRATION-PLAN.md section 4 |
+| Benchmark rows for each Phase 2 step | planned | PERFORMANCE-BENCHMARK.md |

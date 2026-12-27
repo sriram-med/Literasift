@@ -7646,7 +7646,7 @@ async function readLegacyAudit(env, month) {
   return { entries, ok };
 }
 const auditDetailText = d => d && typeof d === "object" ? (d.text ?? Object.entries(d).map(([k, v]) => k + ": " + (typeof v === "object" ? JSON.stringify(v) : v)).join("; ")) : String(d ?? "");
-async function readAudit(env, month) {
+async function readAudit(env, month, opts = {}) {
   const object = await env.BUCKET.get(auditMonthKey(month)), raw = parseAuditLines(object ? await object.text() : ""), entries = raw.filter(Boolean);
   // Month-level check: contiguous sequence numbers, linkage and recomputed hashes within this month's file.
   let verified = raw.every(Boolean);
@@ -7657,7 +7657,11 @@ async function readAudit(env, month) {
   }
   const legacy = await readLegacyAudit(env, month), verification = await env.BUCKET.get("audit2/verification.json");
   const shown = [...entries.map(e => ({ sequence:e.sequence, at:e.occurred_at, by:e.actor.replace(/^user:/, ""), action:e.action, entityType:e.entity_type, target:e.entity_id, detail:auditDetailText(e.detail), hash:e.hash, legacy:false })), ...legacy.entries].reverse();
-  return { month, total:shown.length, verified:verified && legacy.ok, legacyEntries:legacy.entries.length, entries:shown.slice(0, 5000), lastVerification:verification ? await verification.json() : null };
+  // 5.0 Phase 2: filtered on the server and paged, so no entry beyond the first 5000 is silently missing from the view or the export.
+  const q = String(opts.q || "").trim().toLowerCase().slice(0, 200), act = String(opts.action || "").slice(0, 60);
+  const matched = q || act ? shown.filter(e => (!act || String(e.action).split(".")[0] === act) && (!q || (e.by + " " + e.action + " " + e.target + " " + e.detail).toLowerCase().includes(q))) : shown;
+  const offset = Math.max(0, Math.floor(Number(opts.offset) || 0)), limit = Math.min(5000, Math.max(1, Math.floor(Number(opts.limit) || 5000))), page = matched.slice(offset, offset + limit);
+  return { month, total:shown.length, matched:matched.length, offset, limit, more:offset + page.length < matched.length, verified:verified && legacy.ok, legacyEntries:legacy.entries.length, entries:page, lastVerification:verification ? await verification.json() : null };
 }
 // The anchor is the chain head, signed when the host provides a key. Keep copies off the server: a later rewrite of the whole log cannot match them.
 async function hmacHex(key, text) {
@@ -12474,7 +12478,9 @@ async function apiCore(request, env, path) {
     // Built live from the cases this person can see, so it is always current; nothing to prepare or refresh by hand.
     const list = (state.cases || []).filter(c => caseVisible(state, viewer, c) && !c.archived && (!body.portfolio || c.portfolio === body.portfolio) && (!body.client || (state.clients || []).find(x => x.id === state.watches.find(w => w.portfolio === c.portfolio && (w.molecule || "") === (c.molecule || ""))?.client)?.id === body.client));
     const rows = lineListingRows(list, state.articles, state);
-    return json({ head:LINE_HEAD, rows:rows.slice(0, 2000), total:rows.length, cases:list.length, snapshot:manager ? (state.lineListingSnapshot || null) : null, generatedAt:new Date().toISOString() });
+    // 5.0 Phase 2: paged (offset, limit up to 5000), so a listing longer than one page is never silently cut.
+    const offset = Math.max(0, Math.floor(Number(body.offset) || 0)), limit = Math.min(5000, Math.max(1, Math.floor(Number(body.limit) || 2000))), page = rows.slice(offset, offset + limit);
+    return json({ head:LINE_HEAD, rows:page, total:rows.length, offset, limit, more:offset + page.length < rows.length, cases:list.length, snapshot:manager ? (state.lineListingSnapshot || null) : null, generatedAt:new Date().toISOString() });
   }
   if (path === "/api/cases-export" && viewer) {
     const wanted = Array.isArray(body.ids) ? new Set(body.ids.map(String)) : null, list = (state.cases || []).filter(c => caseVisible(state, viewer, c) && (!wanted || wanted.has(c.id)));
@@ -13370,7 +13376,7 @@ async function apiCore(request, env, path) {
   if (path === "/api/audit-anchor-check") return json(await checkAnchor(env, body.anchor));
   if (path === "/api/audit") {
     const month = /^\d{4}-\d{2}$/.test(String(body.month || "")) ? body.month : new Date().toISOString().slice(0, 7);
-    return json(await readAudit(env, month));
+    return json(await readAudit(env, month, { q:body.q, action:body.action, offset:body.offset, limit:body.limit }));
   }
   if (path === "/api/rank-list" || path === "/api/assign-ranges") {
     const [portfolio, molecule = ""] = String(body.watch || "").split("|").map(v => { try { return decodeURIComponent(v); } catch { return v; } });
@@ -16376,7 +16382,7 @@ async function loadBackups(){const box=$("bkbox");if(!box)return;
 async function loadLineListing(){
   const box=$("llbox");if(!box)return;
   try{
-    const r=await api("line-listing",{portfolio:llState.portfolio,client:llState.client}), H=r.head, ix=n=>H.indexOf(n), g=(row,n)=>{const i=ix(n);return i>=0?String(row[i]==null?"":row[i]):"";};
+    const r=await api("line-listing",{portfolio:llState.portfolio,client:llState.client});while(r.more&&r.rows.length<50000){const nx=await api("line-listing",{portfolio:llState.portfolio,client:llState.client,offset:r.rows.length,limit:5000});r.rows=r.rows.concat(nx.rows);r.more=nx.more;}const H=r.head, ix=n=>H.indexOf(n), g=(row,n)=>{const i=ix(n);return i>=0?String(row[i]==null?"":row[i]):"";};
     const rows=r.rows.map(row=>({row,case:g(row,"Case"),product:g(row,"Suspect product"),ev:g(row,"Event (verbatim)"),pt:g(row,"PT"),ser:/^(yes|serious|true)/i.test(g(row,"Serious")),lis:g(row,"Listedness"),out:g(row,"Outcome"),cz:g(row,"Causality (WHO-UMC)"),ird:g(row,"IRD"),sdue:g(row,"Stage due"),stage:g(row,"Stage"),who:g(row,"Assignee"),due:g(row,"Clock due"),clock:g(row,"Clock status"),client:g(row,"Client"),onset:g(row,"Onset"),sex:g(row,"Sex"),age:g(row,"Age"),country:g(row,"Country"),fatal:/fatal|death|died/i.test(g(row,"Outcome"))}));
     const today=istToday(), isLate=x=>x.due&&x.due<today, unl=x=>/unlisted|unexpected/i.test(x.lis);
     const F={all:["All events",()=>true],serious:["Serious",x=>x.ser],unlisted:["Unlisted",unl],fatal:["Fatal",x=>x.fatal],late:["Overdue",isLate],unassessed:["No causality",x=>!x.cz]};
@@ -17262,12 +17268,12 @@ function drawAudit(){
   const q=auditQ.trim().toLowerCase();
   const rows=auditData.entries.filter(e=>(!auditAction||e.action.split(".")[0]===auditAction)&&(!q||(e.by+" "+e.action+" "+e.target+" "+e.detail).toLowerCase().includes(q)));
   const lv=auditData.lastVerification, vtext=lv?'Last full verification: '+esc(istT(lv.at))+' · '+(lv.ok?'passed ('+lv.checked+' entries)':'<b style="color:var(--red)">FAILED: '+esc(lv.reason||"")+'</b>'):'The whole chain has not been verified yet.';
-  box.innerHTML='<div class="row" style="padding:0 0 10px;flex-wrap:wrap"><span>'+auditData.total+' entries in '+esc(auditData.month)+' · '+(auditData.verified?'<span class="badge green">This month is intact</span>':'<span class="badge red">This month was altered</span>')+(auditData.legacyEntries?' <span class="badge">'+auditData.legacyEntries+' earlier entries</span>':'')+'</span><span style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn outline sm" data-auditverify="1">Verify whole chain</button><button class="btn outline sm" data-auditanchor="get">Download anchor</button><button class="btn outline sm" data-auditanchor="check">Check an anchor</button><button class="btn outline sm" data-auditcsv="1">Export CSV</button></span></div><div class="sub" style="padding:0 0 10px" id="auditverdict">'+vtext+'</div>'+
+  box.innerHTML='<div class="row" style="padding:0 0 10px;flex-wrap:wrap"><span>'+auditData.total+' entries in '+esc(auditData.month)+(auditData.more?' (the first '+auditData.entries.length+' are shown here and in the CSV)':'')+' · '+(auditData.verified?'<span class="badge green">This month is intact</span>':'<span class="badge red">This month was altered</span>')+(auditData.legacyEntries?' <span class="badge">'+auditData.legacyEntries+' earlier entries</span>':'')+'</span><span style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn outline sm" data-auditverify="1">Verify whole chain</button><button class="btn outline sm" data-auditanchor="get">Download anchor</button><button class="btn outline sm" data-auditanchor="check">Check an anchor</button><button class="btn outline sm" data-auditcsv="1">Export CSV</button></span></div><div class="sub" style="padding:0 0 10px" id="auditverdict">'+vtext+'</div>'+
     table(["#","Time","User","Action","Entity","Detail"],rows.slice(0,500).map(e=>['<span class="sub">'+(e.sequence==null?"earlier":e.sequence)+'</span>','<span class="sub">'+esc(istT(e.at))+'</span>',esc(e.by),'<span class="badge">'+esc(e.action)+'</span>',esc((e.entityType?e.entityType+" ":"")+e.target),'<span class="sub">'+esc(e.detail)+'</span>']),"No entries match.")+(rows.length>500?'<p class="sub">Showing 500 of '+rows.length+'. Narrow the filters or export the CSV.</p>':"");
 }
 async function loadAudit(){
   auditData=null;drawAudit();
-  try{auditData=await api("audit",{month:auditMonth});}catch(e){message(e.message,true);auditData={month:auditMonth,total:0,verified:true,entries:[]};}
+  try{auditData=await api("audit",{month:auditMonth});while(auditData.more&&auditData.entries.length<50000){const nx=await api("audit",{month:auditMonth,offset:auditData.entries.length});auditData.entries=auditData.entries.concat(nx.entries);auditData.more=nx.more;}}catch(e){message(e.message,true);auditData={month:auditMonth,total:0,verified:true,entries:[]};}
   drawAudit();
 }
 let libMode="", libModeSet=false;
@@ -17333,7 +17339,7 @@ async function extractRun(runId){
   }catch(e){message(e.message,true);}
   extracting=null;drawProgress();
 }
-let curTabs=[], data, tab, active, filt={q:"",status:"",portfolio:"",oa:"",ft:"",special:"",sort:"relevance",source:"",country:"",ime:"",client:"",route:"",tto:"",combo:"",label:"",timing:""}, shown=[];
+let curTabs=[], data, tab, active, filt={q:"",status:"",portfolio:"",oa:"",ft:"",special:"",sort:"relevance",source:"",country:"",ime:"",client:"",route:"",tto:"",combo:"",label:"",timing:"",molecule:"",assignee:"",due:""}, shown=[];
 const NL=String.fromCharCode(10);
 const tbadge=(text,color,title)=>'<span class="badge '+(color||"")+'" title="'+esc(title||"")+'">'+esc(text)+'</span>';
 function factsHtml(f,mols){
@@ -17548,9 +17554,15 @@ function queueView(items){
   const portfolios=[...new Set(items.map(a=>a.portfolio))].sort();
   const sel=(key,label,opts)=>'<label class="fl"><span class="sub">'+label+'</span><select data-filter="'+key+'" aria-label="'+label+'">'+opts.map(o=>{const v=Array.isArray(o)?o[0]:o,l=Array.isArray(o)?o[1]:o;return '<option value="'+esc(v)+'"'+(filt[key]===v?" selected":"")+'>'+esc(l)+'</option>';}).join("")+'</select></label>';
   const countries=[...new Set(items.map(a=>artCountry(data.articles[a.pmid])||"Unknown"))].sort();
-  const more=sel("oa","Access",[["","Any"],["open","Open access"],["closed","Closed access"],["unchecked","Not yet checked"]])+sel("ft","Full text",[["","Any"],["stored","Stored"],["link","Open-access link only"],["none","None"]])+sel("country","Country",[["","Any"]].concat(countries))+sel("ime","Events",[["","Any"],["ime","Important medical events"],["icsr","ICSR candidates"]])+sel("source","Source",[["","Any"],["pubmed","PubMed"],["agency","Government agencies"]])+((data.clients||[]).length?sel("client","Client",[["","Any"]].concat(data.clients.map(c=>[c.id,c.name]),[["none","No client"]])):"")+sel("portfolio","Client",[["","Any"]].concat(portfolios))+sel("sort","Sort",[["likely","Likely cases first"],["relevance","Most relevant"],["newest","Newest"],["oldest","Oldest"]].concat(libNumbers?[["number","Library number"]]:[]));
+  const more=sel("oa","Access",[["","Any"],["open","Open access"],["closed","Closed access"],["unchecked","Not yet checked"]])+sel("ft","Full text",[["","Any"],["stored","Stored"],["link","Open-access link only"],["none","None"]])+sel("country","Country",[["","Any"]].concat(countries))+sel("ime","Events",[["","Any"],["ime","Important medical events"],["icsr","ICSR candidates"]])+sel("source","Source",[["","Any"],["pubmed","PubMed"],["agency","Government agencies"]])+sel("sort","Sort",[["likely","Likely cases first"],["relevance","Most relevant"],["newest","Newest"],["oldest","Oldest"]].concat(libNumbers?[["number","Library number"]]:[]));
   const rset=new Map();items.forEach(a=>((artClin(a)||{}).routes||[]).forEach(r=>rset.set(r.code,r.term)));
   const clinSel=flagOnC("clinical_insights")?sel("route","Route",[["","Any route"]].concat([...rset].sort((x,y)=>x[1].localeCompare(y[1])),[["none","Not stated"]]))+sel("tto","Time to onset",[["","Any"]].concat(Q_TTO))+sel("combo","Products",[["","Any"],["Single drug","Single drug"],["With co-medication","With co-medication"],["Fixed-dose combination","Fixed-dose combination"]])+sel("timing","Timing",[["","Any"],["after_start","Onset after start"],["before","Onset before drug"],["unknown","Not stated"]])+(flagOnC("indication_check")?sel("label","Approved use",[["",'Any']].concat(INS_LABELS)):""):"";
+  // 5.0: the main row holds the work filters (status, client, molecule, assignee, due); the clinical ones sit in More filters under their own heading.
+  const clientSel=(data.clients||[]).length?sel("client","Client",[["","Any"]].concat(data.clients.map(c=>[c.id,c.name]),[["none","No client"]])):sel("portfolio","Client",[["","Any"]].concat(portfolios));
+  const mols=[...new Set(items.flatMap(a=>a.molecules||[]).filter(Boolean))].sort((x,y)=>x.localeCompare(y)),people=[...new Set(items.map(a=>a.reviewer).filter(Boolean))].sort();
+  const pname=e=>((data.profiles||[]).find(p=>p.email===e)||{}).name||e;
+  const workSel=clientSel+sel("molecule","Molecule",[["","Any"]].concat(mols.map(m=>[m,m])))+(people.length>1||data.viewer.role==="manager"?sel("assignee","Assigned to",[["","Anyone"],["me","Me"],["none","Unassigned"]].concat(people.filter(e=>e!==data.viewer.email).map(e=>[e,pname(e)]))):"")+sel("due","Due",[["","Any"],["overdue","Overdue"],["today","Due today"],["week","Due in 7 days"]]);
+  const moreAll=more+(clinSel?'<div class="mf-h sub" style="grid-column:1/-1;margin-top:6px"><b>Clinical</b> (read from the article text)</div>'+clinSel:"");
   const t0=todayStr(),qc=(f)=>items.filter(f).length;
   const quick=[["overdue","Overdue",qc(isLateItem)],["unassigned","Unassigned",qc(isUnassignedItem)],["qcreturned","QC returned",qc(a=>a.qc&&a.qc.status==="returned")]].concat(flagOnC("decision_required")&&data.viewer.role==="manager"?[["nodecision","Closed without decision",qc(noDecision)]]:[]).map(([k,l,n])=>'<button type="button" class="qchip'+(filt.special===k?" on":"")+'" data-qspecial="'+k+'" aria-pressed="'+(filt.special===k)+'">'+l+' <b>'+n+'</b></button>').join("")+
     '<button type="button" class="qchip'+(filt.sort==="likely"?" on":"")+'" data-qlikely="1" aria-pressed="'+(filt.sort==="likely")+'">Likely cases first <b>'+qc(isLikely)+'</b></button>'+
@@ -17560,7 +17572,7 @@ function queueView(items){
   const chip=filt.special?'<button type="button" class="badge blue" data-clearspecial="1" style="cursor:pointer" title="Clear this filter">'+esc({unassigned:"Unassigned",overdue:"Overdue",qcreturned:"QC returned",qcpending:"Waiting for QC",pendingevidence:"Evidence pending",nodecision:"Closed without decision"}[filt.special]||filt.special)+' ×</button>':"";
   setTimeout(()=>ldLoad("q"),0);
   const t1=todayStr(),nOpen=items.filter(isOpenItem).length,nLate=items.filter(isLateItem).length,nWait=items.filter(isWaitingItem).length,sumOpen=(()=>{try{return localStorage.getItem("ls-qsum2")==="1";}catch(e){return false;}})();
-  return '<details class="qsum" data-qsum="1"'+(sumOpen?" open":"")+'><summary><b>Workload and clinical summary</b><span class="sub">'+items.length+' articles · '+nOpen+' open'+(nWait?' · '+nWait+' waiting for full text':"")+(nLate?' · <span style="color:var(--red);font-weight:600">'+nLate+' overdue</span>':"")+'</span></summary>'+queueStrip(items)+qClinStrip(items)+'</details>'+ldShell("q")+'<section class="qwrap"><div class="filters slim"><input data-filter="q" placeholder="Search title, PMID or molecule" value="'+esc(filt.q)+'" aria-label="Search">'+chip+sel("status","Status",[["","All"]].concat(["Pending","In review","Full text needed","Awaiting QC","QC returned","Complete"]))+clinSel+'<details class="menu"><summary class="btn outline">More filters</summary><div class="menubox wide2">'+more+'</div></details>'+exp+'</div><div class="qchips" role="group" aria-label="Quick filters">'+quick+'</div><div id="qtable">'+queueBody(applyFilter(items))+"</div></section>";
+  return '<details class="qsum" data-qsum="1"'+(sumOpen?" open":"")+'><summary><b>Workload and clinical summary</b><span class="sub">'+items.length+' articles · '+nOpen+' open'+(nWait?' · '+nWait+' waiting for full text':"")+(nLate?' · <span style="color:var(--red);font-weight:600">'+nLate+' overdue</span>':"")+'</span></summary>'+queueStrip(items)+qClinStrip(items)+'</details>'+ldShell("q")+'<section class="qwrap"><div class="filters slim"><input data-filter="q" placeholder="Search title, PMID or molecule" value="'+esc(filt.q)+'" aria-label="Search">'+chip+sel("status","Status",[["","All"]].concat(["Pending","In review","Full text needed","Awaiting QC","QC returned","Complete"]))+workSel+'<details class="menu qmore"><summary class="btn outline">More filters'+((["oa","ft","country","ime","source","route","tto","combo","timing","label"].filter(k=>filt[k]).length)?" ("+["oa","ft","country","ime","source","route","tto","combo","timing","label"].filter(k=>filt[k]).length+")":"")+'</summary><div class="menubox wide2">'+moreAll+'</div></details>'+exp+'</div><div class="qchips" role="group" aria-label="Quick filters">'+quick+'</div><div id="qtable">'+queueBody(applyFilter(items))+"</div></section>";
 }
 const Q_TTO=[["lt1","Under 1 day"],["1to7","1 to 7 days"],["8to30","8 to 30 days"],["31to90","31 to 90 days"],["91to365","91 to 365 days"],["gt365","Over 1 year"],["unknown","Not stated"]];
 const artClin=a=>(data.articles[a.pmid]||{}).clinical||null;
@@ -17587,6 +17599,7 @@ const DISPO_LABEL={potential_icsr:"Potential ICSR",full_text_needed:"Full text n
 // The step an article is in, from the same source as the server (modules/lifecycle.js). Flag one_lifecycle; off keeps the old status checks.
 const LC=${WORK_STEP_SRC}, oneLc=()=>flagOnC("one_lifecycle");
 const todayStr=()=>istToday(), isOpenItem=a=>oneLc()?LC.isOpenWork(a)||Boolean(a.ftw):!["Complete","Full text needed"].includes(a.status);
+const dueOk=a=>{if(!filt.due)return true;if(filt.due==="overdue")return isLateItem(a);if(!isOpenItem(a)||!a.dueAt)return false;const t=todayStr();if(filt.due==="today")return a.dueAt.slice(0,10)===t;const w=new Date(Date.parse(t+"T00:00:00Z")+7*864e5).toISOString().slice(0,10);return a.dueAt.slice(0,10)>=t&&a.dueAt.slice(0,10)<=w;};
 const isLateItem=a=>a.ftw?a.ftw.due<todayStr():oneLc()?LC.isLateScreening(a,todayStr()):isOpenItem(a)&&a.dueAt&&a.dueAt<todayStr();
 const isDoneItem=a=>oneLc()?LC.isClosedWork(a):a.status==="Complete";
 // Full text needed as a tracked wait (flag fulltext_wait): the server adds ftw {owner,start,due,left} to each waiting article.
@@ -17603,7 +17616,7 @@ function applyFilter(items,skipLd){
   const q=filt.q.trim().toLowerCase();
   const pm=a=>Number(a.pmid)||0, num=a=>libNumbers?libNumbers[a.pmid]||0:0;
   const order=filt.sort==="number"&&libNumbers?(x,y)=>num(x)-num(y):filt.sort==="newest"?(x,y)=>pm(y)-pm(x):filt.sort==="oldest"?(x,y)=>pm(x)-pm(y):(x,y)=>(y.score||0)-(x.score||0)||pm(y)-pm(x);
-  return items.filter(a=>(!filt.client||(filt.client==="none"?!a.client:a.client===filt.client))&&(!filt.status||a.status===filt.status)&&(!filt.portfolio||a.portfolio===filt.portfolio)&&(!filt.oa||oaGroup(data.articles[a.pmid]||{})===filt.oa)&&(!filt.ft||ftGroup(data.articles[a.pmid]||{})===filt.ft)&&(!filt.source||(filt.source==="pubmed")===(sourceOf(data.articles[a.pmid])==="PubMed"))&&(!filt.country||(artCountry(data.articles[a.pmid])||"Unknown")===filt.country)&&(!filt.ime||(filt.ime==="ime"?(data.articles[a.pmid]&&data.articles[a.pmid].imeCount>0):(data.articles[a.pmid]&&data.articles[a.pmid].caseFacts&&data.articles[a.pmid].caseFacts.minimum.verdict==="Valid ICSR candidate")))&&
+  return items.filter(a=>(!filt.client||(filt.client==="none"?!a.client:a.client===filt.client))&&(!filt.status||a.status===filt.status)&&(!filt.portfolio||a.portfolio===filt.portfolio)&&(!filt.molecule||(a.molecules||[]).includes(filt.molecule))&&(!filt.assignee||(filt.assignee==="none"?!a.reviewer:filt.assignee==="me"?a.reviewer===data.viewer.email:a.reviewer===filt.assignee))&&dueOk(a)&&(!filt.oa||oaGroup(data.articles[a.pmid]||{})===filt.oa)&&(!filt.ft||ftGroup(data.articles[a.pmid]||{})===filt.ft)&&(!filt.source||(filt.source==="pubmed")===(sourceOf(data.articles[a.pmid])==="PubMed"))&&(!filt.country||(artCountry(data.articles[a.pmid])||"Unknown")===filt.country)&&(!filt.ime||(filt.ime==="ime"?(data.articles[a.pmid]&&data.articles[a.pmid].imeCount>0):(data.articles[a.pmid]&&data.articles[a.pmid].caseFacts&&data.articles[a.pmid].caseFacts.minimum.verdict==="Valid ICSR candidate")))&&
     (!q||(a.pmid+" "+(data.articles[a.pmid]?.title||"")+" "+(a.molecules||[]).join(" ")).toLowerCase().includes(q))&&specialOk(a)&&clinOk(a)&&(skipLd||!ld.q.ids||ld.q.ids.has(a.id))).sort(filt.sort==="likely"?(x,y)=>Number(isLikely(y))-Number(isLikely(x))||(y.score||0)-(x.score||0):order);
 }
 let setSec="Safety",setQ="";

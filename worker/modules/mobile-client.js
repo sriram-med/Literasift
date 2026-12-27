@@ -48,7 +48,7 @@ export function mobileClient() {
   }
 
   // ---------------------------------------------------------------- the list first
-  const FILTERS = ["status", "route", "tto", "combo", "timing", "label", "oa", "ft", "country", "source", "client", "portfolio"];
+  const FILTERS = ["status", "route", "tto", "combo", "timing", "label", "oa", "ft", "country", "source", "client", "portfolio", "molecule", "assignee", "due"];
   function arrange() {
     const c = byId("content"); if (!c) return;
     // Summaries go after the list; what they show does not change.
@@ -150,6 +150,8 @@ export const MOBILE_CSS = [
   M + ".acard.mq .ac-title{font-size:16px;line-height:1.35;-webkit-line-clamp:3}" + M + ".acard.mq .irdarrow," + M + ".acard.mq .irdpill," + M + ".acard.mq .agechip{display:none}",
   M + ".acard .ac-side{display:flex;flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:flex-start;gap:8px;width:100%;margin:0;text-align:left}" + M + ".acard .ac-side>.btn:last-child{margin-left:auto;min-width:96px}",
   // All Assignments and the full list
+  // 5.0: on a phone the More filters panel opens in the page, under the filters, instead of floating over the pager and the list.
+  M + ".qwrap .filters.slim details.qmore{grid-column:1/-1;width:100%}" + M + ".qwrap .filters.slim details.qmore>.menubox{position:static!important;width:100%!important;max-width:none!important;margin-top:8px;box-shadow:none;display:grid;grid-template-columns:1fr 1fr;gap:8px}" + M + ".qwrap .filters.slim details.qmore>.menubox .mf-h{grid-column:1/-1}",
   M + ".qwrap .filters.slim{border:0;padding:0;background:none;box-shadow:none}" + "html[data-mw]:not([data-mwfilters]) .qwrap .filters.slim>:not(input):not([data-clearspecial]){display:none!important}",
   M + "#mwfilter{display:inline-flex;align-items:center}" + M + ".qchips{flex-wrap:nowrap!important;overflow-x:auto;scrollbar-width:none;margin-right:-12px;padding-right:12px}" + M + ".qchips::-webkit-scrollbar{display:none}" + M + ".qchip{flex:none}",
   M + ".qwrap{padding:0;border:0;background:none;box-shadow:none;overflow:visible}" + M + ".qpager{padding:6px 10px;gap:6px 10px}" + M + ".qpager .seg," + M + ".qpager .qp-fold{display:none}",
