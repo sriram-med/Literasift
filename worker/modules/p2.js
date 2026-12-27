@@ -6,7 +6,7 @@
 //    alternative explanations, owner, due date, decision and follow-ups. Literature and FAERS counts are context only.
 // 9. Operational readiness: which pull, evidence, review or delivery step is blocked and who owns it; opt-in alerts with deduplication
 //    and no sensitive content.
-import { reviewState } from "./lifecycle.js";
+import { stepOf, oneLifecycle, isOpenStep, isScreenStep } from "./lifecycle.js";
 
 // ---------------------------------------------------------------- 7. queue
 export const QUEUE_STAGES = [
@@ -54,12 +54,13 @@ export function queueQueryString(f) {
 let cache = { tag: "", index: null };
 export function queueIndex(state, tag = "", { clientOf = a => a.client || "" } = {}) {
   if (tag && cache.tag === tag && cache.index) return cache.index;
-  const byId = new Map();
+  // With one_lifecycle on, "open" and "overdue" follow the shared rule; otherwise everything that is not closed.
+  const byId = new Map(), step = stepOf(state), one = oneLifecycle(state);
   for (const a of state.assignments || []) {
     if (a.archived) continue;
-    const art = state.articles?.[a.pmid] || {};
+    const stage = step(a), art = state.articles?.[a.pmid] || {};
     byId.set(a.id, {
-      a, art, stage: reviewState(a), client: clientOf(a) || "",
+      a, art, stage, open: one ? isOpenStep(stage) : stage !== "closed", canBeLate: one ? isScreenStep(stage) : stage !== "closed", one, client: clientOf(a) || "",
       text: [a.pmid, art.title, art.journal, ...(a.molecules || [])].map(x => String(x || "").toLowerCase()).join(" \u0001 "),
       mols: (a.molecules || []).map(m => String(m).toLowerCase()),
       title: String(art.title || "").toLowerCase(), pulled: String(art.pullAt || a.assignedAt || a.createdAt || ""),
@@ -78,12 +79,13 @@ export function queueItems(index, f, { may, me, today }) {
     const a = x.a;
     if (!may(a)) continue;
     if (f.scope === "mine" && !isMine(a, x.stage, me)) continue;
-    if (f.open && x.stage === "closed") continue;
+    if (f.open && !x.open) continue;
     if (f.stage && x.stage !== f.stage) continue;
     if (f.disposition && (f.disposition === "none" ? Boolean(a.disposition?.value) : a.disposition?.value !== f.disposition)) continue;
     if (f.client && x.client !== f.client) continue;
     if (f.molecule && !x.mols.includes(f.molecule)) continue;
     if (f.reviewer && String(a.reviewer || "").toLowerCase() !== f.reviewer) continue;
+    if (f.due === "overdue" && x.one && !x.canBeLate) continue;
     if (f.due) { const d = String(a.dueAt || "").slice(0, 10);
       if (f.due === "none" ? Boolean(d) : !d || (f.due === "overdue" ? !(d < today) : f.due === "today" ? d !== today : !(d >= today && d <= week))) continue; }
     if (f.q && !x.text.includes(f.q)) continue;
@@ -106,7 +108,7 @@ export function queueRow(x, { clientName, personName, today }) {
   return { id: a.id, pmid: String(a.pmid), title: String(art.title || "PMID " + a.pmid).slice(0, 220), journal: String(art.journal || "").slice(0, 80), date: String(art.date || "").slice(0, 12),
     client: clientName(x.client), clientId: x.client, molecules: (a.molecules || []).slice(0, 4), stage: x.stage, stageLabel: STAGE_LABEL[x.stage] || x.stage, status: a.status || "",
     disposition: a.disposition?.value || "", reviewer: a.reviewer ? personName(a.reviewer) : "", qc: a.qc?.status || "",
-    dueAt: a.dueAt ? String(a.dueAt).slice(0, 10) : "", overdue: Boolean(a.dueAt && String(a.dueAt).slice(0, 10) < today && x.stage !== "closed") };
+    dueAt: a.dueAt ? String(a.dueAt).slice(0, 10) : "", overdue: Boolean(a.dueAt && String(a.dueAt).slice(0, 10) < today && x.canBeLate) };
 }
 // Totals for the charts, from exactly the filtered items.
 export function queueStats(items, { clientName, today }) {
@@ -115,7 +117,7 @@ export function queueStats(items, { clientName, today }) {
     byStage: by(x => x.stage).map(r => ({ ...r, label: STAGE_LABEL[r.key] || r.key })),
     byDisposition: by(x => x.a.disposition?.value || "none").map(r => ({ ...r, label: (DISPOSITIONS.find(d => d[0] === r.key) || [r.key, r.key])[1] })),
     byClient: by(x => x.client).slice(0, 12).map(r => ({ ...r, label: clientName(r.key) })),
-    overdue: items.filter(x => x.a.dueAt && String(x.a.dueAt).slice(0, 10) < today && x.stage !== "closed").length };
+    overdue: items.filter(x => x.a.dueAt && String(x.a.dueAt).slice(0, 10) < today && x.canBeLate).length };
 }
 export function addDaysIso(d, n) { const t = new Date(d + "T00:00:00Z"); t.setUTCDate(t.getUTCDate() + n); return t.toISOString().slice(0, 10); }
 

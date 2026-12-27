@@ -48,6 +48,8 @@ Each phase sits behind its own pilot flag, default off. Migrations are additive 
 
 ### Phase 2: one lifecycle (P2, P3)
 
+> Built, with a phone layout for the same screens: see `ASSIGNMENTS_P2_RELEASE.md`. Flags `one_lifecycle` and `mobile_work`, both off by default. Routing permissions still use `stageOf`.
+
 - Use the module that already exists: `worker/modules/lifecycle.js` (`reviewState`, seven states), with `ownerOf` and `OPEN_STATES` in `ops.js`. Today only the 3.0 views use it. Add `isOpenWork(a)` on top.
 - Replace the 11 "open" checks and `stageOf` with these functions. Stored fields stay as they are for compatibility, so no data migration is needed.
 - Tests: a table test of every combination of stored fields → one step; the dashboard, queue, planner and allocation counts agree on a synthetic data set.

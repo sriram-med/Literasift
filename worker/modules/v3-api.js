@@ -4,7 +4,7 @@
 // are the data access layer that the 3.0 workspace screens are built on. Access rules are the existing ones (mayAccess, caseVisible),
 // passed in by the worker so this module holds no second copy of them.
 import { CONTRACT, CONTRACT_VERSION, ListQuery, REVIEW_STATES, Review, Article, recordRev } from "./models.js";
-import { reviewState, nextStates, reviewIssues, lifecycleReport, readLifecycle, REVIEW_TRANSITIONS, CASE_TRANSITIONS } from "./lifecycle.js";
+import { reviewState, stepOf, nextStates, reviewIssues, lifecycleReport, readLifecycle, REVIEW_TRANSITIONS, CASE_TRANSITIONS } from "./lifecycle.js";
 import { exceptionsOf, bottlenecksOf, latestEventAt, EXCEPTION_KINDS, ownerOf as opsOwner } from "./ops.js";
 
 const DEFAULT_LIMIT = 50;
@@ -19,7 +19,7 @@ function ownerOf(a, s = reviewState(a)) {
   return a.reviewer || "";
 }
 export function toReview(state, a) {
-  const s = reviewState(a), clientId = (state.clients || []).find(c => c.name === a.portfolio)?.id;
+  const s = stepOf(state)(a), clientId = (state.clients || []).find(c => c.name === a.portfolio)?.id;
   const d = a.disposition && typeof a.disposition === "object" && a.disposition.value ? a.disposition : null;
   return {
     id:String(a.id), articleId:String(a.pmid), client:String(a.portfolio || ""), ...(clientId ? { clientId } : {}), molecules:(a.molecules || []).map(String),
