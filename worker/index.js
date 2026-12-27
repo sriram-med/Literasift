@@ -35,6 +35,8 @@ import { P3_SCRIPT } from "./modules/p3-client.js";
 import { P4_SCRIPT, P4_CSS } from "./modules/p4-client.js";
 import { MOBILE_SCRIPT, MOBILE_CSS } from "./modules/mobile-client.js";
 import { FULLTEXT_SCRIPT, FULLTEXT_CSS } from "./modules/fulltext-client.js";
+import { createAllocator, usesEngine, isAway, POOL_REASONS } from "./modules/allocation.js";
+import { ALLOCATION_SCRIPT, ALLOCATION_CSS } from "./modules/allocation-client.js";
 import * as OPS from "./modules/ops.js";
 import * as LEASES from "./modules/leases.js";
 const { liveVersions } = CO;
@@ -426,7 +428,43 @@ function receiptIrd(state, portfolio, molecule, windowTo, pulledDay) {
   for (let i = 0; i < 7 && weekdayOf(d) !== wd; i++) d = addDays(d, 1);
   return d < pulled ? d : pulled;
 }
-function allocate(state, item) {
+// Phase 4 (flag allocation_engine): one allocator for a whole batch (worker/modules/allocation.js). Returns a function that places one item; with the flag off it is the earlier rule below.
+const engineFor = state => createAllocator(state, { today:day(), defaultCapacity:DEFAULT_CAPACITY, items:() => workItems(state, { role:"manager", email:"" }), screens:(p, portfolio) => isScreenerFor(state, p, portfolio),
+  anyScreener:() => state.profiles.some(p => p.active && p.role === "reviewer" && (p.roles ? p.roles.includes("screener") : legacyScreens(state, p))) });
+function allocator(state) {
+  if (!usesEngine(state)) return item => allocateSingly(state, item);
+  let engine = null;
+  return item => {
+    engine ||= engineFor(state);
+    item.ird ||= receiptIrd(state, item.portfolio, (item.molecules || [])[0] || "", "") || day(); item.dueAt ||= screenDueFor(state, item);
+    const got = engine.choose(item); if (!got.email) return;
+    item.reviewer = got.email; if (got.note) (item.history ||= []).push({ status:item.status, note:got.note, by:"system", at:new Date().toISOString() });
+  };
+}
+const allocate = (state, item) => allocator(state)(item);
+// The unassigned pool: articles still to screen that nobody holds.
+const poolOf = state => { const open = screeningOpen(state); return state.assignments.filter(a => !a.reviewer && !a.archived && open(a)); };
+// Hands out what nobody holds. Returns the articles that found a person.
+function allocateOpen(state, items) {
+  const place = allocator(state), engine = usesEngine(state), at = new Date().toISOString(), placed = [];
+  for (const a of items || (engine ? poolOf(state) : state.assignments.filter(x => !x.reviewer))) { place(a); if (!a.reviewer) continue; placed.push(a); if (engine && !items) (a.history ||= []).push({ status:a.status, note:"Allocated to " + a.reviewer + " (automatic)", by:"system", at }); }
+  return placed;
+}
+// What handing out the pool would do now, without changing anything: who would get how many, and why the rest cannot be placed.
+function poolPlan(state) {
+  const engine = engineFor(state), before = new Map(), rows = [];
+  for (const a of poolOf(state)) { const got = engine.choose(a); rows.push({ a, email:got.email, rule:got.rule }); if (got.email) before.set(got.email, (before.get(got.email) || 0) + 1); }
+  return { rows, engine, gets:before };
+}
+// Room appears when someone records a decision or comes back from leave: the pool is handed out again then. It writes only when someone can take something.
+const POOL_TRIGGERS = new Set(["/api/scheduled", "/api/evidence", "/api/disposition", "/api/qc-decision", "/api/person-save", "/api/user-update"]);
+async function refillPool(env, by) {
+  const { state } = await load(env); if (!usesEngine(state) || !poolOf(state).length || !poolPlan(state).gets.size) return 0;
+  const placed = await write(env, d => allocateOpen(d).map(a => a.pmid));
+  if (placed.length) await audit(env, { by, action:"review.allocated", entityType:"Assignment", entityId:placed.length + " assignments", detail:{ from:"unassigned pool", pmids:placed.slice(0, 200).join(", ") } });
+  return placed.length;
+}
+function allocateSingly(state, item) {
   // A molecule owner (set by a manager) receives every article for that molecule, regardless of capacity.
   const owned = state.watches.find(w => w.owner && w.portfolio === item.portfolio && (!w.molecule || (item.molecules || []).includes(w.molecule)));
   if (owned && state.profiles.some(p => p.email === owned.owner && p.active)) { item.reviewer = owned.owner; item.ird ||= receiptIrd(state, item.portfolio, (item.molecules || [])[0] || "", "") || day(); item.dueAt ||= screenDueFor(state, item); return; }
@@ -487,11 +525,11 @@ async function addSocialPosts(env, posts, portfolio, molecule, platform, by) {
   await write(env, state => {
     for (const [id, article] of Object.entries(built)) state.articles[id] = { ...state.articles[id], ...article };
     const run = { id:crypto.randomUUID(), source:"Social media", portfolio, molecule, from:day(), to:day(), count:added.length, ids:added, time:new Date().toISOString(), query:"Patient-reported posts (" + platform + ")", status:"Imported" };
-    state.runs.unshift(run);
+    state.runs.unshift(run); const place = allocator(state);
     for (const id of added) {
       if (state.assignments.some(a => a.pmid === id && a.portfolio === portfolio)) continue;
       const item = { id:crypto.randomUUID(), pmid:id, portfolio, molecules:molecule ? [molecule] : [], reviewer:"", status:"Pending" };
-      allocate(state, item); state.assignments.push(item);
+      place(item); state.assignments.push(item);
     }
   });
   return added;
@@ -552,7 +590,7 @@ async function importPmidList(env, list, portfolio, molecule, windowTo = "", cli
   const run = await write(env, state => {
     moved.length = 0;
     for (const [id, article] of Object.entries(articles)) if (!state.articles[id]) state.articles[id] = { ...article, pullQuery:"PMID list (" + list.length + ")", pullRange:today, pullAt:new Date().toISOString() };
-    const placedIds = [];
+    const placedIds = [], place = allocator(state);
     for (const id of ids) {
       if (!state.articles[id]) continue;
       const existing = state.assignments.find(a => a.pmid === id && a.portfolio === portfolio);
@@ -562,7 +600,7 @@ async function importPmidList(env, list, portfolio, molecule, windowTo = "", cli
       if (orphan) { orphan.portfolio = portfolio; if (clientId) orphan.client = clientId; if (molecule && !(orphan.molecules || []).includes(molecule)) (orphan.molecules ||= []).push(molecule); if (!molecule && !(orphan.molecules || []).length) orphan.molecules = moleculesFor(state, portfolio, state.articles[id]); moved.push(id); placedIds.push(id); continue; }
       const item = { id:crypto.randomUUID(), pmid:id, portfolio, ...(clientId ? { client:clientId } : {}), molecules:molecule ? [molecule] : moleculesFor(state, portfolio, state.articles[id]), reviewer:"", status:"Pending" };
       const rIrd = receiptIrd(state, portfolio, molecule || "", windowTo); if (rIrd) item.ird = rIrd;
-      allocate(state, item);
+      place(item);
       state.assignments.push(item); placedIds.push(id);
     }
     // The batch lists only what is new to this client: an article it already held keeps its place in its folder instead of appearing again under today's range.
@@ -865,13 +903,14 @@ async function processWindow(env, runId, index) {
         data.articles[id] = { ...data.articles[id], ...article, ...(firstTime ? { firstRunId:r.id, firstSeenAt:new Date().toISOString() } : {}), pullQuery:w.query, pullRange:w.from + " to " + w.to, pullAt:new Date().toISOString(), pullDateField:DATE_FIELDS[r.dateField].label, pullQueryVersion:w.queryVersion,
           evidence:{ ...(data.articles[id]?.evidence || {}), ...(evidence[id] ? { efetch:evidence[id] } : {}) } };
       }
+      const place = allocator(data);
       for (const id of ids) {
         if (!data.articles[id]) continue;
         const existing = data.assignments.find(a => a.pmid === id && a.portfolio === r.portfolio);
         if (existing) { if (watch.molecule && !(existing.molecules || []).includes(watch.molecule)) (existing.molecules ||= []).push(watch.molecule); continue; }
         const item = { id:crypto.randomUUID(), pmid:id, portfolio:r.portfolio, molecules:watch.molecule ? [watch.molecule] : [], reviewer:"", status:"Pending" };
         const rIrd = receiptIrd(data, r.portfolio, watch.molecule || "", w.to); if (rIrd) item.ird = rIrd;
-        allocate(data, item); data.assignments.push(item);
+        place(item); data.assignments.push(item);
       }
       r.ids = uniq([...(r.ids || []), ...ids.filter(id => data.articles[id])]);
       Object.assign(w, { expected, retrieved:ids.length, pmids:ids, imported, missing, unavailable, duplicates, state:defect.length ? "query_defect" : expected === 0 ? "zero_results" : reconciled ? "reconciled" : "partial", error:defect.length ? "Query defect: " + defect.join("; ").slice(0, 260) : "", claim:undefined, claimUntil:undefined, completedAt:new Date().toISOString() });
@@ -909,12 +948,13 @@ async function storeAndLink(env, runId, ids, term) {
 // Every stored PMID of a run is linked to its portfolio queue, its molecule and its watch. Nothing is reset.
 function linkRun(data, run) {
   const molecule = run.molecule || "", wid = run.watchId || run.snapshot?.watchId || "";
+  const place = allocator(data);
   for (const id of run.ids || []) {
     if (!data.articles[id]) continue;
     if (wid) { const a = data.articles[id]; if (!(a.watchIds || []).includes(wid)) a.watchIds = [...(a.watchIds || []), wid].slice(-50); }
     const existing = data.assignments.find(a => a.pmid === id && a.portfolio === run.portfolio);
     if (existing) { if (molecule && !(existing.molecules || []).includes(molecule)) (existing.molecules ||= []).push(molecule); continue; }
-    const item = { id:crypto.randomUUID(), pmid:id, portfolio:run.portfolio, molecules:molecule ? [molecule] : [], reviewer:"", status:"Pending" }; const rIrd = receiptIrd(data, run.portfolio, molecule || "", run.to); if (rIrd) item.ird = rIrd; allocate(data, item); data.assignments.push(item);
+    const item = { id:crypto.randomUUID(), pmid:id, portfolio:run.portfolio, molecules:molecule ? [molecule] : [], reviewer:"", status:"Pending" }; const rIrd = receiptIrd(data, run.portfolio, molecule || "", run.to); if (rIrd) item.ird = rIrd; place(item); data.assignments.push(item);
   }
 }
 const isLinked = (state, run, id) => state.assignments.some(a => a.pmid === id && a.portfolio === run.portfolio && (!run.molecule || (a.molecules || []).includes(run.molecule)));
@@ -7400,7 +7440,7 @@ async function collectEvidence(baseEnv, ids, opts = {}) {
     await Promise.all(Array.from({ length:Math.min(lanes, queue.length) }, async () => { while (queue.length) { const next = queue.shift(); try { await processOne(next); } catch { /* the article stays queued for the next pass */ } } })); }
   // Texts that arrived while the flag was off, or by a path other than the ones above, are picked up here.
   if (!ids && tracksWait(state) && state.assignments.some(a => isWaiting(a) && !heldBecause(a, state.articles[a.pmid], { signed:Boolean(activeSignature(a)), disputed:disputedScreening(state, a) }))) await auditReturned(env, await evidenceWriteLock(() => write(env, data => fullTextArrived(data, null))), "system");
-  if (state.assignments.some(a => !a.reviewer)) await write(env, data => data.assignments.filter(a => !a.reviewer).forEach(a => allocate(data, a)));
+  if (!usesEngine(state) && state.assignments.some(a => !a.reviewer)) await write(env, data => { allocateOpen(data); });
   if (state.settings?.autoIcsr !== false) {
     const splits = await patientSplits(env, state, intakeCandidates(state, a => syncModeFor(state, a.portfolio)!=="active").slice(0, 50));
     const intake = await write(env, data => icsrIntake(data, "system", a => syncModeFor(data, a.portfolio)!=="active", 50, "", splits));
@@ -8729,6 +8769,7 @@ async function api(request, env, path) {
     if (!got.ok) return json({ results:[], remaining:0, skipped:"lease", job:leaseName, heldBy:got.heldBy ? "another server process" : "", until:got.expiresAt || null, note:"Another server process is running this job; it was not started twice." });
   }
   const response = await apiCore(request, env, path);
+  if (copy && response.ok && POOL_TRIGGERS.has(path) && !(path === "/api/scheduled" && (await copy.clone().json().catch(() => ({}))).probe)) await refillPool(env, "system").catch(error => console.error("Unassigned pool:", error.message));
   if (leaseName) {
     let error = response.ok ? "" : "HTTP " + response.status;
     if (response.headers.get("content-type")?.includes("json")) { const b = await response.clone().json().catch(() => null); if (b?.error) error = String(b.error); }
@@ -10018,6 +10059,21 @@ async function apiCore(request, env, path) {
     let made = null; await write(env, d => { const a = d.assignments.find(x => x.id === item.id); if (a) made = addDocRequest(d, a, kind, email, body.note); });
     if (made) await audit(env, { by:email, action:"docrequest.create", target:"PMID " + item.pmid, detail:{ kind, workflow:made.workflow, ird:made.ird } });
     return json({ ok:true, existing:!made });
+  }
+  if (path === "/api/allocation-pool" && viewer) {
+    // The unassigned pool and what handing it out now would do. Read-only: "/api/allocate-bulk" does it.
+    if (viewer.role !== "manager") return json({ error:"Manager access required." }, 403);
+    if (!usesEngine(state)) return json({ error:"Switch on “Allocation engine” in Settings first." }, 409);
+    const { rows, engine, gets } = poolPlan(state), today = day(), clients = new Map((state.clients || []).map(c => [c.id, c.name])), groups = new Map(), names = new Map(state.profiles.map(p => [p.email, p.name || p.email]));
+    for (const { a, email:to, rule } of rows) {
+      const id = clientIdFor(state, a) || "", key = id + "|" + (to ? "" : rule), due = String(a.timeline?.screening?.due || a.dueAt || "").slice(0, 10), g = groups.get(key) || { client:id, clientName:clients.get(id) || "No client", count:0, overdue:0, oldestDue:"", ready:Boolean(to), reason:to ? "" : POOL_REASONS[rule] };
+      g.count++; if (due && due < today) g.overdue++; if (due && (!g.oldestDue || due < g.oldestDue)) g.oldestDue = due; groups.set(key, g);
+    }
+    const people = state.profiles.filter(p => p.active && (gets.has(p.email) || canReceiveInitialAllocation(state, p))).map(p => { const n = gets.get(p.email) || 0, after = engine.open(p.email);
+      return { email:p.email, name:names.get(p.email), gets:n, before:after - n, after, late:engine.late(p.email), limit:engine.limit(p.email), away:isAway(p, today), awayUntil:isAway(p, today) ? p.awayUntil || "" : "" }; }).sort((x, y) => y.gets - x.gets || y.after / y.limit - x.after / x.limit || x.name.localeCompare(y.name));
+    // Molecules whose owner is on leave: their new articles go to someone else until the owner is back.
+    const ownersAway = state.watches.filter(w => w.owner && isAway(state.profiles.find(p => p.email === w.owner && p.active), today)).map(w => ({ molecule:w.molecule || "", client:w.portfolio, name:names.get(w.owner), until:state.profiles.find(p => p.email === w.owner).awayUntil || "" }));
+    return json({ total:rows.length, ready:rows.filter(x => x.email).length, groups:[...groups.values()].sort((x, y) => Number(x.ready) - Number(y.ready) || y.count - x.count || x.clientName.localeCompare(y.clientName)), people, ownersAway });
   }
   if (path === "/api/fulltext-wait" && viewer) {
     // The retrieval view: every article the viewer may open that waits for its full text, oldest wait first.
@@ -11326,8 +11382,8 @@ async function apiCore(request, env, path) {
     // One place to create or change a person: who they are, what they do, where, how much, and whether they are available. Roles and portfolios become the memberships routing uses.
     if (viewer.role !== "manager") return json({ error:"Manager access required." }, 403);
     const target = String(body.email || "").trim().toLowerCase(), at = new Date().toISOString(); if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(target)) return json({ error:"Enter a valid email address." }, 400);
-    const release = (d, em) => { // the person's open work goes back to routing
-      for (const a of d.assignments) { if (a.reviewer === em && (screeningOpen(d)(a) || (tracksWait(d) && isWaiting(a))) && (oneLifecycle(d) || !a.disposition)) { a.reviewer = ""; allocate(d, a); }
+    const release = (d, em) => { const place = allocator(d); // the person's open work goes back to routing
+      for (const a of d.assignments) { if (a.reviewer === em && (screeningOpen(d)(a) || (tracksWait(d) && isWaiting(a))) && (oneLifecycle(d) || !a.disposition)) { a.reviewer = ""; place(a); }
         if (a.qc?.reviewer === em && a.qc.status === "pending") { const q = pickArticleQc(d, { ...a, reviewer:"" }); if (q && q !== em) a.qc.reviewer = q; }
         if (a.medicalReviewer === em && stageFn(d)(a) === "medical_review") a.medicalReviewer = pickMedical(d, a.portfolio, em, (a.molecules || [])[0] || "") || undefined; }
       for (const c of d.cases || []) if (c.assignee === em && !c.locked && !c.archived && !caseClosed(c)) { const st = stageOf(c), next = pickRole(d, c.portfolio, st === "qc" ? "qc" : st === "medical_review" ? "medical_reviewer" : "screener", em, c.molecule || ""); if (next && next !== em) { c.assignee = next; c.assignedAt = at; (c.history ||= []).push({ at, by:email, action:"Reassigned to " + next + " because " + em + " is no longer available" }); } }
@@ -11354,7 +11410,7 @@ async function apiCore(request, env, path) {
       d.memberships = (d.memberships || []).filter(m => !(m.email === target && ["screener", "qc", "medical_reviewer"].includes(m.role)));
       if (active) for (const r of sub) for (const pf of pfs) d.memberships.push({ email:target, portfolio:pf, role:r, by:email, at });
       if (!active || (cur && cur.active !== false && !sub.includes("screener") && cur.roles?.includes("screener"))) release(d, target);
-      d.assignments.filter(a => !a.reviewer).forEach(a => allocate(d, a));
+      allocateOpen(d);
       return "";
     });
     if (out) return json({ error:({ owner:"The owner is always a manager.", last:"There must be at least one active manager.", self:"You cannot remove your own manager role or deactivate yourself." })[out] }, 409);
@@ -11958,7 +12014,7 @@ async function apiCore(request, env, path) {
         if (!Number.isInteger(cap) || cap < 1 || cap > 500) return json({ error:"Capacity must be a whole number from 1 to 500." }, 400);
         await write(env, data => { const x = data.profiles.find(q => q.email === target); if (body.active !== undefined) x.active = body.active !== false; x.capacity = cap; if (body.name) x.name = String(body.name).trim().slice(0, 100); if (body.portfolio !== undefined) x.portfolio = String(body.portfolio).trim().slice(0, 100);
           for (const k of ["awayFrom", "awayUntil"]) if (body[k] !== undefined) { if (/^\d{4}-\d{2}-\d{2}$/.test(body[k])) x[k] = body[k]; else delete x[k]; }
-          if (x.active) data.assignments.filter(a => !a.reviewer).forEach(a => allocate(data, a)); });
+          if (x.active) allocateOpen(data); });
         await audit(env, { by:email, action:"user.updated", target, detail:{ active:body.active, capacity:cap, portfolio:body.portfolio } });
         return json({ ok:true });
       }
@@ -11974,7 +12030,7 @@ async function apiCore(request, env, path) {
         if (old) Object.assign(old, { name:x.name, portfolio:x.portfolio, capacity:x.capacity, active:true }); else data.profiles.push({ email:x.email, name:x.name, role:"reviewer", portfolio:x.portfolio, capacity:x.capacity, active:true });
         const scope = x.portfolio || "*"; data.memberships = (data.memberships || []).filter(m => !(m.email === x.email && m.portfolio === scope && m.role === x.role)); data.memberships.push({ email:x.email, portfolio:scope, role:x.role, by:email, at });
         results.push({ row:x.row, email:x.email, ok:true, created:!old, role:x.role, portfolio:scope }); }
-        data.assignments.filter(a => !a.reviewer).forEach(a => allocate(data, a)); });
+        allocateOpen(data); });
       await audit(env, { by:email, action:"user.bulk_created", target:results.filter(r => r.ok).length + " people", detail:{ people:results.filter(r => r.ok).map(r => r.email + " (" + r.role + ")").join("; ").slice(0, 1500), failed:results.filter(r => !r.ok).length } });
       return json({ ok:true, results, created:results.filter(r => r.ok && r.created).length, updated:results.filter(r => r.ok && !r.created).length, failed:results.filter(r => !r.ok).length });
     }
@@ -12023,7 +12079,7 @@ async function apiCore(request, env, path) {
     }
     if (path === "/api/reassign" || path === "/api/allocate-bulk") {
       const ids = new Set((Array.isArray(body.ids) ? body.ids : []).map(String)), reason = String(body.reason || "").trim();
-      const wanted = path === "/api/allocate-bulk" ? state.assignments.filter(a => !a.reviewer && (!body.portfolio || a.portfolio === body.portfolio)) : state.assignments.filter(a => ids.has(a.id));
+      const wanted = path === "/api/allocate-bulk" ? (usesEngine(state) ? poolOf(state) : state.assignments.filter(a => !a.reviewer)).filter(a => !body.portfolio || a.portfolio === body.portfolio) : state.assignments.filter(a => ids.has(a.id));
       if (!wanted.length) return json({ error:"Nothing to allocate." }, 400);
       if (wanted.some(a => !isPortfolioManager(state, viewer, a.portfolio))) return json({ error:"Manager access required for this client." }, 403);
       if (path === "/api/reassign") {
@@ -12037,7 +12093,7 @@ async function apiCore(request, env, path) {
         return json({ ok:true, moved:moved.length });
       }
       const moved = [];
-      await write(env, data => { for (const a of wanted) { const item = data.assignments.find(x => x.id === a.id); allocate(data, item); if (item.reviewer) { moved.push(item.pmid); (item.history ||= []).push({ status:item.status, note:"Allocated to " + item.reviewer + " (automatic)", by:email, at }); } } });
+      await write(env, data => { moved.length = 0; const byId = new Map(data.assignments.map(x => [x.id, x])), place = allocator(data); for (const a of wanted) { const item = byId.get(a.id); if (!item || item.reviewer) continue; place(item); if (item.reviewer) { moved.push(item.pmid); (item.history ||= []).push({ status:item.status, note:"Allocated to " + item.reviewer + " (automatic)", by:email, at }); } } });
       await audit(env, { by:email, action:"review.allocated", entityType:"Assignment", entityId:moved.length + " assignments", detail:{ portfolio:body.portfolio || "all" } });
       return json({ ok:true, allocated:moved.length, unallocated:wanted.length - moved.length });
     }
@@ -12678,9 +12734,9 @@ async function apiCore(request, env, path) {
       const needCitation = ids.filter(id => !efetchOf(state.articles[id]));
       if (needCitation.length) {
         const fetched = await fetchCitations(cfg, needCitation), evidence = await storeEfetch(cfg, fetched.xml);
-        await write(env, data => {
+        await write(env, data => { const place = allocator(data);
           for (const [id, article] of Object.entries(fetched.articles)) { data.articles[id] = { ...data.articles[id], ...article, citationXmlStatus:evidence[id] ? undefined : article.citationXmlStatus, evidence:{ ...(data.articles[id]?.evidence || {}), ...(evidence[id] ? { efetch:evidence[id] } : {}) } };
-            if (!data.assignments.some(a => a.pmid === id && a.portfolio === run.portfolio)) { const item = { id:crypto.randomUUID(), pmid:id, portfolio:run.portfolio, molecules:run.molecule ? [run.molecule] : [], reviewer:"", status:"Pending" }; const rIrd = receiptIrd(data, run.portfolio, run.molecule || "", run.to); if (rIrd) item.ird = rIrd; allocate(data, item); data.assignments.push(item); } }
+            if (!data.assignments.some(a => a.pmid === id && a.portfolio === run.portfolio)) { const item = { id:crypto.randomUUID(), pmid:id, portfolio:run.portfolio, molecules:run.molecule ? [run.molecule] : [], reviewer:"", status:"Pending" }; const rIrd = receiptIrd(data, run.portfolio, run.molecule || "", run.to); if (rIrd) item.ird = rIrd; place(item); data.assignments.push(item); } }
           const r = data.runs.find(x => x.id === run.id); r.ids = uniq([...(r.ids || []), ...Object.keys(fetched.articles)]);
           for (const w of r.windows || []) if (w.state === "partial" && (w.missing || []).every(id => data.articles[id]?.evidence?.efetch)) { w.state = "reconciled"; w.missing = []; w.resolvedBy = "targeted retry"; }
           summarizeRun(r);
@@ -13504,7 +13560,7 @@ async function apiCore(request, env, path) {
         a.reviewer = target; count++;
         (a.history ||= []).push({ status:a.status, note:target ? "Assigned to " + target : "Unassigned", by:email, at:new Date().toISOString() });
       }
-      if (!owner) data.assignments.filter(a => !a.reviewer).forEach(a => allocate(data, a));
+      if (!owner) allocateOpen(data);
       return count;
     });
     return json({ ok:true, moved });
@@ -13534,7 +13590,7 @@ async function apiCore(request, env, path) {
       else if (cur.roles || cur.role === "manager") data.profiles[existing] = { ...cur, name:profile.name, capacity:profile.capacity, active:profile.active, ...(profile.awayFrom ? { awayFrom:profile.awayFrom } : {}), ...(profile.awayUntil ? { awayUntil:profile.awayUntil } : {}) };
       else if (cur.role === "reviewer") data.profiles[existing] = { ...profile, ...(cur.canManageClients ? { canManageClients:true } : {}) };
       else throw new Error("The owner profile cannot be replaced.");
-      data.assignments.filter(a => !a.reviewer).forEach(a => allocate(data,a));
+      allocateOpen(data);
     });
   } else if (path === "/api/dictionary-save") {
     const portfolio = String(body.portfolio || "").trim().slice(0, 100);
@@ -19887,7 +19943,7 @@ async function portalPage(request, env, path) {
 }
 // LiteraSift 3.0: the design tokens (--ls-*) and the 3.0 workspace script are added after the main page script. They are joined here, outside
 // the page template, so the script source needs no template escaping; a replacer function keeps "$" sequences in it literal.
-const appPage = html.replace("</script></html>", () => "</script><style>" + tokensCss(":root") + WORKBENCH_CSS + OPS_CSS + P1_CSS + P2_CSS + P4_CSS + FULLTEXT_CSS + MOBILE_CSS + "</style><script>" + WORKBENCH_SCRIPT + "</script><script>" + OPS_SCRIPT + "</script><script>" + P1_SCRIPT + "</script><script>" + P2_SCRIPT + P3_SCRIPT + P4_SCRIPT + FULLTEXT_SCRIPT + MOBILE_SCRIPT + "</script></html>");
+const appPage = html.replace("</script></html>", () => "</script><style>" + tokensCss(":root") + WORKBENCH_CSS + OPS_CSS + P1_CSS + P2_CSS + P4_CSS + FULLTEXT_CSS + ALLOCATION_CSS + MOBILE_CSS + "</style><script>" + WORKBENCH_SCRIPT + "</script><script>" + OPS_SCRIPT + "</script><script>" + P1_SCRIPT + "</script><script>" + P2_SCRIPT + P3_SCRIPT + P4_SCRIPT + FULLTEXT_SCRIPT + ALLOCATION_SCRIPT + "\n" + MOBILE_SCRIPT + "</script></html>");
 // P2: the light queue page (fast_queue flag). It carries no data; the list comes from /api/p2/queue.
 const QUEUE_PAGE = queuePage(tokensCss(":root"));
 export default {
