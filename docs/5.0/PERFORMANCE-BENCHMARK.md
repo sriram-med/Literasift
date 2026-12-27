@@ -40,3 +40,15 @@ Measured on Dec 27, 2026 with `GET /api/state` as a manager, the same synthetic 
 | 100,000 | 98,852 KB / 8,462 ms | 73,396 KB / 7,590 ms | 25,456 KB (26%) |
 
 With the flag on, the Library tab reads the same entries from `POST /api/library` in pages of up to 20,000, only when it is opened. The time saved is small because the server still reads the whole document; assignments (53%) and articles (19%) are the next steps (2d, 2e).
+
+
+## Phase 2d, step 1: paged assignments (`POST /api/assignments`)
+
+Measured on Dec 27, 2026, same synthetic data, manager, server time only (second call, so the state text is cached as it is in production).
+
+| Citations | `GET /api/state` | `/api/assignments`, 500 rows | Same, one client, rows 1,001 to 1,500 |
+|---|---|---|---|
+| 20,000 | 607 ms / 19,721 KB | 103 ms / 357 KB | 71 ms / 358 KB |
+| 100,000 | 7,792 ms / 98,852 KB | 413 ms / 357 KB | 344 ms / 358 KB |
+
+The endpoint filters and orders the stored assignments, then builds full rows for the page only. The tabs still use `/api/state`; moving them over (and then leaving assignments out of `/api/state`) is the next step of 2d.
