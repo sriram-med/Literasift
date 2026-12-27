@@ -52,10 +52,12 @@ export function articleOk(art, f) {
     && (!f.ime || (f.ime === "ime" ? Boolean(art && art.imeCount > 0) : Boolean(art && art.caseFacts && art.caseFacts.minimum && art.caseFacts.minimum.verdict === "Valid ICSR candidate")));
 }
 // Every filter of the main row and of More filters. q matches the PMID, the title and the molecules.
+// mols: one or more molecules, joined with "|". An article found for any of them stays.
+export function molsOk(molecules, mols) { return !mols || String(mols).split("|").some(m => (molecules || []).includes(m)); }
 export function rowMatches(a, art, f, ctx) {
   const q = String(f.q || "").trim().toLowerCase();
   return (!f.client || (f.client === "none" ? !a.client : a.client === f.client)) && (!f.status || a.status === f.status) && (!f.portfolio || a.portfolio === f.portfolio)
-    && (!f.molecule || (a.molecules || []).includes(f.molecule))
+    && (!f.molecule || (a.molecules || []).includes(f.molecule)) && molsOk(a.molecules, f.mols)
     && (!f.assignee || (f.assignee === "none" ? !a.reviewer : f.assignee === "me" ? a.reviewer === ctx.me : a.reviewer === f.assignee))
     && dueOk(a, f, ctx) && mahOk(a, f) && articleOk(art, f)
     && (!q || (a.pmid + " " + ((art || {}).title || "") + " " + (a.molecules || []).join(" ")).toLowerCase().includes(q))
@@ -67,6 +69,6 @@ export function rowOrder(f, artOf, numbers) {
   const base = f.sort === "number" && numbers ? (x, y) => num(x) - num(y) : f.sort === "newest" ? (x, y) => pm(y) - pm(x) : f.sort === "oldest" ? (x, y) => pm(x) - pm(y) : (x, y) => (y.score || 0) - (x.score || 0) || pm(y) - pm(x);
   return f.sort === "likely" ? (x, y) => Number(isLikely(artOf(y))) - Number(isLikely(artOf(x))) || (y.score || 0) - (x.score || 0) : base;
 }
-export const FILTER_KEYS = ["client", "status", "portfolio", "molecule", "assignee", "due", "mah", "mahU", "oa", "ft", "source", "country", "ime", "q", "special", "route", "tto", "combo", "label", "timing", "sort"];
-export const QUEUE_FILTER_SRC = "(()=>{" + [isOpenItem, isLateItem, isUnassignedItem, dueOk, mahOk, specialOk, indStatusOf, clinOk, isLikely, oaGroup, ftGroup, sourceOf, artCountry, articleOk, rowMatches, rowOrder].map(String).join("") +
-  "return {isOpenItem,isLateItem,isUnassignedItem,dueOk,mahOk,specialOk,indStatusOf,clinOk,isLikely,oaGroup,ftGroup,sourceOf,artCountry,articleOk,rowMatches,rowOrder};})()";
+export const FILTER_KEYS = ["client", "status", "portfolio", "molecule", "mols", "assignee", "due", "mah", "mahU", "oa", "ft", "source", "country", "ime", "q", "special", "route", "tto", "combo", "label", "timing", "sort"];
+export const QUEUE_FILTER_SRC = "(()=>{" + [isOpenItem, isLateItem, isUnassignedItem, dueOk, mahOk, specialOk, indStatusOf, clinOk, isLikely, oaGroup, ftGroup, sourceOf, artCountry, articleOk, molsOk, rowMatches, rowOrder].map(String).join("") +
+  "return {isOpenItem,isLateItem,isUnassignedItem,dueOk,mahOk,specialOk,indStatusOf,clinOk,isLikely,oaGroup,ftGroup,sourceOf,artCountry,articleOk,molsOk,rowMatches,rowOrder};})()";

@@ -29,3 +29,11 @@ No migration: the country is worked out when read and stored nowhere, except wha
 - Stored: one small field per article, `textPlace` (countries and their sentences). Additive; older code ignores it.
 - Limits: a scanned PDF without readable text gives nothing. Word rules can miss an unusual sentence.
 - Tests: `test/country-fulltext.test.mjs`.
+
+## Added: molecules of a client as a filter everywhere
+- One row of molecule buttons with counts on All Assignments, My Queue (timeline and full list), My Desk, Screened, Full Text and Library folders. With a client chosen it holds only that client's molecules. Several can be chosen; an article found for any of them is shown. Over 12 molecules, "All N molecules" opens the whole list with a search box.
+- The choice is shared by All Assignments, My Queue, My Desk and Library folders, and "Start screening", exports and saved views follow it. On My Queue, "Start screening" now follows the chosen client too. Screened and Full Text keep their own choice.
+- Choosing another client drops molecules that client does not have.
+- My Queue counts and filters on the server, before the cut at 600 items, so molecules further down can be reached.
+- Screened: the Word file and the list sent to QC or medical review hold only the chosen molecules and say so. "Counts per client" and "Client pack" stay complete for the client. The status counts follow the chosen molecules.
+- `/api/assignments`, `/api/planner`, `/api/screened`, `/api/screened-docx` and `/api/screened-send` accept `mols`, joined with `|`. No migration. Tests: `test/molecule-filter.test.mjs`.

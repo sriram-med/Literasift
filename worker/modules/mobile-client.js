@@ -88,7 +88,7 @@ export function mobileClient() {
       const n = fcItems().length;
       if (n) { const b = make("button", { type:"button", id:"mwstart", class:"btn" }); b.textContent = "Start screening · " + n; b.onclick = () => fcOpen(); const cov = c.querySelector(".covcard"); if (cov) cov.appendChild(b); else c.prepend(b); }
     }
-    if (tab === "My Desk") { const h = c.querySelector("h3.cg-title"), dash = byId("deskdash"); if (h && dash && h.nextElementSibling) { const list = h.nextElementSibling; dash.before(h); h.after(list); } }
+    if (tab === "My Desk") { const h = c.querySelector("h3.cg-title"), dash = byId("deskdash"); if (h && dash && h.nextElementSibling) { const mols = h.nextElementSibling.matches("[data-molscope]") ? h.nextElementSibling : null, list = (mols || h).nextElementSibling; dash.before(h); if (mols) h.after(mols); if (list) (mols || h).after(list); } }
     const chips = c.querySelector(".qchips");
     if (chips && !byId("mwfilter")) {
       const n = FILTERS.filter(k => filt[k]).length, open = root.hasAttribute("data-mwfilters");

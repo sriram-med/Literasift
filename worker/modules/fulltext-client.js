@@ -4,7 +4,7 @@
 export function fulltextClient() {
   "use strict";
   const TAB = "Full Text", byId = id => document.getElementById(id), plural = (n, one, many) => n + " " + (n === 1 ? one : many || one + "s");
-  const view = { rows:null, days:5, show:"all", client:"", q:"", err:"", busy:{}, note:{}, loading:false };
+  const view = { rows:null, days:5, show:"all", client:"", mols:"", q:"", err:"", busy:{}, note:{}, loading:false };
   const isManager = () => data.viewer.role === "manager";
 
   async function load() {
@@ -13,10 +13,11 @@ export function fulltextClient() {
     view.loading = false; paint();
   }
   const visible = () => { const q = view.q.trim().toLowerCase(), me = data.viewer.email;
-    return (view.rows || []).filter(r => (view.show !== "mine" || r.owner === me) && (view.show !== "late" || r.overdue) && (!view.client || (r.client || "none") === view.client)
+    return (view.rows || []).filter(r => (view.show !== "mine" || r.owner === me) && (view.show !== "late" || r.overdue) && (!view.client || (r.client || "none") === view.client) && QF.molsOk(r.molecules, view.mols)
       && (!q || [r.title, r.pmid, r.doi, r.journal, r.clientName, r.ownerName].concat(r.molecules).join(" ").toLowerCase().includes(q))); };
   const HELD = { signed:"The full text is stored, but the decision is signed. A manager must supersede the signature first.", disputed:"The full text is stored. The decision is with an adjudicator.",
     stored_before:"A full text was already stored when this was requested. Upload the version you need, or open the article to decide." };
+  molScope.ft = { get:() => view.mols, set:v => { view.mols = v; }, draw:() => paint() };
   function card(r) {
     const doi = r.doi ? "https://doi.org/" + encodeURI(r.doi) : "", busy = view.busy[r.id], left = r.daysLeft, tone = r.overdue ? "late" : left <= 0 ? "today" : left <= 1 ? "soon" : "ok";
     const due = r.overdue ? plural(Math.max(1, Math.abs(left)), "working day") + " late" : left <= 0 ? "due today" : plural(left, "working day") + " left";
@@ -49,7 +50,7 @@ export function fulltextClient() {
     box.innerHTML = '<div class="ftw-bar"><div class="fbar">' + chip("all", "All", all.length) + chip("mine", "With me", mine) + chip("late", "Overdue", late) + "</div>" +
       '<input id="ftwq" type="search" placeholder="Search title, PMID, DOI, molecule" aria-label="Search" value="' + esc(view.q) + '">' +
       (clients.size > 1 ? '<select id="ftwclient" aria-label="Client"><option value="">All clients</option>' + [...clients].map(([k, n]) => '<option value="' + esc(k) + '"' + (k === view.client ? " selected" : "") + ">" + esc(n) + "</option>").join("") + "</select>" : "") +
-      '<button type="button" class="btn outline sm" data-ftwcsv="1"' + (list.length ? "" : " disabled") + ">Retrieval list (CSV)</button></div>" +
+      '<button type="button" class="btn outline sm" data-ftwcsv="1"' + (list.length ? "" : " disabled") + ">Retrieval list (CSV)</button></div>" + molStrip("ft", molCount(all.filter(r => (view.show !== "mine" || r.owner === me) && (view.show !== "late" || r.overdue) && (!view.client || (r.client || "none") === view.client)).map(r => r.molecules)), view.mols) +
       (list.length ? order.map(([k, rows]) => { const l = rows.filter(r => r.overdue).length; return '<section class="ftw-g"><div class="ftw-h"><h3>' + esc(rows[0].clientName || "No client") + ' <span class="sub">' + rows.length + " waiting" + (l ? ' · <b class="ftw-late">' + l + " overdue</b>" : "") + "</span></h3>" + whoSelect(k) + "</div>" +
         '<div class="acards flat">' + rows.map(card).join("") + "</div></section>"; }).join("") : '<div class="empty">' + (all.length ? "Nothing matches. Clear the search or the filter." : "No article is waiting for its full text.") + "</div>") +
       '<p class="sub">When the text is stored, the article goes back to its screener marked “Full text arrived”. Each wait has ' + plural(view.days, "working day") + " from the day it was requested" + (isManager() ? "; change this under Clients, Timelines, or per molecule" : "") + ".</p>";
@@ -74,7 +75,7 @@ export function fulltextClient() {
   });
   document.addEventListener("change", e => {
     const t = e.target; if (!t.dataset) return;
-    if (t.id === "ftwclient") { view.client = t.value; paint(); return; }
+    if (t.id === "ftwclient") { view.client = t.value; view.mols = ""; paint(); return; }
     if (t.dataset.ftwwho !== undefined) { t.disabled = true; api("client-auto", { client:t.dataset.ftwwho, retrievalPerson:t.value }).then(() => { message("Saved."); return refresh(); }).catch(x => { t.disabled = false; message(x.message, true); paint(); }); return; }
     if (!t.dataset.ftwfile || !t.files[0]) return;
     const r = row(t.dataset.ftwfile), file = t.files[0]; if (!r || view.busy[r.id]) return;
