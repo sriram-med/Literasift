@@ -12425,7 +12425,9 @@ async function apiCore(request, env, path) {
     // Built live from the cases this person can see, so it is always current; nothing to prepare or refresh by hand.
     const list = (state.cases || []).filter(c => caseVisible(state, viewer, c) && !c.archived && (!body.portfolio || c.portfolio === body.portfolio) && (!body.client || (state.clients || []).find(x => x.id === state.watches.find(w => w.portfolio === c.portfolio && (w.molecule || "") === (c.molecule || ""))?.client)?.id === body.client));
     const rows = lineListingRows(list, state.articles, state);
-    return json({ head:LINE_HEAD, rows:rows.slice(0, 2000), total:rows.length, cases:list.length, snapshot:manager ? (state.lineListingSnapshot || null) : null, generatedAt:new Date().toISOString() });
+    // 5.0 Phase 2: paged (offset, limit up to 5000), so a listing longer than one page is never silently cut.
+    const offset = Math.max(0, Math.floor(Number(body.offset) || 0)), limit = Math.min(5000, Math.max(1, Math.floor(Number(body.limit) || 2000))), page = rows.slice(offset, offset + limit);
+    return json({ head:LINE_HEAD, rows:page, total:rows.length, offset, limit, more:offset + page.length < rows.length, cases:list.length, snapshot:manager ? (state.lineListingSnapshot || null) : null, generatedAt:new Date().toISOString() });
   }
   if (path === "/api/cases-export" && viewer) {
     const wanted = Array.isArray(body.ids) ? new Set(body.ids.map(String)) : null, list = (state.cases || []).filter(c => caseVisible(state, viewer, c) && (!wanted || wanted.has(c.id)));
@@ -16321,7 +16323,7 @@ async function loadBackups(){const box=$("bkbox");if(!box)return;
 async function loadLineListing(){
   const box=$("llbox");if(!box)return;
   try{
-    const r=await api("line-listing",{portfolio:llState.portfolio,client:llState.client}), H=r.head, ix=n=>H.indexOf(n), g=(row,n)=>{const i=ix(n);return i>=0?String(row[i]==null?"":row[i]):"";};
+    const r=await api("line-listing",{portfolio:llState.portfolio,client:llState.client});while(r.more&&r.rows.length<50000){const nx=await api("line-listing",{portfolio:llState.portfolio,client:llState.client,offset:r.rows.length,limit:5000});r.rows=r.rows.concat(nx.rows);r.more=nx.more;}const H=r.head, ix=n=>H.indexOf(n), g=(row,n)=>{const i=ix(n);return i>=0?String(row[i]==null?"":row[i]):"";};
     const rows=r.rows.map(row=>({row,case:g(row,"Case"),product:g(row,"Suspect product"),ev:g(row,"Event (verbatim)"),pt:g(row,"PT"),ser:/^(yes|serious|true)/i.test(g(row,"Serious")),lis:g(row,"Listedness"),out:g(row,"Outcome"),cz:g(row,"Causality (WHO-UMC)"),ird:g(row,"IRD"),sdue:g(row,"Stage due"),stage:g(row,"Stage"),who:g(row,"Assignee"),due:g(row,"Clock due"),clock:g(row,"Clock status"),client:g(row,"Client"),onset:g(row,"Onset"),sex:g(row,"Sex"),age:g(row,"Age"),country:g(row,"Country"),fatal:/fatal|death|died/i.test(g(row,"Outcome"))}));
     const today=istToday(), isLate=x=>x.due&&x.due<today, unl=x=>/unlisted|unexpected/i.test(x.lis);
     const F={all:["All events",()=>true],serious:["Serious",x=>x.ser],unlisted:["Unlisted",unl],fatal:["Fatal",x=>x.fatal],late:["Overdue",isLate],unassessed:["No causality",x=>!x.cz]};
