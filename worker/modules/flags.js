@@ -100,7 +100,7 @@ export const FLAGS = [
   { id:"one_lifecycle", area:"Assignments and screening (pilot)", default:true,
     label:"One definition of open work",
     description:"The queue, dashboard, planner, notifications, allocation and team load all use one rule for the step an article is in, so their counts agree. An article QC approved as a potential ICSR stays open until medical review closes it. Overdue means late for screening. Full text needed is shown as its own number: it is neither open work nor complete. Nothing stored is changed." },
-  { id:"allocation_engine", area:"Assignments and screening (pilot)", default:false,
+  { id:"allocation_engine", area:"Assignments and screening (pilot)", default:true,
     label:"Allocation engine",
     description:"New articles go to the molecule's owner if they are present; otherwise to a present screener for that client with room, preferring who screened the molecule last, then the lowest share of their limit. The limit counts all open work: screening, full-text waits, QC, medical review and cases. Articles nobody can take wait in the Unassigned pool (Allocation) and are handed out again when someone records a decision or returns from leave." },
   { id:"fulltext_wait", area:"Assignments and screening (pilot)", default:true,

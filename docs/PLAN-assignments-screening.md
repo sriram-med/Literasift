@@ -65,7 +65,7 @@ Each phase sits behind its own pilot flag, default off. Migrations are additive 
 
 ### Phase 4: allocation engine (P5–P8)
 
-**Status: built, flag `allocation_engine`, off by default.** See `ASSIGNMENTS_P4_RELEASE.md`.
+**Status: built, flag `allocation_engine`, on by default.** See `ASSIGNMENTS_P4_RELEASE.md`.
 
 - Move allocation into `worker/modules/allocation.js`. It builds one load table per batch (open items per person across screening, QC and medical review, with weights) instead of scanning per item.
 - Rules, in order:

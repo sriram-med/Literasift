@@ -1,6 +1,6 @@
 # Assignments and screening, phase 4: the allocation engine
 
-One pilot flag, `allocation_engine`, released **off** by default. Turn it on in Settings, Feature flags.
+One pilot flag, `allocation_engine`, released off, then turned **on** by default at the owner's request. Turn it off in Settings, Feature flags.
 
 ## Who gets an article when it is on
 
