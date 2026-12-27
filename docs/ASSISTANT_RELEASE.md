@@ -1,6 +1,6 @@
 # Pip, the new assignments list and the charts
 
-Two switches, both off by default, in Settings under "Assignments and screening (pilot)".
+Two switches, both on for everyone since 27 December 2026, in Settings under "Assignments and screening (pilot)".
 
 | Switch | What it adds |
 |---|---|

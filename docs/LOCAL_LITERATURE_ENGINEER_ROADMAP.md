@@ -17,14 +17,14 @@ The status columns come from reading the code and the default switches. They do 
 | 0. Baseline audit | Health check with the live version, restore rehearsal, query versions, PMID reconciliation | A dated list of gaps for one real week and client |
 | 1. Reliable retrieval | Search split below the 10,000 limit, PMID-by-PMID reconciliation, daily look-back, coverage certificate, full-text waiting list | Four-date look-back, US Eastern day end and continuous agents are built but off |
 | 2. Patient and market evidence | Drug-event pairs, lack of effect, off-label and patients read from title and abstract; tables read from open full text; MAH country lists with a tick box | Supplementary files are listed, not read. MAH scope covers countries only, not route, strength, form or dates |
-| 3. Assistant, rules only | Safety Finder is live. Pip, the new assignments list and the charts are built and off | Pip cannot filter by route, compare a trigger list or read supplements |
+| 3. Assistant, rules only | Safety Finder, Pip, the new assignments list and the charts | Pip cannot filter by route, compare a trigger list or read supplements |
 | 4. Optional local model | Not started | Everything. Needs a computer with about 16 GB of memory |
 | 5. Hybrid pilot | Not started | A paired local worker, security review and user acceptance test |
 
 ## The steps
 
-### Step 1. Pip and the new list with one team
-1. Switch on `assistant`, then `assignments_v2`.
+### Step 1. Pip and the new list in daily use
+1. `assistant` and `assignments_v2` are on for everyone.
 2. For one week, note each request Pip misread. Every one becomes a test.
 3. **Done when** managers and screeners finish a normal day without going back to the old filters, and no answer showed the opposite of the request.
 
