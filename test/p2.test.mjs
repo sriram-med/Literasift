@@ -124,7 +124,7 @@ for (const n of [5000, 25000]) {
       console.log("# bench n=" + n + " " + (who === MANAGER ? "manager" : "screener") + ": old " + Math.round(oldRaw / 1024) + " KB (" + Math.round(oldGz / 1024) + " KB gzip), new " + Math.round(newRaw / 1024) + " KB (" + Math.round(newGz / 1024) + " KB gzip): " + Math.round(saved * 100) + "% fewer bytes (" + Math.round(savedGz * 100) + "% gzip)");
       assert.ok(saved >= 0.6, "raw bytes " + Math.round(saved * 100) + "%"); assert.ok(savedGz >= 0.6, "gzip bytes " + Math.round(savedGz * 100) + "%");
       // The totals match what the old payload holds for the same viewer.
-      const open = st.body.assignments.filter(isOpenWork).length;
+      const open = st.body.assignments.filter(a => isOpenWork(a) || a.ftw).length;
       assert.equal(stats.body.total, open, "the totals match the full payload's open items");
     }
   });

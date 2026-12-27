@@ -100,7 +100,7 @@ export const FLAGS = [
   { id:"one_lifecycle", area:"Assignments and screening (pilot)", default:true,
     label:"One definition of open work",
     description:"The queue, dashboard, planner, notifications, allocation and team load all use one rule for the step an article is in, so their counts agree. An article QC approved as a potential ICSR stays open until medical review closes it. Overdue means late for screening. Full text needed is shown as its own number: it is neither open work nor complete. Nothing stored is changed." },
-  { id:"fulltext_wait", area:"Assignments and screening (pilot)", default:false,
+  { id:"fulltext_wait", area:"Assignments and screening (pilot)", default:true,
     label:"Full text needed is tracked",
     description:"An article waiting for its full text has an owner (the client's retrieval person, otherwise its screener) and a due date, counts as open work, and turns overdue. When the full text is stored, by upload or automatically, the article goes back to its screener marked \"Full text arrived\". A Full Text tab lists everything that is waiting, by client and age. Needs \"One definition of open work\" to be on." },
   { id:"mobile_work", area:"Assignments and screening (pilot)", default:true,

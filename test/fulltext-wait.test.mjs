@@ -130,3 +130,10 @@ test("switched off, or without the shared step rule: nothing is tracked or retur
     assert.equal((await upload(t, MANAGER, "55000002")).body.returned, undefined); assert.equal((await find(t, "a1")).status, "Full text needed");
   }
 });
+
+test("on by default; a manager can switch it off", async () => {
+  const s = seed(); s.settings.flags = {}; const t = await makeEnv(s);
+  assert.equal((await state(t)).assignments.filter(a => a.ftw).length, 4);
+  assert.equal((await t.call(MANAGER, "/api/feature-flags", { id:"fulltext_wait", on:false })).status, 200);
+  assert.equal((await state(t)).assignments.filter(a => a.ftw).length, 0);
+});

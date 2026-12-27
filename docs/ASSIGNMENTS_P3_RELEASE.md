@@ -1,6 +1,6 @@
 # Assignments and screening, phase 3: Full text needed becomes a tracked wait
 
-One pilot flag, `fulltext_wait`, released **off** by default. It needs `one_lifecycle` (on). Turn it on in Settings, Feature flags.
+One pilot flag, `fulltext_wait`. Released off, then turned **on** by default at the owner's request. It needs `one_lifecycle` (on). Turn it off in Settings, Feature flags.
 
 ## What changes when it is on
 
@@ -39,4 +39,4 @@ The switch itself changes no article. **Existing waits start on their original d
 
 ## Migration and rollback
 
-No data migration. New optional fields: `clients[].retrievalPerson`, `settings.timelines.fullTextDays`, `watches[].sla.fullTextDays`, `assignments[].fullTextArrived`, `assignments[].timeline.fulltext`, `disposition.textStored`. Earlier versions ignore them. Turn the flag off to return to the old behaviour, or redeploy `2023f87`. Articles already returned to screening stay there.
+No data migration. New optional fields: `clients[].retrievalPerson`, `settings.timelines.fullTextDays`, `watches[].sla.fullTextDays`, `assignments[].fullTextArrived`, `assignments[].timeline.fulltext`, `disposition.textStored`. Earlier versions ignore them. Turn the flag off to return to the old behaviour, redeploy `42c364e` (off by default), or redeploy `2023f87` (before this phase). Articles already returned to screening stay there.

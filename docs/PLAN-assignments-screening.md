@@ -56,7 +56,7 @@ Each phase sits behind its own pilot flag, default off. Migrations are additive 
 
 ### Phase 3: Full text needed becomes a tracked wait (P4)
 
-**Status: built, flag `fulltext_wait`, off by default.** See `ASSIGNMENTS_P3_RELEASE.md`.
+**Status: built, flag `fulltext_wait`, on by default.** See `ASSIGNMENTS_P3_RELEASE.md`.
 
 - `full_text_needed` has an owner (the screener, or a retrieval person set per client), a start date and a due date from the client's timelines. It counts in workload and turns overdue like any other step.
 - When full text is stored (upload, retrieval or capture), the item goes back to the screener's queue automatically as `screening`, with a "full text arrived" marker.

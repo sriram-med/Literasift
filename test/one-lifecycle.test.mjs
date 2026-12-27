@@ -1,5 +1,5 @@
 // Assignments and screening, phase 2 (flag one_lifecycle): one rule for the step an article is in, and counts that agree everywhere.
-// Synthetic data only.
+// Phase 3 (fulltext_wait) makes waiting articles open work; it is off here and has its own tests. Synthetic data only.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { MANAGER, SCREENER, QC, makeEnv } from "./helpers.mjs";
@@ -64,7 +64,7 @@ function seed(on) {
   return { clients:[{ id:"k1", name:"Antivirals" }], watches:[{ portfolio:"Antivirals", molecule:"aciclovir", query:"aciclovir", client:"k1" }], articles, assignments, schema:{ grouping:"client" },
     memberships:[{ email:QC, portfolio:"*", role:"qc" }, { email:MR, portfolio:"*", role:"medical_reviewer" }],
     profiles:[{ email:MANAGER, name:"Boss", role:"manager", active:true }, { email:SCREENER, name:"Asha", role:"reviewer", active:true }, { email:QC, name:"Quinn", role:"reviewer", active:true }, { email:MR, name:"Mira", role:"reviewer", active:true }],
-    settings:{ pullWeek:"off", flags:on === undefined ? {} : { one_lifecycle:on } } };
+    settings:{ pullWeek:"off", flags:{ fulltext_wait:false, ...(on === undefined ? {} : { one_lifecycle:on }) } } };
 }
 const api = async (t, path) => (await t.get(MANAGER, path)).json();
 
