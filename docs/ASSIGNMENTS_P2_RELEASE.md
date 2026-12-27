@@ -1,6 +1,6 @@
 # Assignments and screening, phase 2: one definition of open work, and a phone layout
 
-Two pilot flags, both **off** by default: `one_lifecycle` and `mobile_work`. One bug fix applies to everyone.
+Two pilot flags, `one_lifecycle` and `mobile_work`. Released off, then turned **on** by default at the owner's request. One bug fix applies to everyone.
 
 ## Fixed for everyone (no flag)
 
@@ -26,6 +26,7 @@ What changes when it is on:
 - "Screened" in My Queue means the screener has decided, including articles still with QC.
 - A screener's load for new allocations no longer includes articles waiting with QC.
 - Deactivating a person also hands over their returned articles, not only the undecided ones.
+- The light queue no longer lists articles waiting for full text under "open"; choose the step Full text needed to see them.
 - Routing permissions are unchanged.
 
 ## `mobile_work`: phone layout (windows up to 860px)
@@ -42,7 +43,7 @@ Measured at 390px with 18 synthetic articles: the first article starts at 552px 
 ## Tests
 
 - `test/one-lifecycle.test.mjs`: all 2,800 combinations of the stored fields give one step; the page and the server agree; page data, planner, light queue, monitoring and the 3.0 list agree on a synthetic data set; unchanged when off.
-- `test/mobile.test.mjs`: every phone style is limited to the phone layout; off by default; the decision panel fix.
+- `test/mobile.test.mjs`: every phone style is limited to the phone layout; on by default and can be switched off; the decision panel fix.
 - Real browser, touch: 320, 360 and 390px, as manager and screener, light and dark. Desktop screens compared pixel by pixel before and after: only the clock and the corrected decision panel differ.
 
 ## Limits
@@ -58,4 +59,4 @@ Measured at 390px with 18 synthetic articles: the first article starts at 552px 
 
 ## Migration and rollback
 
-No data migration; no stored field changes. Turn either flag off in Settings to return to the old behaviour, or redeploy `0a63f02`.
+No data migration; no stored field changes. Turn either flag off in Settings to return to the old behaviour, redeploy `f3511c4` (both off by default), or redeploy `0a63f02` (before this phase).

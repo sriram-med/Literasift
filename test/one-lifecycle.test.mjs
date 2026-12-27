@@ -68,8 +68,8 @@ function seed(on) {
 }
 const api = async (t, path) => (await t.get(MANAGER, path)).json();
 
-test("switched on: page data, planner, light queue, monitoring, 3.0 list and allocation agree", async () => {
-  const t = await makeEnv(seed(true)), d = await api(t, "/api/state"), today = day(0);
+test("on by default: page data, planner, light queue, monitoring and 3.0 list agree", async () => {
+  const t = await makeEnv(seed()), d = await api(t, "/api/state"), today = day(0);
   const open = d.assignments.filter(isOpenWork), scr = d.assignments.filter(needsScreening), late = d.assignments.filter(a => isLateScreening(a, today));
   assert.deepEqual([open.length, scr.length, late.length, d.assignments.filter(isWaiting).length, d.assignments.filter(isClosedWork).length], [8, 6, 5, 1, 3]);
   assert.equal(d.monitoring.overdue, 5); assert.equal(d.monitoring.unassigned, 1);
@@ -80,12 +80,13 @@ test("switched on: page data, planner, light queue, monitoring, 3.0 list and all
   assert.deepEqual(ids(plan.filter(i => i.workflow === "medical")), ["a6"], "the approved potential ICSR stays with medical review");
   const q = await api(t, "/api/p2/queue?scope=all&open=1&limit=100"); assert.deepEqual(ids(q.rows), ids(open)); assert.deepEqual(ids(q.rows.filter(r => r.overdue)), ids(late));
   assert.equal((await api(t, "/api/p2/queue-stats?scope=all&open=1")).overdue, 5); assert.equal((await api(t, "/api/p2/queue?scope=all&open=0&due=overdue&limit=100")).total, 5);
+  assert.deepEqual(ids((await api(t, "/api/p2/queue?scope=all&open=1&stage=full_text_needed&limit=100")).rows), ["a8"], "the waiting step can be listed by name");
   const v3 = await api(t, "/api/v3/reviews?limit=1");
   assert.equal(v3.counts.medical_review, 1); assert.equal(v3.counts.closed, 3); assert.equal(v3.counts.full_text_needed, 1);
 });
 
-test("switched off (the default): the old answers are unchanged", async () => {
-  const t = await makeEnv(seed()), d = await api(t, "/api/state");
+test("switched off: the old answers are unchanged", async () => {
+  const t = await makeEnv(seed(false)), d = await api(t, "/api/state");
   assert.equal(d.monitoring.overdue, d.assignments.filter(a => !["Complete", "Full text needed"].includes(a.status) && a.dueAt < day(0)).length);
   assert.equal(d.monitoring.unassigned, 1);
   assert.equal((await api(t, "/api/v3/reviews?limit=1")).counts.closed, 5);
