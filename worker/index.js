@@ -4934,12 +4934,13 @@ function pickCaseAssignee(data, rec) {
 }
 // Reporting due date from the case's country, seriousness and marketing-authorisation record (15 days serious / 90 days non-serious by default).
 function refreshDue(data, rec) { rec.dueAt = regulatoryContext(data.settings?.marketAuth || [], rec.data, rec.molecule).due || ""; }
-function makeCase(data, article, item, by, intake, assignTo = "", stage = "medical_review") {
+function makeCase(data, article, item, by, intake, assignTo = "", stage = "medical_review", one = null) {
   const at = new Date().toISOString();
   const number = allocateCaseNumber(data);
   const created = { id:crypto.randomUUID(), number, pmid:article.id, portfolio:item.portfolio, molecule:(item.molecules || [])[0] || "", status:"Draft", notes:"",
-    data:caseFromArticle(article, item, data.settings || {}), createdBy:by, createdAt:at, updatedAt:at, intake, stage, ...(stage === "screening" && assignTo ? { screener:assignTo } : {}),
-    history:[{ at, by, action:(intake === "automatic" ? "added automatically from the full text of PMID " : "created from PMID ") + article.id }] };
+    data:one?.data || caseFromArticle(article, item, data.settings || {}), createdBy:by, createdAt:at, updatedAt:at, intake, stage, ...(stage === "screening" && assignTo ? { screener:assignTo } : {}),
+    history:[{ at, by, action:(intake === "automatic" ? "added automatically from the full text of PMID " : "created from PMID ") + article.id + (one ? " for patient " + one.index + " of " + one.of + " (" + one.label + ")" : "") }] };
+  if (one) created.provenance = { idempotencyKey:syncKey(item, one.id), patientId:one.id, patientLabel:one.label, assignmentId:item.id, evidence:evidenceRef(article), extractionVersion:one.version, patients:one.total };
   created.data.case_id = created.number;
   // What screening already knew travels with the case: the IRD is the receipt date (the day the company received the report), and the DE and QC comments are kept.
   if (item.ird && !created.data.receipt_date) created.data.receipt_date = item.ird;
@@ -4949,7 +4950,8 @@ function makeCase(data, article, item, by, intake, assignTo = "", stage = "medic
   // Duplicates and follow-ups: other cases that may be the same patient or the same report, so the person sees it before typing anything.
   const molKey = String(created.molecule || "").toLowerCase(), same = (data.cases || []).filter(o => o.id !== created.id && !o.archived && (o.pmid === created.pmid || String(o.molecule || "").toLowerCase() === molKey));
   // Only cases that share the article or the molecule can be the same patient or report; the same article is always compared, the rest are the 200 most recent (keeps intake fast with thousands of cases).
-  const pool = [...same.filter(o => o.pmid === created.pmid), ...same.filter(o => o.pmid !== created.pmid).slice(-200)];
+  const otherPatient = o => o.pmid === created.pmid && created.provenance?.patientId && o.provenance?.patientId && o.provenance.patientId !== created.provenance.patientId;
+  const pool = [...same.filter(o => o.pmid === created.pmid && !otherPatient(o)), ...same.filter(o => o.pmid !== created.pmid).slice(-200)];
   created.intakeFlags = pool.map(o => { const sig = duplicateSignals(created, o, article, data.articles?.[o.pmid]); return { number:o.number, level:sig.level, score:sig.score, reasons:sig.reasons.slice(0, 3).map(r => r.text), relation:sig.relation || "" }; }).filter(x => x.level !== "none").sort((a, b) => b.score - a.score).slice(0, 3);
   if (created.intakeFlags.length) created.history.push({ at, by:"system", action:"intake: possible " + (created.intakeFlags[0].level === "probable" ? "duplicate" : "duplicate or follow-up") + " of " + created.intakeFlags.map(x => x.number).join(", ") });
   (data.cases ||= []).push(created);
@@ -4958,10 +4960,37 @@ function makeCase(data, article, item, by, intake, assignTo = "", stage = "medic
   refreshDue(data, created);
   return created;
 }
-// Adds a draft case for every article whose full text is stored and that has detected events (one case per article).
+// 5.0 (flag case_per_patient): an article that describes more than one patient gets one draft per patient, built from that patient's own sentences
+// (the same builder Synchrony uses), so the facts of different patients never end up in one case. A single-patient article keeps the whole-article draft.
+async function patientSplits(env, state, pmids) {
+  const out = new Map(); if (!flagOn(state, "case_per_patient")) return out;
+  out.checked = new Set(); let ime = null; try { ime = await loadIme(env); } catch { /* coding proposals are left empty */ }
+  for (const pmid of uniq(pmids).slice(0, 50)) {
+    const article = state.articles?.[pmid]; if (!article) continue; out.checked.add(pmid);
+    try {
+      const ex = extractionCurrent(article.extraction, article) && article.extraction.unitIndex ? article.extraction : await extractClinical(withSettings(env, state), article, state);
+      if (ex && !ex.aggregateOnly && (ex.patients || []).length >= 2 && ex.unitIndex) out.set(pmid, { ex, ime });
+    } catch { /* the article keeps the whole-article draft, with the patient count unknown */ }
+  }
+  return out;
+}
+// The articles icsrIntake would turn into drafts now (same filters), so their patients can be read before the write.
+const intakeCandidates = (state, scope) => { const have = new Set((state.cases || []).map(c => c.pmid)); return Object.values(state.articles || {}).filter(ar => ar.fullTextStatus === "Captured" && ar.fullTextKey && !have.has(ar.id) && (ar.events || []).length && state.assignments.some(a => a.pmid === ar.id && scope(a) && qcSelected(a))).map(ar => ar.id); };
+function makeCases(data, article, item, by, intake, assignTo = "", stage = "medical_review", split = null) {
+  const ex = split?.ex; if (!ex) return [makeCase(data, article, item, by, intake, assignTo, stage)];
+  const decisions = item.extractionDecisions || {};
+  const pts = ex.patients.filter(p => item.patientDecisions?.[p.id]?.action !== "exclude").map(p => ({ p, assessment:assessMinimumCriteria(ex, p, decisions) })).filter(x => x.assessment.overall === "supported");
+  if (!pts.length) {
+    const c = makeCase(data, article, item, by, intake, assignTo, stage); c.multiPatient = ex.patients.length;
+    c.history.push({ at:c.createdAt, by:"system", action:"the article describes " + ex.patients.length + " patients and none meets the minimum criteria on its own: check that this draft covers one patient" });
+    return [c];
+  }
+  return pts.map((x, i) => makeCase(data, article, item, by, intake, assignTo, stage, { data:caseFromPatient(article, x.p, ex, item, data.settings || {}, { criteria:x.assessment, decisions, ime:split.ime }), id:x.p.id, label:x.p.label || "patient " + (i + 1), index:i + 1, of:pts.length, total:ex.patients.length, version:ex.version }));
+}
+// Adds a draft case for every article whose full text is stored and that has detected events (one case per article, or one per patient: see makeCases).
 // Only articles a screener marked "potential ICSR" and QC selected (approved) become Synchrony cases. Everything else stays in the screening queues.
 const qcSelected = a => a.disposition?.value === "potential_icsr" && (a.qc?.status === "approved" || Boolean(a.routedToMedical));
-function icsrIntake(data, by, scope, limit = 1000, assignTo = "") {
+function icsrIntake(data, by, scope, limit = 1000, assignTo = "", splits = null) {
   const out = { created:[], existing:0, noEvents:0, notSelected:0 }, have = new Set((data.cases || []).map(c => c.pmid));
   for (const article of Object.values(data.articles)) {
     if (article.fullTextStatus !== "Captured" || !article.fullTextKey) continue;
@@ -4970,7 +4999,8 @@ function icsrIntake(data, by, scope, limit = 1000, assignTo = "") {
     if (have.has(article.id)) { out.existing++; continue; }
     if (!(article.events || []).length) { out.noEvents++; continue; }
     if (out.created.length >= limit) break;
-    out.created.push(makeCase(data, article, item, by, by === "system" ? "automatic" : "manual", assignTo || item.medicalReviewer || "").number);
+    if (splits && !splits.has(article.id) && splits.checked && !splits.checked.has(article.id)) { out.later = (out.later || 0) + 1; continue; }
+    for (const c of makeCases(data, article, item, by, by === "system" ? "automatic" : "manual", assignTo || item.medicalReviewer || "", undefined, splits?.get(article.id))) out.created.push(c.number);
     have.add(article.id);
   }
   return out;
@@ -7336,7 +7366,8 @@ async function collectEvidence(baseEnv, ids, opts = {}) {
     await Promise.all(Array.from({ length:Math.min(lanes, queue.length) }, async () => { while (queue.length) { const next = queue.shift(); try { await processOne(next); } catch { /* the article stays queued for the next pass */ } } })); }
   if (state.assignments.some(a => !a.reviewer)) await write(env, data => data.assignments.filter(a => !a.reviewer).forEach(a => allocate(data, a)));
   if (state.settings?.autoIcsr !== false) {
-    const intake = await write(env, data => icsrIntake(data, "system", a => syncModeFor(data, a.portfolio)!=="active", 50));
+    const splits = await patientSplits(env, state, intakeCandidates(state, a => syncModeFor(state, a.portfolio)!=="active").slice(0, 50));
+    const intake = await write(env, data => icsrIntake(data, "system", a => syncModeFor(data, a.portfolio)!=="active", 50, "", splits));
     if (intake.created.length) await audit(env, { by:"system", action:"case.intake", target:intake.created.length + " cases", detail:{ cases:intake.created.join(", "), source:"automatic, articles with stored full text" } });
   }
   const queued = articles.filter(a=>needsFullText(a) || needsScreen(a) || needsRetraction(a) || needsOa(a) || needsEntities(a) || needsLinks(a) || needsPdfText(a) || needsSmpc(a) || needsDetect(a)).length;
@@ -11305,12 +11336,31 @@ async function apiCore(request, env, path) {
     }
     const made = !state.articles[seed];
     if (made) Object.assign(base, applyDetection(base, molecule ? [molecule] : [], ime, state.settings?.imePromotions || [], ""));
+    // 5.0 (flag synchrony_import_screening): sending to Synchrony is the sender's own screening decision, so it follows the screening rules:
+    // it never overwrites another person's decision, a QC check in progress or an open dispute, and QC sampling for potential ICSRs applies,
+    // so no draft is prepared until QC approves where the client's policy asks for it.
+    const screenRules = flagOn(state, "synchrony_import_screening");
+    if (screenRules) {
+      const prior = state.assignments.find(a => a.pmid === seed && a.portfolio === portfolio), pv = prior?.disposition?.value;
+      if (prior && pv && pv !== "potential_icsr") return json({ error:"This article already has a screening decision (" + (DECISION_WORD[pv] || pv) + ") for this client. Change that decision in screening first.", disposition:pv }, 409);
+      if (prior && (prior.qc?.status === "pending" || prior.qc?.status === "returned")) return json({ error:"This article is with QC for this client. It goes to Synchrony once QC approves it.", qc:prior.qc.status }, 409);
+      if (prior && flagOn(state, "adjudication") && P1.openDispute(state.adjudications, "screening", prior.id, "validity")) return json({ error:"This screening decision is with an adjudicator. It cannot change until the dispute is decided or withdrawn." }, 409);
+    }
+    const already = state.assignments.find(a => a.pmid === seed && a.portfolio === portfolio)?.disposition?.value === "potential_icsr";
+    const qpI = qcPolicyFor(state, { clientId:clientIdFor(state, { portfolio }), screener:email }, flagOn(state, "qc_policy")), needsQcI = screenRules && !already && qpI.potentialIcsr;
     await write(env, data => {
       if (!data.articles[seed]) data.articles[seed] = base;
       let item = data.assignments.find(a => a.pmid === seed && a.portfolio === portfolio);
-      if (!item) { item = { id:crypto.randomUUID(), pmid:seed, portfolio, molecules:molecule ? [molecule] : [], reviewer:email, status:"Complete" }; data.assignments.push(item); }
+      if (!item) { item = { id:crypto.randomUUID(), pmid:seed, portfolio, molecules:molecule ? [molecule] : [], reviewer:email, status:"Complete", ird:day(), pulledBy:email }; data.assignments.push(item); }
       else if (molecule && !(item.molecules || []).includes(molecule)) (item.molecules ||= []).push(molecule);
-      item.status = "Complete"; item.reviewer ||= email; item.disposition = { ...(item.disposition || {}), value:"potential_icsr", by:email, at, note:"Sent to Synchrony" };
+      if (!screenRules) { item.status = "Complete"; item.reviewer ||= email; item.disposition = { ...(item.disposition || {}), value:"potential_icsr", by:email, at, note:"Sent to Synchrony" }; return; }
+      if (item.disposition?.value === "potential_icsr") return;
+      item.reviewer ||= email;
+      (item.history ||= []).push({ status:item.status, note:"Disposition: potential_icsr - Sent to Synchrony", by:email, at });
+      item.disposition = { value:"potential_icsr", reason:"", note:"Sent to Synchrony", by:email, at, evidence:evidenceRef(data.articles[seed]) };
+      item.status = needsQcI ? "Awaiting QC" : "Complete";
+      if (needsQcI) item.qc = { status:"pending", reviewer:pickArticleQc(data, item), requestedAt:at, rounds:0, reason:"all potential ICSRs are checked" };
+      else { item.medicalReviewer = pickMedical(data, item.portfolio, item.reviewer, (item.molecules || [])[0] || "", { de:item.reviewer }) || item.medicalReviewer || undefined; item.history.push({ status:item.status, note:"Routed to medical review" + (item.medicalReviewer ? ": " + item.medicalReviewer : " (no medical reviewer available)"), by:"routing", at }); }
     });
     const fresh = (await load(env)).state; let attached = null;
     if (hasDoc) { attached = await attachFullText(env, fresh, seed, fresh.articles[seed], body, email, docx); if (attached.error) return json({ error:attached.error }, attached.status); }
@@ -11318,7 +11368,7 @@ async function apiCore(request, env, path) {
     await audit(env, { by:email, action:"synchrony.import", target:seed, detail:{ portfolio, from:body.record ? "discover" : hasDoc ? "document" : "citation", textRead:Boolean(attached?.textRead), aiAllowed:body.aiAllowed === true } });
     let prepared = null; try { prepared = await prepareSynchrony(env); } catch { /* the scheduled run picks it up */ }
     const latest = (await load(env)).state, drafts = (latest.cases || []).filter(c => c.pmid === seed && c.portfolio === portfolio).map(c => ({ id:c.id, number:c.number }));
-    return json({ ok:true, pmid:seed, created:made, textRead:Boolean(attached?.textRead), events:attached?.events || 0, drafts, prepared:prepared ? { processed:prepared.processed, created:prepared.created } : null, mode:syncModeFor(latest, portfolio) });
+    return json({ ok:true, pmid:seed, created:made, textRead:Boolean(attached?.textRead), events:attached?.events || 0, drafts, qc:needsQcI ? "pending" : null, prepared:prepared ? { processed:prepared.processed, created:prepared.created } : null, mode:syncModeFor(latest, portfolio) });
   }
   if (path === "/api/fulltext-upload" && viewer) {
     // For articles behind a paywall: the user supplies the full text from their own licensed access (library, publisher site, author), as a PDF, an XML file, or pasted text.
@@ -11673,7 +11723,8 @@ async function apiCore(request, env, path) {
     if (path === "/api/intake-list") return json({ items:cand.slice(0, 300).map(a => ({ id:a.id, pmid:a.pmid, title:state.articles?.[a.pmid]?.title || "", client:cname(a), molecule:(a.molecules || [])[0] || "", ird:a.ird || "", by:a.disposition?.by || a.reviewer || "", deNote:a.disposition?.note || "", qc:a.qc ? a.qc.status : "none", fullText:Boolean(state.articles?.[a.pmid]?.fullTextKey) })).sort((x, y) => String(y.ird).localeCompare(String(x.ird))), total:cand.length });
     const ids = new Set((Array.isArray(body.ids) ? body.ids : []).map(String)), pick = cand.filter(a => ids.has(a.id)).slice(0, 50);
     if (!pick.length) return json({ error:"Choose at least one potential ICSR without a draft case." }, 400);
-    const made = await write(env, data => pick.map(a => { const art = data.articles[a.pmid], item = data.assignments.find(x => x.id === a.id); return art && item ? makeCase(data, art, item, email, "manual", isMgr ? "" : email) : null; }).filter(Boolean));
+    const splits = await patientSplits(env, state, pick.map(a => a.pmid));
+    const made = await write(env, data => pick.flatMap(a => { const art = data.articles[a.pmid], item = data.assignments.find(x => x.id === a.id); return art && item ? makeCases(data, art, item, email, "manual", isMgr ? "" : email, undefined, splits.get(a.pmid)) : []; }));
     await audit(env, { by:email, action:"case.intake_batch", target:made.length + " cases", detail:{ numbers:made.map(c => c.number), flagged:made.filter(c => (c.intakeFlags || []).length).map(c => c.number) } });
     return json({ ok:true, created:made.map(c => ({ id:c.id, number:c.number, pmid:c.pmid, flags:(c.intakeFlags || []).length })), skipped:pick.length - made.length });
   }
@@ -12041,7 +12092,8 @@ async function apiCore(request, env, path) {
         if (decision === "approve" && a.disposition?.value === "potential_icsr") { a.medicalReviewer = pickMedical(data, a.portfolio, a.reviewer, (a.molecules || [])[0] || "", { qc:email, de:a.reviewer }) || a.medicalReviewer || undefined; a.history.push({ status:a.status, note:"Routed to medical review" + (a.medicalReviewer ? ": " + a.medicalReviewer : " (no medical reviewer available)"), by:"routing", at }); } });
       await audit(env, { by:email, action:"review.qc", entityType:"Assignment", entityId:"PMID " + item.pmid, detail:{ portfolio:item.portfolio, decision, note, screener:item.reviewer } });
       if (decision === "approve" && state.settings?.autoIcsr !== false) {
-        const made = await write(env, data => icsrIntake(data, "system", a => syncModeFor(data, a.portfolio)!=="active" && a.id === item.id, 1));
+        const splits = await patientSplits(env, state, [item.pmid]);
+        const made = await write(env, data => icsrIntake(data, "system", a => syncModeFor(data, a.portfolio)!=="active" && a.id === item.id, 1, "", splits));
         if (made.created.length) await audit(env, { by:"system", action:"case.intake", target:made.created.join(", "), detail:{ source:"QC selected PMID " + item.pmid + " (full text stored)" } });
       }
       return json({ ok:true });
@@ -12314,7 +12366,8 @@ async function apiCore(request, env, path) {
     return json({ ok:true, approval });
   }
   if (path === "/api/icsr-intake" && viewer) {
-    const result = await write(env, data => icsrIntake(data, email, a => mayAccess(data, viewer, a), 1000, manager ? "" : email));
+    const splits = await patientSplits(env, state, intakeCandidates(state, a => mayAccess(state, viewer, a)).slice(0, 50));
+    const result = await write(env, data => icsrIntake(data, email, a => mayAccess(data, viewer, a), 1000, manager ? "" : email, splits));
     if (result.created.length) await audit(env, { by:email, action:"case.intake", target:result.created.length + " cases", detail:{ cases:result.created.slice(0, 50).join(", "), source:"articles with stored full text" } });
     return json(result);
   }
@@ -12653,9 +12706,10 @@ async function apiCore(request, env, path) {
     if (path === "/api/case-create") {
       const item = state.assignments.find(a => a.pmid === String(body.pmid) && mayAccess(state, viewer, a)), article = item && state.articles[item.pmid];
       if (!article) return json({ error:"Article not found in your queue." }, 404);
-      const record = await write(env, data => makeCase(data, article, item, email, "manual", manager ? "" : email));
-      await audit(env, { by:email, action:"case.create", target:record.number, detail:"from PMID " + record.pmid });
-      return json({ case:record, assessment:withRegulatory(await assessCase(cfg, record.data), state, record) });
+      const splits = await patientSplits(env, state, [item.pmid]);
+      const records = await write(env, data => makeCases(data, article, item, email, "manual", manager ? "" : email, undefined, splits.get(item.pmid))), record = records[0];
+      await audit(env, { by:email, action:"case.create", target:records.map(r => r.number).join(", "), detail:"from PMID " + record.pmid + (records.length > 1 ? " (one draft per patient: " + records.length + ")" : "") });
+      return json({ case:record, cases:records.map(r => ({ id:r.id, number:r.number, patient:r.provenance?.patientLabel || "" })), assessment:withRegulatory(await assessCase(cfg, record.data), state, record) });
     }
     const current = find(String(body.id || ""));
     if (!current) return json({ error:"Case not found." }, 404);
@@ -17609,7 +17663,7 @@ function openImport(pre){
     try{
       if(file){if(file.size>20000000)throw new Error("That file is larger than 20 MB.");if(/\.(txt|md)$/i.test(file.name)||file.type==="text/plain")body.text=await file.text();else{const buf=new Uint8Array(await file.arrayBuffer());let bin="";for(let i=0;i<buf.length;i+=8192)bin+=String.fromCharCode.apply(null,buf.subarray(i,i+8192));body.base64=btoa(bin);}}
       const r=await api("synchrony-import",body);d.close();d.remove();await refresh();
-      message(r.drafts.length?r.drafts.length+" draft"+(r.drafts.length===1?"":"s")+" prepared"+(r.events?" · "+r.events+" event"+(r.events===1?"":"s")+" found":""):r.mode==="shadow"?"Added. Synchrony is in Shadow mode here, so no draft was created.":"Added. No draft yet: see the review exceptions on the article.");
+      message(r.qc==="pending"?"Added as your potential ICSR decision. This client checks every potential ICSR in QC, so the draft is prepared after QC approves it.":r.drafts.length?r.drafts.length+" draft"+(r.drafts.length===1?"":"s")+" prepared"+(r.events?" · "+r.events+" event"+(r.events===1?"":"s")+" found":""):r.mode==="shadow"?"Added. Synchrony is in Shadow mode here, so no draft was created.":"Added. No draft yet: see the review exceptions on the article.");
       tab="Synchrony";render();
     }catch(err){$("imperr").textContent=err.message;$("impgo").disabled=false;}
   };
@@ -19224,7 +19278,7 @@ document.addEventListener("click",event=>{
   }
   if(target.dataset.newcase){
     target.disabled=true;
-    api("case-create",{pmid:target.dataset.newcase}).then(async r=>{await refresh();if($("dialog").open)$("dialog").close();openCaseData(r.case,r.assessment);message("Case "+r.case.number+" created. Review the proposed values.");}).catch(e=>message(e.message,true)).finally(()=>{target.disabled=false;});return;
+    api("case-create",{pmid:target.dataset.newcase}).then(async r=>{await refresh();if($("dialog").open)$("dialog").close();openCaseData(r.case,r.assessment);message((r.cases&&r.cases.length>1)?"The article describes more than one patient, so "+r.cases.length+" draft cases were made, one per patient: "+r.cases.map(c=>c.number).join(", ")+". Review the proposed values.":"Case "+r.case.number+" created. Review the proposed values.");}).catch(e=>message(e.message,true)).finally(()=>{target.disabled=false;});return;
   }
   if(target.dataset.caseact){
     const act=target.dataset.caseact;
