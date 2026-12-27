@@ -21,17 +21,19 @@ Production branch `claude/vigilant-planck-42pjio` deploys on every push. 5.0 wor
 
 | Item | State | Evidence |
 |---|---|---|
-| Run status never "Imported" for partial or failed coverage; Last pulled only from reconciled runs | planned | |
-| Look-back sweep and schedule slots never advance after incomplete retrieval | planned | |
-| Persisted leases for every host loop | planned | |
-| Scheduled window records the exact query text sent and its version | planned | |
-| Run ledger fields (existing, new, persisted, failed metadata, duplicates, duration) | planned | |
-| No silent truncation in side paths | planned | |
-| One alert reconciliation route for EML, TXT, CSV, pasted lists, with "not yet resolved" | planned | |
-| Background Tasks: all services, heartbeats, queue sizes, durations, dead letters, agents | planned | |
-| Configurable surveillance cadence | planned | |
-| Client isolation in state, dashboard, planner, labels, search | planned | |
-| Allocation paths refuse people without a role for the client | planned | |
-| Guard against hard deletion of signed or issued records | planned | |
-| Discover → Synchrony enters screening | planned | |
-| Multi-patient article never becomes one mixed case | planned | |
+| Run status never "Imported" for partial or failed coverage; Last pulled only from reconciled runs | built | 35172dc: `runCompleted`, `runOutcome`, badges, `lastRunAt` from complete runs; tests: test/v5-phase1.test.mjs |
+| Look-back sweep and schedule slots never advance after incomplete retrieval | built | 35172dc: sweep stamped only when nothing remains and nothing failed; tests: test/v5-phase1.test.mjs |
+| Persisted leases for every host loop | built | 478b592: worker/modules/leases.js, `leaseFor`, host loops in server/index.mjs; `LEASES=off` turns it off; tests: test/v5-leases.test.mjs |
+| Scheduled window records the exact query text sent and its version | built | 35172dc: `queryDerivation`, `versionQuery` on windows; tests: test/v5-phase1.test.mjs |
+| Run ledger fields (existing, new, persisted, failed metadata, duplicates, duration) | built | 35172dc: `run.ledger`; tests: test/v5-phase1.test.mjs |
+| No silent truncation in side paths | built | 387f6bf: missed-check and client alert check use `findAllIds`; PMC search reports what it checked; batch readiness and planner page and report totals; tests: test/v5-reconcile.test.mjs, test/v5-phase1.test.mjs |
+| One alert reconciliation route for EML, TXT, CSV, pasted lists, with "not yet resolved" | built | 387f6bf: /api/se/reconcile takes the alert file, exact-match claim only when query and basis match; tests: test/v5-reconcile.test.mjs |
+| Background Tasks: all services, heartbeats, queue sizes, durations, dead letters, agents | built | 6cbeeaa: `monitoringCentre`, 13 services; tests: test/v5-phase1.test.mjs |
+| Configurable surveillance cadence | built | 6cbeeaa: /api/surveillance-cadence (5 to 1440 minutes, managers, audited); tests: test/v5-phase1.test.mjs |
+| Client isolation in state, dashboard, planner, labels, search | built | 6cbeeaa: `visibleClientIds`; managers see every client (SK, Dec 27); tests: test/v5-isolation.test.mjs |
+| Allocation paths refuse people without a role for the client | built | 6cbeeaa: `mayWorkOn`, flag `allocation_client_check`; tests: test/v5-isolation.test.mjs |
+| Guard against hard deletion of signed or issued records | built | 683e938: flag `protect_signed_records`; tests: test/v5-protect.test.mjs |
+| Discover → Synchrony enters screening | built | c3a83e0: recorded as the sender's decision under screening rules (no overwrite, QC policy applies), flag `synchrony_import_screening`; tests: test/v5-sync-intake.test.mjs |
+| Multi-patient article never becomes one mixed case | built | c3a83e0: `makeCases` uses the per-patient builder in every intake path, flag `case_per_patient`; tests: test/v5-per-patient.test.mjs |
+
+Phase 1 check at c3a83e0: npm test 703 tests, 699 pass, 0 fail, 4 skipped; npm run build and npm run validate pass. Not yet checked signed in or in a browser on literasift.tech.
