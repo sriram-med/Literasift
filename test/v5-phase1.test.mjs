@@ -106,3 +106,25 @@ test("the monitoring centre renders every service row, the stopped-retrying list
   assert.match(out, /data-tab="Batches"/); assert.doesNotMatch(out, /data-tab="Audit"/, "no button to a tab the person does not have");
   assert.doesNotMatch(out, /<b>answer<\/b>/, "failure text is escaped");
 });
+
+test("the weekly missed-article check finds every PMID (not the first 2,000), keeps the full count when its list is cut, and reports failures", async () => {
+  const t = await setup();
+  const now = new Date(Date.now() + 5.5 * 3600000), dow = (now.getUTCDay() + 6) % 7, mon = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - dow - 7)).toISOString().slice(0, 10);
+  const recs = Array.from({ length:2300 }, (_, i) => ({ pmid:String(3000000 + i), date:mon }));
+  const ncbi = fakeNcbi(recs);
+  const r = await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/missed-check", {}));
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const st = await t.state(), alert = st.missedAlerts[0];
+  assert.equal(alert.count, 2300, "every PMID of the week is counted"); assert.equal(alert.pmids.length, 500); assert.equal(alert.truncated, true);
+  assert.equal(st.missedCheck.found, 2300); assert.equal(st.missedCheck.failed, 0);
+});
+
+test("batch readiness is paged with its total and filterable to runs that are not complete; the planner says when it shows only part", async () => {
+  const runs = Array.from({ length:55 }, (_, i) => ({ id:"r" + i, portfolio:"Antivirals", molecule:"aciclovir", from:"2026-11-01", to:"2026-11-07", time:"2026-11-08T00:00:00Z", status:"Imported", coverage:i % 5 ? "reconciled" : "partial", complete:Boolean(i % 5), ids:[], windows:[{ from:"2026-11-01", to:"2026-11-07", state:i % 5 ? "reconciled" : "partial" }] }));
+  const t = await setup(W1, {}, { runs });
+  const a = await t.call(MANAGER, "/api/batch-readiness", {});
+  assert.equal(a.body.total, 55); assert.equal(a.body.batches.length, 40);
+  const b = await t.call(MANAGER, "/api/batch-readiness", { offset:40, limit:40 }); assert.equal(b.body.batches.length, 15);
+  const c = await t.call(MANAGER, "/api/batch-readiness", { coverage:"open" }); assert.equal(c.body.total, 11);
+  const p = await t.call(MANAGER, "/api/planner", {}); assert.equal(typeof p.body.total, "number"); assert.equal(p.body.truncated, p.body.total > 600);
+});

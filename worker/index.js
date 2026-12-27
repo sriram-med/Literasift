@@ -5,7 +5,7 @@ import { articleClinical, caseClinical, combinationParts, routesIn, ttoBucket, T
 import { insightsOf } from "./modules/insights.js";
 import { uidPartition, discover, discoverStrategy, setDiff, lastCompleteSourceDay, ESEARCH_MAX } from "./modules/search-engine.js";
 import { inspectTranslation, branchDiagnostics, regressionCheck, validateQuery } from "./modules/query-compiler.js";
-import { OVERLAP_DEFAULTS, overlapDays, manifestOf, gzipJson, heatmap, gapIntervals, freshness, portfolioCoverage, classifyExternal, reconcileSummary, parseExternalList, dailyReport, DISCREPANCY } from "./modules/surveillance.js";
+import { OVERLAP_DEFAULTS, overlapDays, manifestOf, gzipJson, heatmap, gapIntervals, freshness, portfolioCoverage, classifyExternal, reconcileSummary, parseExternalList, dailyReport, DISCREPANCY, SPEC_CLASS } from "./modules/surveillance.js";
 import { controller as ncbiController, buildRequest as buildNcbiRequest, parseRetryAfter, NcbiError, backoffMs as ncbiBackoff } from "./modules/ncbi-controller.js";
 import { labelIndicationCheck, bestStatus, IND_STATUS } from "./modules/indication.js";
 import { citationRow, citationSearchFields, citationMatches, citationFacets, citationTable, CITATION_PREFIXES } from "./modules/citation-fields.js";
@@ -1131,24 +1131,28 @@ function seCoverageRows(state, { client = "", days = 30 } = {}) {
 async function seExternalReconcile(env, state, cfg, { ids, watches, from, to }) {
   const out = [], ledger = new Map();
   for (const r of state.runs || []) for (const id of r.discovered || r.ids || []) (ledger.get(String(id)) || ledger.set(String(id), new Set()).get(String(id))).add(r.portfolio + "|" + (r.molecule || ""));
-  const inPubmed = await seMembership(cfg, ids, "");
+  // 5.0: a check that PubMed did not answer leaves the PMIDs it covers "not yet resolved" instead of failing the whole list or guessing a class.
+  let inPubmed = null, failedChecks = 0; try { inPubmed = await seMembership(cfg, ids, ""); } catch { failedChecks++; }
   const per = [];
-  for (const w of watches) {
-    const spec = searchSpec(state, w, {}), own = queryFieldFor(state, w), present = ids.filter(id => inPubmed.has(id));
-    const inQuery = await seMembership(cfg, present, spec.query), named = await seMembership(cfg, present, '"' + String(w.molecule).replaceAll('"', "") + '"[all fields]');
-    const dates = {};
-    for (const f of ["crdt", "edat", "pdat", "mhda"]) { const tag = DATE_FIELDS[f].tag, hits = [...inQuery]; dates[f] = hits.length ? await seMembership(cfg, hits, from.replaceAll("-", "/") + "[" + tag + "]:" + to.replaceAll("-", "/") + "[" + tag + "]") : new Set(); }
-    per.push({ w, own:own === "any" ? ["crdt", "pdat"] : [own], inQuery, named, dates });
+  if (inPubmed) for (const w of watches) {
+    try {
+      const spec = searchSpec(state, w, {}), own = queryFieldFor(state, w), present = ids.filter(id => inPubmed.has(id));
+      const inQuery = await seMembership(cfg, present, spec.query), named = await seMembership(cfg, present, '"' + String(w.molecule).replaceAll('"', "") + '"[all fields]');
+      const dates = {};
+      for (const f of ["crdt", "edat", "pdat", "mhda"]) { const tag = DATE_FIELDS[f].tag, hits = [...inQuery]; dates[f] = hits.length ? await seMembership(cfg, hits, from.replaceAll("-", "/") + "[" + tag + "]:" + to.replaceAll("-", "/") + "[" + tag + "]") : new Set(); }
+      per.push({ w, own:own === "any" ? ["crdt", "pdat"] : [own], inQuery, named, dates });
+    } catch { failedChecks++; per.push({ w, failed:true }); }
   }
   for (const id of ids) {
-    const art = state.articles[id], hits = per.filter(p => p.inQuery.has(id)), best = hits[0] || per.find(p => p.named.has(id)) || per[0];
+    const ok = per.filter(p => !p.failed), art = state.articles[id], hits = ok.filter(p => p.inQuery.has(id)), best = hits[0] || ok.find(p => p.named.has(id)) || ok[0];
+    if (!inPubmed || (!hits.length && per.some(p => p.failed))) { const w0 = best?.w || watches[0]; out.push({ pmid:id, client:(state.clients || []).find(x => x.id === w0?.client)?.name || "", portfolio:w0?.portfolio || "", molecule:w0?.molecule || "", class:"not yet resolved", label:"Not yet resolved", detail:"A PubMed check did not answer; run the reconciliation again", dateFields:[], discoveredBy:[...(ledger.get(id) || [])].map(k => k.split("|")[1]).filter(Boolean) }); continue; }
     const w = best?.w, links = state.assignments.filter(a => a.pmid === id), mine = w ? links.filter(a => samePf(w, a.portfolio) && (a.molecules || []).includes(w.molecule)) : [];
     const ev = { inPubmed:inPubmed.has(id), inQuery:hits.length > 0, moleculeElsewhere:!hits.length && links.some(a => !w || !(a.molecules || []).includes(w.molecule)),
-      inScope:per.some(p => p.inQuery.has(id) || p.named.has(id)), scopeNote:"No molecule of this list is named anywhere in the record",
+      inScope:ok.some(p => p.inQuery.has(id) || p.named.has(id)), scopeNote:"No molecule of this list is named anywhere in the record", storedBefore:art?.firstSeenAt && String(art.firstSeenAt).slice(0, 10) < from ? String(art.firstSeenAt).slice(0, 10) : "",
       dateFields:best ? Object.fromEntries(Object.entries(best.dates).map(([f, set]) => [f, set.has(id)])) : {}, strategyFields:best?.own || [],
       stored:Boolean(art), metadata:Boolean(art?.title), linked:mine.length > 0, assignment:mine.length > 0, duplicateOf:art?.duplicateOf || "" };
     const c = classifyExternal(ev);
-    out.push({ pmid:id, client:(state.clients || []).find(x => x.id === w?.client)?.name || "", portfolio:w?.portfolio || "", molecule:w?.molecule || "", class:c.class, detail:c.detail,
+    out.push({ pmid:id, client:(state.clients || []).find(x => x.id === w?.client)?.name || "", portfolio:w?.portfolio || "", molecule:w?.molecule || "", class:c.class, label:SPEC_CLASS[c.class] || c.class, detail:c.detail,
       dateFields:Object.entries(ev.dateFields).filter(([, v]) => v).map(([k]) => k), discoveredBy:[...(ledger.get(id) || [])].map(k => k.split("|")[1]).filter(Boolean) });
   }
   return out;
@@ -1197,7 +1201,10 @@ async function seApi(env, state, cfg, op, body, email) {
     // The list is evidence to review, not the reference standard; only "missing article" rows are imported, and only when a manager asks.
     let ids = [];
     if (body.base64) { try { const sheets = await readXlsx(Uint8Array.from(atob(String(body.base64)), c => c.charCodeAt(0)).buffer); ids = parseExternalList((sheets[0]?.rows || []).map(r => r.map(c => String(c ?? "").includes(",") ? '"' + String(c).replaceAll('"', '""') + '"' : String(c ?? "")).join(",")).join("\n")); } catch (error) { return json({ error:"Could not read that workbook: " + error.message }, 400); } }
-    else ids = parseExternalList(body.text);
+    // 5.0: one route for every kind of external list: a PubMed alert e-mail (.eml), a TXT or CSV export, a pasted list, or a workbook.
+    let alert = null;
+    if (!body.base64 && typeof body.eml === "string" && body.eml.trim()) { alert = readAlertEmail(body.eml); ids = alert.pmids.map(String); }
+    else if (!body.base64) ids = parseExternalList(body.text);
     if (!ids.length) return json({ error:"No PMIDs found in that list." }, 400);
     if (ids.length > 5000) return json({ error:"The list has " + ids.length + " PMIDs; reconcile at most 5,000 at a time." }, 400);
     const client = String(body.client || ""), only = String(body.molecule || "");
@@ -1214,7 +1221,17 @@ async function seApi(env, state, cfg, op, body, email) {
     await audit(env, { by:email, action:"se.reconcile", target:(client || "all clients") + " " + from + " to " + to, detail:{ pmids:ids.length, byClass:summary.byClass, recovered } });
     if (body.export === "csv") return new Response("﻿" + [["PMID", "Client", "Molecule", "Class", "Detail", "In dates by", "Found by"], ...rows.map(r => [r.pmid, r.client, r.molecule, r.class, r.detail, r.dateFields.join(" "), r.discoveredBy.join("; ")])].map(r => r.map(csvCell).join(",")).join("\r\n") + "\r\n",
       { headers:{ "Content-Type":"text/csv; charset=utf-8", "Content-Disposition":'attachment; filename="external-reconciliation-' + day() + '.csv"' } });
-    return json({ from, to, classes:DISCREPANCY, summary, rows, recovered,
+    // 5.0: an exact match with the client's alert is claimed only when its query, its date basis and its whole PMID list are known and every PMID
+    // is matched or was already held. Otherwise the answer says which of the three could not be established.
+    const norm = q => String(q || "").replace(/\s+/g, " ").trim(), approved = watches.flatMap(w => [searchSpec(state, w, {}).query, w.query, queryAt(w, to).query]).map(norm), bases = uniq(watches.flatMap(w => [queryFieldFor(state, w), fieldFor(state, w)])), alertQuery = String(body.alertQuery || alert?.search || "").trim(), alertBasis = String(body.alertBasis || "").trim();
+    const unknown = [];
+    if (!alertQuery) unknown.push("the alert's own query"); else if (!approved.includes(norm(alertQuery))) unknown.push("the alert's query is not the approved query");
+    if (!alertBasis) unknown.push("the alert's date basis"); else if (!bases.includes(alertBasis)) unknown.push("the alert's date basis is not the client's");
+    const alertTotal = alert ? (alert.total ?? alert.listed ?? null) : null;
+    if (alert && (alertTotal == null || alertTotal > ids.length)) unknown.push(alertTotal == null ? "the whole PMID list (the e-mail does not say how many citations it has)" : "the whole PMID list (the e-mail links " + ids.length + " of " + alertTotal + ")");
+    const allMatched = rows.every(r => r.class === "matched" || r.class === "previously stored PMID");
+    const exactMatch = { claimed:!unknown.length && allMatched, allPmidsHeld:allMatched, unknown, clientBasis:bases, note:unknown.length ? "Not an exact match with the alert: " + unknown.join("; ") + "." : allMatched ? "Every PMID of the alert is held, and the alert's query, basis and list are the client's." : "Some PMIDs of the alert are not held; see the classes." };
+    return json({ from, to, classes:DISCREPANCY, specClasses:SPEC_CLASS, summary, rows, recovered, exactMatch, ...(alert ? { alert:{ search:alert.search, total:alertTotal, linked:ids.length, window:alert.window, sent:alert.sent || "" } } : {}),
       note:"The external list is compared as evidence. A row outside the client's scope or missing from PubMed is a finding to review, not an import." });
   }
   return json({ error:"Unknown search engine tool." }, 404);
@@ -4586,7 +4603,7 @@ async function pmcSearch(env, names, from, to, field, cap = 400) {
   const found = await withRetry(env, () => pubmed(env, "esearch", { db:"pmc", term, retmode:"json", retmax:String(cap), datetype:dt, mindate:from.replace(/-/g, "/"), maxdate:to.replace(/-/g, "/") }), { tries:5 });
   const ids = found?.esearchresult?.idlist || [], pmids = [];
   for (let i = 0; i < ids.length; i += 100) { const sum = await withRetry(env, () => pubmed(env, "esummary", { db:"pmc", id:ids.slice(i, i + 100).join(","), retmode:"json" }), { tries:5 }); for (const id of ids.slice(i, i + 100)) { const v = (sum?.result?.[id]?.articleids || []).find(a => a.idtype === "pmid")?.value; if (v && /^\d+$/.test(v)) pmids.push(v); } }
-  return { count:Number(found?.esearchresult?.count || ids.length), pmids:[...new Set(pmids)] };
+  return { count:Number(found?.esearchresult?.count || ids.length), checked:ids.length, pmids:[...new Set(pmids)] };
 }
 const DISCOVER_SOURCES = ["pmc", "pubmed", "europepmc", "openalex", "crossref", "doaj", "core", "springer", "adis", "embase", "adisinsight", "clinicaltrials", "mhra", "fdarecall"];
 // Adis (Springer Nature) drug and safety journals, searched through the Springer Nature Meta API. Reactions Weekly carries the adverse-reaction case reports.
@@ -6659,20 +6676,23 @@ async function emailNotifications(env) {
   return sent;
 }
 async function missedCheck(env, opts = {}) {
-  const st = (await load(env)).state, cfg = withSettings(env, st), wk = weekRange(-1), found = [];
+  const st = (await load(env)).state, cfg = withSettings(env, st), wk = weekRange(-1), found = [], errors = [];
   const watches = st.watches.filter(w => w.molecule && w.client && w.auto !== false && (st.clients || []).some(c => c.id === w.client && c.autoPull !== false) && (!opts.client || w.client === opts.client));
-  for (const w of watches.slice(0, opts.limit || 300)) {
+  const limit = opts.limit || 300, checked = watches.slice(0, limit);
+  for (const w of checked) {
     // Each client is checked the way it counts: by date added (alert clients) or by publication date. Checking a publication-date client by date
     // added would list articles that are outside its scope, not missed.
     const basis = alertsClient((st.clients || []).find(c => c.id === w.client), st) ? "crdt" : "pdat";
-    try { const term = searchTerm(searchSpec(st, w, {}).query, wk.from, wk.to, basis), { esearchresult: r } = await withRetry(cfg, () => pubmed(cfg, "esearch", { term, retmode:"json", retmax:"2000" }));
-      const held = new Set(st.assignments.filter(a => samePf(w, a.portfolio) && (a.molecules || []).includes(w.molecule)).map(a => a.pmid)), ids = uniq((r?.idlist || []).map(String)).filter(id => !held.has(id));
-      if (ids.length) found.push({ id:crypto.randomUUID(), client:w.client, watch:encodeURIComponent(w.portfolio) + "|" + encodeURIComponent(w.molecule), molecule:w.molecule, from:wk.from, to:wk.to, basis, pmids:ids.slice(0, 500), at:new Date().toISOString() }); }
-    catch { /* one molecule failing does not stop the check; it is tried again tomorrow */ }
+    // 5.0: every PMID of the week, split by date and PMID range (never cut at 2,000), and the full count is kept even where the stored list is cut at 500.
+    try { const got = await findAllIds(cfg, searchSpec(st, w, {}).query, basis, wk.from, wk.to);
+      const held = new Set(st.assignments.filter(a => samePf(w, a.portfolio) && (a.molecules || []).includes(w.molecule)).map(a => a.pmid)), ids = uniq(got.ids.map(String)).filter(id => !held.has(id));
+      if (got.unresolved.length) errors.push({ molecule:w.molecule, client:w.client, error:got.unresolved.length + " part(s) of the search could not be verified" });
+      if (ids.length) found.push({ id:crypto.randomUUID(), client:w.client, watch:encodeURIComponent(w.portfolio) + "|" + encodeURIComponent(w.molecule), molecule:w.molecule, from:wk.from, to:wk.to, basis, pmids:ids.slice(0, 500), count:ids.length, truncated:ids.length > 500, incomplete:got.unresolved.length > 0, at:new Date().toISOString() }); }
+    catch (error) { errors.push({ molecule:w.molecule, client:w.client, error:String(error.message || error).slice(0, 160) }); /* tried again tomorrow, and reported meanwhile */ }
   }
   await write(env, data => { const keep = (data.missedAlerts || []).filter(x => !(x.from === wk.from && watches.some(w => w.client === x.client && encodeURIComponent(w.portfolio) + "|" + encodeURIComponent(w.molecule) === x.watch)));
-    data.missedAlerts = [...found, ...keep].slice(0, 500); data.missedCheck = { day:day(), at:new Date().toISOString(), from:wk.from, to:wk.to, molecules:watches.length, found:found.reduce((n, x) => n + x.pmids.length, 0) }; });
-  return { from:wk.from, to:wk.to, molecules:watches.length, alerts:found.length, articles:found.reduce((n, x) => n + x.pmids.length, 0) };
+    data.missedAlerts = [...found, ...keep].slice(0, 500); data.missedCheck = { day:day(), at:new Date().toISOString(), from:wk.from, to:wk.to, molecules:watches.length, checked:checked.length, notChecked:Math.max(0, watches.length - checked.length), found:found.reduce((n, x) => n + (x.count ?? x.pmids.length), 0), errors:errors.slice(0, 50), failed:errors.length }; });
+  return { from:wk.from, to:wk.to, molecules:watches.length, checked:checked.length, alerts:found.length, articles:found.reduce((n, x) => n + (x.count ?? x.pmids.length), 0), failed:errors.length };
 }
 // ---- PubMed alert emails (.eml) ----
 // Reads a My NCBI "What's new" email: the saved search, the day it was sent, and the PMIDs it lists. Handles quoted-printable and base64 parts.
@@ -8969,7 +8989,8 @@ async function apiCore(request, env, path) {
   if (path === "/api/planner" && viewer) {
     // The calendar and "do next" list: the viewer's own work, or anyone's for a manager.
     const mgr = viewer.role === "manager", who = mgr ? String(body.person ?? email) : email, all = workItems(state, viewer), items = all.filter(i => (!who || who === "*" || i.owner === who) && (!body.workflow || i.workflow === body.workflow) && (!body.client || i.client === body.client || (body.client === "none" && !i.client)));
-    return json({ items:items.slice(0, 600), timelines:timelines(state), people:mgr ? state.profiles.filter(p => p.active).map(p => ({ email:p.email, name:p.name || p.email, role:p.role })) : [], clients:clientsFor(state, viewer).map(c => ({ id:c.id, name:c.name })), today:day(), manager:mgr });
+    // 5.0: the total is sent with the first 600, so the calendar says when it is not showing everything.
+    return json({ items:items.slice(0, 600), total:items.length, truncated:items.length > 600, timelines:timelines(state), people:mgr ? state.profiles.filter(p => p.active).map(p => ({ email:p.email, name:p.name || p.email, role:p.role })) : [], clients:clientsFor(state, viewer).map(c => ({ id:c.id, name:c.name })), today:day(), manager:mgr });
   }
   if (path === "/api/molecule-add" && viewer) {
     // Adds one or several molecules to a client: each becomes a watch with a query built from its names, pulled automatically from then on.
@@ -11068,17 +11089,18 @@ async function apiCore(request, env, path) {
         // did not find (an article whose publication date lies elsewhere) is pulled too and reported apart, so nothing an alert email lists is left out.
         let alertExtra = null;
         if (!allDates && basis === "pdat" && body.alertCheck !== false) {
-          try { const { esearchresult: ar } = await withRetry(cfg, () => pubmed(cfg, "esearch", { term:searchTerm(query, body.from, body.to, "crdt"), retmode:"json", retmax:"2000" }));
+          // 5.0: every PMID of the dates (split, never cut at 2,000); 500 are imported now and the rest are counted as waiting, not as "already held".
+          try { const got0 = await findAllIds(cfg, query, "crdt", body.from, body.to);
             const cur = (await load(env)).state, have = new Set([...(run.ids || []), ...cur.assignments.filter(a => samePf(w, a.portfolio) && (a.molecules || []).includes(w.molecule) && cur.articles[a.pmid]).map(a => a.pmid)]);
-            const extra = uniq((ar?.idlist || []).map(String)).filter(id => /^\d+$/.test(id) && !(run.ids || []).includes(id));
-            const fresh = extra.filter(id => !have.has(id)).slice(0, 500); let added = 0;
+            const extra = uniq(got0.ids.map(String)).filter(id => /^\d+$/.test(id) && !(run.ids || []).includes(id));
+            const notHeld = extra.filter(id => !have.has(id)), fresh = notHeld.slice(0, 500); let added = 0;
             if (fresh.length) { const got = await importPmidList(env, fresh.map(pmid => ({ pmid })), w.portfolio, w.molecule, body.to, w.client || ""); added = got.added.length; }
-            alertExtra = { found:extra.length, added, already:extra.length - fresh.length, sample:extra.slice(0, 6) }; }
+            alertExtra = { found:extra.length, added, already:extra.length - notHeld.length, waiting:notHeld.length - fresh.length, incomplete:got0.unresolved.length, sample:extra.slice(0, 6) }; }
           catch (error) { alertExtra = { error:String(error.message || error).slice(0, 120) }; }
         }
         if (body.includePmc === true) { try { const hit = await pmcSearch(cfg, names, body.from, body.to, basis), have = new Set([...(run.ids || []), ...Object.keys(state.articles)]), fresh = hit.pmids.filter(id => !have.has(id)).slice(0, 400);
           let imported = 0; if (fresh.length) { const got = await importPmidList(env, fresh.map(pmid => ({ pmid })), w.portfolio, w.molecule, body.to, w.client || ""); imported = got.added.length; run.ids = [...new Set([...(run.ids || []), ...(got.run?.ids || [])])]; }
-          pmc = { found:hit.count, withPmid:hit.pmids.length, added:imported }; } catch (error) { pmc = { error:String(error.message || error).slice(0, 120) }; } }
+          pmc = { found:hit.count, checked:hit.checked, withPmid:hit.pmids.length, added:imported }; } catch (error) { pmc = { error:String(error.message || error).slice(0, 120) }; } }
         const site = broadQuery ? await countAny(cfg, termOf(broadQuery)) : null;
         results[slot] = { alertExtra, molecule:w.molecule, portfolio:w.portfolio, runId:run.id, watchId:spec.watchId, saved:!body.searchMode && !filters, mode:spec.mode, modeLabel:spec.modeLabel, dateBasis:basis, dateBasisLabel:DATE_BASIS_LABEL[basis], from:allDates ? "" : body.from, to:allDates ? "" : body.to, queryVersion:spec.queryVersion, translation:info?.translation || "", warnings:info?.warnings || [], recon:run.recon || null, pmc, siteCount:site, missing:wins.reduce((n, x) => n + ((x.missing || []).length), 0), failedWindows:wins.filter(x => x.state === "failed").length, names:full.added.length, count:run.count ?? 0, added:(run.ids || []).filter(id => !before.has(id)).length, expected, retrieved:got, coverage:run.coverage || run.status,
           idCheck:check.checked, filledByCheck:check.filled || 0, unavailable:(run.unavailable || []).length, notStored:check.recon ? check.recon.missing : Math.max(0, expected - got - (run.unavailable || []).length), missingSample:(check.recon?.sets?.missing || uniq(wins.flatMap(x => x.missing || []))).slice(0, 6),
@@ -12515,7 +12537,10 @@ async function apiCore(request, env, path) {
   }
   if ((path === "/api/batch-readiness" || path === "/api/evidence-retry" || path === "/api/batch-zip") && viewer) {
     if (!manager) return json({ error:"Manager access required." }, 403);
-    if (path === "/api/batch-readiness") return json({ batches:state.runs.filter(r => r.status !== "Failed" || r.windows).slice(0, 40).map(r => ({ id:r.id, portfolio:r.portfolio, molecule:r.molecule, from:r.from, to:r.to, dateField:r.dateFieldLabel || "", coverage:r.coverage || "legacy", query:r.query, ...batchReadiness(state, r), retryable:undefined })), exports:(state.exports || []).slice(-100).reverse() });
+    // 5.0: paged and filterable by coverage, with the total, so no batch is left out of the list without saying so.
+    const bOff = Math.max(0, Number(body.offset) || 0), bLim = Math.min(500, Math.max(1, Number(body.limit) || 40)), bCov = String(body.coverage || "");
+    const bAll = state.runs.filter(r => (r.status !== "Failed" || r.windows) && (!bCov || (bCov === "open" ? !runCompleted(r) : (r.coverage || "legacy") === bCov)));
+    if (path === "/api/batch-readiness") return json({ total:bAll.length, offset:bOff, limit:bLim, batches:bAll.slice(bOff, bOff + bLim).map(r => ({ id:r.id, portfolio:r.portfolio, molecule:r.molecule, from:r.from, to:r.to, dateField:r.dateFieldLabel || "", coverage:r.coverage || "legacy", query:r.query, ...batchReadiness(state, r), retryable:undefined })), exports:(state.exports || []).slice(-100).reverse() });
     const run = state.runs.find(r => r.id === body.runId);
     if (!run) return json({ error:"Batch not found." }, 404);
     if (path === "/api/evidence-retry") {
@@ -15522,7 +15547,7 @@ async function loadPlanner(){
     const nonWork=iso=>tl.weekend.includes(new Date(iso+"T00:00:00Z").getUTCDay())||tl.holidays.includes(iso);
     const byDay={};items.filter(i=>!i.overdue).forEach(i=>{(byDay[i.due]||(byDay[i.due]=[])).push(i);});const late=items.filter(i=>i.overdue);
     const chip=(k,l)=>'<button type="button" class="fchip'+(plState.wf===k?" on":"")+'" data-plwf="'+k+'">'+l+'</button>';
-    const filt='<div class="fbar">'+chip("","All work")+chip("screening","Screening")+chip("qc","QC")+chip("medical","Medical review")+'</div>';
+    const filt='<div class="fbar">'+chip("","All work")+chip("screening","Screening")+chip("qc","QC")+chip("medical","Medical review")+'</div>'+(r.truncated?'<div class="sub" style="color:var(--amber);margin:4px 0">Showing the '+items.length+' highest-priority of '+r.total+' items. Choose a workflow, client or person to see the rest.</div>':'');
     const ctl='<div class="filters slim" style="border:0;padding:0 0 10px">'+(mgr?'<label class="fl"><span class="sub">Person</span><select id="plperson"><option value=""'+(plState.person===""?" selected":"")+'>Me</option><option value="*"'+(plState.person==="*"?" selected":"")+'>Everyone</option>'+r.people.filter(p=>p.email!==data.viewer.email).map(p=>'<option value="'+esc(p.email)+'"'+(plState.person===p.email?" selected":"")+'>'+esc(p.name)+'</option>').join("")+'</select></label>':"")+((r.clients||[]).length?'<label class="fl"><span class="sub">Client</span><select id="plclient"><option value="">All clients</option>'+r.clients.map(c=>'<option value="'+esc(c.id)+'"'+(plState.client===c.id?" selected":"")+'>'+esc(c.name)+'</option>').join("")+'<option value="none"'+(plState.client==="none"?" selected":"")+'>No client</option></select></label>':"")+'<span class="seg" role="group" aria-label="View" style="margin-left:auto">'+["week","month","list"].map(v=>'<button type="button" class="segb'+(plState.view===v?" on":"")+'" data-plview="'+v+'">'+({week:"Week",month:"Month",list:"List"})[v]+'</button>').join("")+'</span></div>';
     const next=items.slice(0,5), nextHtml='<h3 class="cg-title">Do next</h3>'+(next.length?'<div class="plist">'+next.map(i=>planItem(i,mgr,r.people)).join("")+'</div>':'<div class="empty">Nothing waiting. Enjoy the quiet.</div>');
     let cal="";
@@ -16373,21 +16398,25 @@ function seHtml(){if(!data.viewer||(data.viewer.role!=="manager"&&!data.viewer.c
     +'<div class="row" style="gap:8px;flex-wrap:wrap;justify-content:flex-start;margin-bottom:6px"><select data-sef="client"><option value="">Choose a client</option>'+cl+'</select>'
     +'<label class="sub">From <input type="date" data-sef="from" value="'+esc(seState.from)+'"></label><label class="sub">To <input type="date" data-sef="to" value="'+esc(seState.to)+'"></label></div>'
     +'<textarea data-sef="text" rows="4" style="width:100%" placeholder="PMIDs">'+esc(seState.text)+'</textarea>'
+    +'<div class="row" style="gap:8px;flex-wrap:wrap;justify-content:flex-start;margin-top:4px"><label class="sub">Or a file (.eml alert, .txt, .csv) <input type="file" accept=".eml,.txt,.csv,text/plain,text/csv,message/rfc822" data-sefile="1"></label>'+(seState.emlName?'<span class="sub">Alert e-mail loaded: '+esc(seState.emlName)+' <button type="button" class="linkbtn" data-se="noeml">remove</button></span>':"")+'</div>'
+    +'<div class="row" style="gap:8px;flex-wrap:wrap;justify-content:flex-start;margin-top:4px"><label class="sub">Query of the alert (optional) <input data-sef="alertQuery" value="'+esc(seState.alertQuery||"")+'" style="width:22em"></label><label class="sub">Its date basis <select data-sef="alertBasis"><option value="">Not known</option>'+[["crdt","Create date"],["edat","Entry date"],["pdat","Publication date"],["mhda","MeSH date"],["any","Any date"]].map(o=>'<option value="'+o[0]+'"'+(seState.alertBasis===o[0]?" selected":"")+'>'+o[1]+'</option>').join("")+'</select></label><span class="sub">An exact match with the alert is claimed only when its query, its date basis and its whole list are known.</span></div>'
     +'<div class="row" style="gap:8px;margin:6px 0;justify-content:flex-start"><button type="button" class="btn sm" data-se="rec">'+(seState.busy==="rec"?"Working…":"Compare")+'</button>'
     +(r&&!r.error?'<button type="button" class="btn sm" data-se="csv">Download CSV</button>'+(r.summary.recoverable.length?'<button type="button" class="btn sm" data-se="recover">Import '+nf(r.summary.byClass["missing article"])+' missing article'+(r.summary.byClass["missing article"]===1?"":"s")+'</button>':""):"")+'</div>';
   if(r&&r.error)body+='<div class="sub" style="color:var(--red)">'+esc(r.error)+'</div>';
   else if(r){body+='<div class="sub" style="margin-bottom:4px">'+nf(r.summary.total)+' PMIDs, '+esc(r.from)+' to '+esc(r.to)+(r.recovered?' · imported '+nf(r.recovered.reduce((n,x)=>n+x.added,0)):"")+'</div>'
-      +table(["Class","PMIDs"],r.classes.filter(k=>r.summary.byClass[k]).map(k=>[esc(k),nf(r.summary.byClass[k])]),"")
-      +'<details><summary class="sub">Every PMID</summary>'+table(["PMID","Molecule","Class","Detail"],r.rows.slice(0,500).map(x=>[esc(x.pmid),esc(x.molecule),esc(x.class),'<span class="sub">'+esc(x.detail)+'</span>']),"")+'</details>';}
+      +(r.exactMatch?'<div class="sub" style="margin:2px 0 6px;color:'+(r.exactMatch.claimed?"var(--green)":"var(--amber)")+'">'+esc(r.exactMatch.note)+'</div>':"")
+      +table(["Class","PMIDs"],r.classes.filter(k=>r.summary.byClass[k]).map(k=>[esc((r.specClasses||{})[k]||k),nf(r.summary.byClass[k])]),"")
+      +'<details><summary class="sub">Every PMID</summary>'+table(["PMID","Molecule","Class","Detail"],r.rows.slice(0,500).map(x=>[esc(x.pmid),esc(x.molecule),esc(x.label||x.class),'<span class="sub">'+esc(x.detail)+'</span>']),"")+'</details>';}
   return '<details class="appanel" data-sebox'+(seState.open?" open":"")+'><summary><b>Search coverage</b> <span class="sub">verified days, gaps and external lists</span></summary>'+body+'</details>';}
 async function seRun(kind){if(seState.busy)return;seState.busy=kind;seState.open=true;bgPaint();
-  const rec={client:seState.client,text:seState.text,from:seState.from||undefined,to:seState.to||undefined};
+  const rec={client:seState.client,text:seState.text,eml:seState.eml||undefined,alertQuery:seState.alertQuery||undefined,alertBasis:seState.alertBasis||undefined,from:seState.from||undefined,to:seState.to||undefined};
   try{if(kind==="cov")seState.cov=await api("se/coverage",{days:30});
     else if(kind==="rec")seState.rec=await api("se/reconcile",rec);
     else if(kind==="recover"){if(confirm("Import the PMIDs classed as missing articles for their molecules?"))seState.rec=await api("se/reconcile",{...rec,recover:true});}}
   catch(e){if(kind==="cov")seState.cov={error:e.message};else seState.rec={error:e.message};}
   seState.busy="";bgPaint();}
-document.addEventListener("click",e=>{const b=e.target.closest&&e.target.closest("[data-se]");if(!b)return;const k=b.dataset.se;
+document.addEventListener("change",async e=>{const f=e.target;if(!f||!f.dataset||f.dataset.sefile===undefined||!f.files||!f.files[0])return;const file=f.files[0];if(file.size>5*1024*1024){alert("That file is larger than 5 MB.");return;}const text=await file.text();if(/\.eml$/i.test(file.name)||/^From: |^Subject: /m.test(text.slice(0,2000))){seState.eml=text;seState.emlName=file.name;}else{seState.text=text;seState.eml="";seState.emlName="";}bgPaint();});
+document.addEventListener("click",e=>{const b=e.target.closest&&e.target.closest("[data-se]");if(!b)return;const k=b.dataset.se;if(k==="noeml"){seState.eml="";seState.emlName="";bgPaint();return;}
   if(k==="csv")downloadPost("/api/se/reconcile",{client:seState.client,text:seState.text,from:seState.from||undefined,to:seState.to||undefined,export:"csv"},"literasift-external-reconciliation.csv").catch(x=>alert(x.message));else seRun(k);});
 document.addEventListener("input",e=>{const f=e.target&&e.target.dataset&&e.target.dataset.sef;if(f)seState[f]=e.target.value;});
 document.addEventListener("change",e=>{const f=e.target&&e.target.dataset&&e.target.dataset.sef;if(f)seState[f]=e.target.value;});
@@ -17000,16 +17029,19 @@ async function p9action(target){
 }
 function meddraOption(m){return{llt:m.llt.name,llt_code:m.llt.code,pt:m.pt.name,pt_code:m.pt.code,hlt:m.hlt.name,hlgt:m.hlgt.name,soc:m.soc.name,version:m.version,status:"Proposed (MedDRA "+m.version+", "+m.match+"; reviewer to confirm)",label:m.llt.name+" → "+m.pt.name+" · "+(m.soc.abbrev||m.soc.name)+(m.llt.current?"":" (not current)")+" · "+m.match};}
 const covBadge=c=>({reconciled:badge("Reconciled","green"),zero_results:badge("Zero results",""),partial:badge("Partially imported","amber"),failed:badge("Failed","red"),running:badge("Running","blue"),legacy:badge("Imported (earlier)","")}[c]||badge(c||"legacy",""));
+let bcState={limit:40,coverage:""};
 async function loadBatches(){
   const box=$("batchcov");if(!box)return;
   try{
-    const r=await api("batch-readiness",{}), byRun=Object.fromEntries(data.runs.map(x=>[x.id,x]));
+    const r=await api("batch-readiness",{limit:bcState.limit,coverage:bcState.coverage}), byRun=Object.fromEntries(data.runs.map(x=>[x.id,x]));
     const rows=r.batches.map(b=>{const run=byRun[b.id]||{}, gaps=(run.gaps||[]), cnt=(k,v)=>(b.counts[k]||{})[v]||0, ex=(r.exports||[]).find(e=>e.runId===b.id);
       return [esc(b.portfolio+(b.molecule?" · "+b.molecule:""))+'<div class="sub">'+esc(b.from)+" → "+esc(b.to)+" · "+esc(b.dateField||"")+(run.queryVersions?" · query v"+run.queryVersions.join(", v"):"")+'</div>',covBadge(b.coverage),
         (run.expected!=null?run.retrieved+" of "+run.expected:b.matched)+(gaps.length?'<div class="sub" style="color:var(--red)">'+gaps.length+" gap"+(gaps.length===1?"":"s")+": "+esc(gaps.slice(0,3).map(g=>g.from+(g.to!==g.from?"…"+g.to:"")+" "+g.state).join("; "))+'</div>':""),
         b.pending?badge(b.pending+" pending","amber")+'<div class="sub">citation '+cnt("citation","failed")+' failed · text '+cnt("fulltext","failed")+" failed · "+cnt("fulltext","pending")+" pending</div>":badge("Ready","green")+'<div class="sub">'+cnt("fulltext","available")+" full text · "+cnt("fulltext","restricted")+" restricted · "+cnt("fulltext","missing")+" missing</div>",
         (b.coverage==="partial"||b.coverage==="failed"||b.coverage==="running"?'<button class="btn outline sm" data-resume="'+esc(b.id)+'">Resume import</button> ':"")+(b.pending?'<button class="btn outline sm" data-evretry="'+esc(b.id)+'">Retry evidence</button> ':"")+'<button class="btn outline sm" data-batchzip="'+esc(b.id)+'">ZIP'+(ex?" (v"+ex.version+")":"")+'</button> <button class="btn outline sm" data-runsum="'+esc(b.id)+'">Summary</button>'];});
     const idx=new Map(r.batches.map((b,i)=>[i,b]));box.innerHTML=clientSections(r.batches.map((b,i)=>({b,row:rows[i]})),x=>wClient(x.b.portfolio,x.b.molecule),list=>table(["Batch","Coverage","PMIDs","Evidence","",],list.map(x=>x.row),"No batches yet."),"No batches yet.");
+    {const f=(k,l)=>'<button type="button" class="fchip'+(bcState.coverage===k?" on":"")+'" data-bccov="'+k+'">'+l+'</button>';box.insertAdjacentHTML("afterbegin",'<div class="row" style="gap:6px;margin-bottom:6px">'+f("","All")+f("open","Not complete")+f("failed","Failed")+f("partial","Partial")+f("running","Running")+'<span class="sub">Showing '+r.batches.length+' of '+r.total+'</span></div>');
+     if(r.total>r.batches.length)box.insertAdjacentHTML("beforeend",'<button type="button" class="btn outline sm" data-bcmore="1">Show 100 more</button>');}
   }catch(e){box.innerHTML='<div class="empty">'+esc(e.message)+'</div>';}
 }
 // One run explained (Batches → Summary): exact search per window, date basis, counts, new versus already held, and each unresolved difference with its retry.
@@ -17928,7 +17960,7 @@ async function runPullJobs(btn,list,bodyFor,route,done){
     table(["Molecule","PubMed matched","Citation stored","Linked to molecule","Unavailable","New this time","Check",""],list.map((it,i)=>{const x=rows[i];
       if(x)return ['<b>'+esc(x.molecule||it.name)+'</b>'+shareNote(x)+molLine(x)+(x.portfolio?'<div class="sub">'+esc(x.portfolio)+(x.names?' · +'+x.names+' approved name'+(x.names===1?"":"s"):"")+'</div>':"")+(x.modeLabel?'<div class="sub">'+esc(x.modeLabel)+' · '+esc(x.dateBasisLabel||"")+(x.from?' · '+esc(x.from)+' to '+esc(x.to)+' inclusive':' · all dates')+(x.queryVersion?' · query v'+esc(String(x.queryVersion)):"")+'</div>':"")+(x.term?'<details class="sub"><summary>Executed term</summary><code>'+esc(x.term)+'</code>'+(x.translation?'<div><b>PubMed read it as</b> <code>'+esc(x.translation)+'</code></div>':"")+'</details>':"")+(x.pubmedUrl?'<div class="sub"><a href="'+esc(x.pubmedUrl)+'" target="_blank" rel="noopener">Same search on PubMed</a></div>':""),
         x.error?"-":num(x.expected),x.error?"-":num(x.withCitation!=null?x.withCitation:x.retrieved),x.error?"-":num(x.linked),x.error?"-":num(x.unavailable),x.error?"-":String(x.added),
-        check(x)+(x.alertExtra?(x.alertExtra.error?'<div class="sub" style="color:var(--amber)">Alert check: '+esc(x.alertExtra.error)+'</div>':x.alertExtra.found?'<div class="sub" style="color:var(--blue)">Like PubMed alerts: '+x.alertExtra.found+' more added to PubMed in these dates ('+x.alertExtra.added+' pulled now'+(x.alertExtra.already?", "+x.alertExtra.already+" already in the app":"")+')</div>':'<div class="sub">Like PubMed alerts: nothing more</div>'):"")+(x.pmc?(x.pmc.error?'<div class="sub" style="color:var(--amber)">PubMed Central: '+esc(x.pmc.error)+'</div>':'<div class="sub">PubMed Central: '+x.pmc.found+' found, '+x.pmc.added+' new</div>'):"")+(x.mode==="precise"&&x.siteCount!=null&&x.siteCount>(x.retrieved||0)*1.15?'<div class="sub" style="color:var(--amber)">PubMed default finds '+x.siteCount+'.</div>':""),
+        check(x)+(x.alertExtra?(x.alertExtra.error?'<div class="sub" style="color:var(--amber)">Alert check: '+esc(x.alertExtra.error)+'</div>':x.alertExtra.found?'<div class="sub" style="color:var(--blue)">Like PubMed alerts: '+x.alertExtra.found+' more added to PubMed in these dates ('+x.alertExtra.added+' pulled now'+(x.alertExtra.already?", "+x.alertExtra.already+" already in the app":"")+(x.alertExtra.waiting?", "+x.alertExtra.waiting+" more not pulled yet: run the pull again":"")+(x.alertExtra.incomplete?", "+x.alertExtra.incomplete+" part(s) of the check could not be verified":"")+')</div>':'<div class="sub">Like PubMed alerts: nothing more</div>'):"")+(x.pmc?(x.pmc.error?'<div class="sub" style="color:var(--amber)">PubMed Central: '+esc(x.pmc.error)+'</div>':'<div class="sub">PubMed Central: '+x.pmc.found+' found, '+x.pmc.added+' new'+(x.pmc.checked!=null&&x.pmc.checked<x.pmc.found?' (only the first '+x.pmc.checked+' were checked; narrow the dates for the rest)':'')+'</div>'):"")+(x.mode==="precise"&&x.siteCount!=null&&x.siteCount>(x.retrieved||0)*1.15?'<div class="sub" style="color:var(--amber)">PubMed default finds '+x.siteCount+'.</div>':""),
         x.error?'<button type="button" class="btn outline sm" data-cpretry="'+i+'">Try again</button>':(!x.complete&&x.runId?'<button type="button" class="btn outline sm" data-runrepair="'+esc(x.runId)+'" data-row="'+i+'">Retry missing PMIDs</button>':"")];
       const p=prog[i];const st=!p?"Starting…":p.stage==="names"?"Preparing the search…":p.stage==="counting"?"Asking PubMed how many…":p.stage==="checking"?"Comparing every PMID with PubMed…":p.stage==="finishing"?"Storing…":p.stage==="resuming"?"Resuming after a restart…":p.stage==="waiting"?"Waiting…":"Pulling: "+p.articles+" stored"+(p.windows?" · "+p.windowsDone+" of "+p.windows+" search windows":"");
       return ['<b>'+esc(it.name)+'</b>',p&&p.expected!=null?String(p.expected):'',p&&p.articles?String(p.articles):'','','','','<span class="sub">'+esc(st)+'</span>',''];}),"");
@@ -19294,6 +19326,8 @@ document.addEventListener("click",event=>{
   if(target.dataset.runsum){runSummaryOpen(target.dataset.runsum);return;}
   if(target.dataset.resume){target.disabled=true;message("Resuming the import…");api("import-resume",{runId:target.dataset.resume,retryFailed:true}).then(async r=>{await refresh();message("Import is now "+r.coverage.replace("_"," ")+(r.gaps.length?" with "+r.gaps.length+" gap"+(r.gaps.length===1?"":"s"):"")+".",r.coverage!=="reconciled"&&r.coverage!=="zero_results");}).catch(e=>message(e.message,true)).finally(()=>{target.disabled=false;});return;}
   if(target.dataset.evretry){target.disabled=true;message("Retrying only what is missing…");api("evidence-retry",{runId:target.dataset.evretry}).then(async r=>{await refresh();message(r.retried+" PMID"+(r.retried===1?"":"s")+" retried; "+r.readiness.pending+" still pending.");}).catch(e=>message(e.message,true)).finally(()=>{target.disabled=false;});return;}
+  if(target.dataset.bcmore){bcState.limit+=100;loadBatches();return;}
+  if(target.dataset.bccov!==undefined){bcState.coverage=target.dataset.bccov;bcState.limit=40;loadBatches();return;}
   if(target.dataset.batchzip){target.disabled=true;fetch("/api/batch-zip",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({runId:target.dataset.batchzip})}).then(async res=>{if(!res.ok){const e=await res.json().catch(()=>({}));throw new Error(e.error||"Export failed.");}const name=(/filename="([^"]+)"/.exec(res.headers.get("Content-Disposition")||"")||[])[1]||"batch.zip";const link=document.createElement("a");link.href=URL.createObjectURL(await res.blob());link.download=name;link.click();setTimeout(()=>URL.revokeObjectURL(link.href),4000);message("Batch ZIP v"+res.headers.get("X-Export-Version")+" downloaded.");return refresh().then(loadBatches);}).catch(e=>message(e.message,true)).finally(()=>{target.disabled=false;});return;}
   if(target.dataset.dictedit){const pf=target.dataset.dictedit,d=(data.dictionaries||{})[pf];$("dictpf").value=pf;$("dicttext").value=d?d.products.map(p=>[p.name,p.generics.join(", "),p.brands.join(", "),p.salts.join(", "),p.aliases.join(", ")].join(" | ")).join(NL):"";return;}
   if(target.dataset.wpreview){
