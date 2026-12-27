@@ -40,13 +40,23 @@ export function isLikely(art) {
   const x = art || {}, fc = x.caseFacts || {};
   return Boolean(fc.caseReport && (fc.minimum || {}).patient && (x.events || []).length && (fc.patient || {}).count !== undefined && ((fc.patient || {}).count || 1) <= 1);
 }
+// More filters on the article itself: open access, full text, source, country, and important medical events or ICSR candidates.
+export function oaGroup(art) { const a = art || {}; return !a.oaCheckedAt ? "unchecked" : a.oaIsOpen ? "open" : "closed"; }
+export function ftGroup(art) { const a = art || {}; return a.fullTextKey ? "stored" : a.fullTextLink ? "link" : "none"; }
+export function sourceOf(art) { return (art && art.source) || "PubMed"; }
+export function artCountry(a) { return (a && a.patientCountry && a.patientCountry.name) || (a && a.affiliationCountry) || (a && a.journalCountry) || ""; }
+export function articleOk(art, f) {
+  return (!f.oa || oaGroup(art) === f.oa) && (!f.ft || ftGroup(art) === f.ft) && (!f.source || (f.source === "pubmed") === (sourceOf(art) === "PubMed"))
+    && (!f.country || (artCountry(art) || "Unknown") === f.country)
+    && (!f.ime || (f.ime === "ime" ? Boolean(art && art.imeCount > 0) : Boolean(art && art.caseFacts && art.caseFacts.minimum && art.caseFacts.minimum.verdict === "Valid ICSR candidate")));
+}
 // Every filter of the main row and of More filters. q matches the PMID, the title and the molecules.
 export function rowMatches(a, art, f, ctx) {
   const q = String(f.q || "").trim().toLowerCase();
   return (!f.client || (f.client === "none" ? !a.client : a.client === f.client)) && (!f.status || a.status === f.status) && (!f.portfolio || a.portfolio === f.portfolio)
     && (!f.molecule || (a.molecules || []).includes(f.molecule))
     && (!f.assignee || (f.assignee === "none" ? !a.reviewer : f.assignee === "me" ? a.reviewer === ctx.me : a.reviewer === f.assignee))
-    && dueOk(a, f, ctx) && mahOk(a, f)
+    && dueOk(a, f, ctx) && mahOk(a, f) && articleOk(art, f)
     && (!q || (a.pmid + " " + ((art || {}).title || "") + " " + (a.molecules || []).join(" ")).toLowerCase().includes(q))
     && specialOk(a, f, ctx) && clinOk(art, f);
 }
@@ -56,6 +66,6 @@ export function rowOrder(f, artOf, numbers) {
   const base = f.sort === "number" && numbers ? (x, y) => num(x) - num(y) : f.sort === "newest" ? (x, y) => pm(y) - pm(x) : f.sort === "oldest" ? (x, y) => pm(x) - pm(y) : (x, y) => (y.score || 0) - (x.score || 0) || pm(y) - pm(x);
   return f.sort === "likely" ? (x, y) => Number(isLikely(artOf(y))) - Number(isLikely(artOf(x))) || (y.score || 0) - (x.score || 0) : base;
 }
-export const FILTER_KEYS = ["client", "status", "portfolio", "molecule", "assignee", "due", "mah", "mahU", "q", "special", "route", "tto", "combo", "label", "timing", "sort"];
-export const QUEUE_FILTER_SRC = "(()=>{" + [isOpenItem, isLateItem, isUnassignedItem, dueOk, mahOk, specialOk, indStatusOf, clinOk, isLikely, rowMatches, rowOrder].map(String).join("") +
-  "return {isOpenItem,isLateItem,isUnassignedItem,dueOk,mahOk,specialOk,indStatusOf,clinOk,isLikely,rowMatches,rowOrder};})()";
+export const FILTER_KEYS = ["client", "status", "portfolio", "molecule", "assignee", "due", "mah", "mahU", "oa", "ft", "source", "country", "ime", "q", "special", "route", "tto", "combo", "label", "timing", "sort"];
+export const QUEUE_FILTER_SRC = "(()=>{" + [isOpenItem, isLateItem, isUnassignedItem, dueOk, mahOk, specialOk, indStatusOf, clinOk, isLikely, oaGroup, ftGroup, sourceOf, artCountry, articleOk, rowMatches, rowOrder].map(String).join("") +
+  "return {isOpenItem,isLateItem,isUnassignedItem,dueOk,mahOk,specialOk,indStatusOf,clinOk,isLikely,oaGroup,ftGroup,sourceOf,artCountry,articleOk,rowMatches,rowOrder};})()";
