@@ -80,6 +80,8 @@ Each phase sits behind its own pilot flag, default off. Migrations are additive 
 
 ### Phase 5: faster screening (P9)
 
+Status: built, flag `faster_screening`, off by default. See `ASSIGNMENTS_P5_RELEASE.md`.
+
 - **One decision panel.** The four decisions and their keys (I, S, R, F) are the only way to decide; the panel moves to the next article automatically.
 - **Screen once for several clients.** When the same article is open for several clients, the screener sees one screen with a decision per client, pre-filled from the first. Each client's decision is still recorded and QC-sampled separately.
 - **Batch rejections.** Select several articles with an obvious rejection, choose one reason, and record them together. QC sampling and "every rejection is re-checked", where set, still apply to each one.
