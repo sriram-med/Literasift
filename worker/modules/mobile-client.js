@@ -19,6 +19,7 @@ export function mobileClient() {
   const svg = d => '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + d + "</svg>";
   const ICON = { "My Queue":svg('<path d="M4 6h16M4 12h16M4 18h10"/>'), "My Desk":svg('<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M4 10h16M10 10v10"/>'),
     "All Assignments":svg('<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/>'), Screened:svg('<path d="M4 12l5 5L20 6"/>'), menu:svg('<path d="M4 7h16M4 12h16M4 17h16"/>'), search:svg('<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/>') };
+  ICON.jump = svg('<path d="M9 6l6 6-6 6"/>'); ICON.repo = svg('<path d="M4 7l8-4 8 4-8 4z"/><path d="M4 12l8 4 8-4M4 17l8 4 8-4"/>'); ICON.theme = svg('<path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/>');
   const SHORT = { "My Queue":"Queue", "My Desk":"Desk", "All Assignments":"Assignments", Screened:"Screened" };
 
   function goTo(t) { tab = t; render(); window.scrollTo(0, 0); }
@@ -33,18 +34,46 @@ export function mobileClient() {
       bell.insertAdjacentElement("beforebegin", s);
     }
     if (aside && !byId("mwmore")) {
-      const box = make("div", { id:"mwmore" });
-      for (const [id, label] of [["theme", "Light or dark"], ["ls3repobtn", "Repository"], ["cmdkbtn", "Jump to…"]]) { if (!byId(id)) continue;
-        const b = make("button", { type:"button", class:"btn outline" }); b.textContent = label;
+      // 5.0: a quiet row of tools under the menu (theme, Repository, Jump to), styled for the dark drawer instead of large white buttons.
+      const box = make("div", { id:"mwmore", role:"group", "aria-label":"Tools" });
+      for (const [id, label, icon] of [["cmdkbtn", "Jump to", ICON.jump], ["ls3repobtn", "Repository", ICON.repo], ["theme", "Light or dark", ICON.theme]]) { if (!byId(id)) continue;
+        const b = make("button", { type:"button", class:"mwtool" }, icon + "<span>" + label + "</span>");
         b.onclick = () => { if (id !== "theme") byId("navscrim").click(); byId(id).click(); }; box.appendChild(b); }
       const spacer = aside.querySelector(".spacer"); aside.insertBefore(box, spacer || null);
     }
+    if (aside) drawer(aside);
     let nav = byId("mwnav"); if (!nav) { nav = make("nav", { id:"mwnav", "aria-label":"Main tabs" }); document.body.appendChild(nav);
       nav.addEventListener("click", e => { const b = e.target.closest("button"); if (!b) return; if (b.dataset.mwtab) goTo(b.dataset.mwtab); else openMenu(); }); }
     const tabs = ["My Queue", "My Desk", curTabs.includes("All Assignments") ? "All Assignments" : "Screened"].filter(t => curTabs.includes(t));
     const mine = myOpenCount();
     nav.innerHTML = tabs.map(t => '<button type="button" data-mwtab="' + t + '"' + (t === tab ? ' aria-current="page"' : "") + ">" + ICON[t] + "<span>" + SHORT[t] + "</span>" + (t === "My Queue" && mine ? '<b aria-label="' + mine + ' to screen">' + (mine > 99 ? "99+" : mine) + "</b>" : "") + "</button>").join("") +
       '<button type="button"' + (tabs.includes(tab) ? "" : ' aria-current="page"') + ">" + ICON.menu + "<span>Menu</span></button>";
+  }
+
+  // ---------------------------------------------------------------- the side menu (5.0)
+  // Every tab stays in the menu, in its group. A group heading folds its tabs away; the group of the open tab is always shown.
+  // "Find a tab" narrows the list as you type. The choice of folded groups is kept in this browser only.
+  const FOLD_KEY = "ls-mwfold";
+  const folded = () => { try { return new Set(JSON.parse(localStorage.getItem(FOLD_KEY) || "[]")); } catch (_) { return new Set(); } };
+  function drawer(aside) {
+    const nav = byId("nav"); if (!nav) return;
+    let find = byId("mwfind");
+    if (!find) { find = make("input", { id:"mwfind", type:"search", placeholder:"Find a tab", "aria-label":"Find a tab", autocomplete:"off" }); nav.insertAdjacentElement("beforebegin", find); find.addEventListener("input", () => drawer(aside)); }
+    const q = find.value.trim().toLowerCase(), shut = folded();
+    let label = null, group = [];
+    const close = () => { if (!label) return; const name = label.dataset.g, cur = group.some(b => b.hasAttribute("aria-current")), hit = group.filter(b => !q || b.textContent.toLowerCase().includes(q));
+      const open = q ? hit.length > 0 : cur || !shut.has(name);
+      label.hidden = q ? !hit.length : false; label.setAttribute("aria-expanded", String(open)); label.classList.toggle("mwshut", !open);
+      for (const b of group) b.hidden = q ? !hit.includes(b) : !open; };
+    for (const el of [...nav.children]) {
+      if (el.classList.contains("navlabel")) { close(); label = el; group = [];
+        if (!el.dataset.g) { el.dataset.g = el.textContent.trim(); el.setAttribute("role", "button"); el.setAttribute("tabindex", "0");
+          const flip = () => { const s = folded(), n = el.dataset.g; if (s.has(n)) s.delete(n); else s.add(n); try { localStorage.setItem(FOLD_KEY, JSON.stringify([...s])); } catch (_) { /* private mode */ } drawer(aside); };
+          el.onclick = flip; el.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); flip(); } }; }
+      } else if (el.classList.contains("navbtn")) group.push(el);
+    }
+    close();
+    const out = aside.querySelector('form[action="/logout"]'); if (out) out.classList.add("mwout");
   }
 
   // ---------------------------------------------------------------- the list first
@@ -107,7 +136,7 @@ export function mobileClient() {
 const M = "html[data-mw] ";
 export const MOBILE_SCRIPT = "(" + mobileClient.toString() + ")();";
 export const MOBILE_CSS = [
-  "#mwnav,#mwmore,#mwsearch,#mwstart,#mwfilter,#mwselect,#mwbar{display:none}",
+  "#mwnav,#mwmore,#mwfind,#mwsearch,#mwstart,#mwfilter,#mwselect,#mwbar{display:none}",
   // header
   M + ".top{flex-wrap:nowrap!important;gap:8px!important;padding:8px 12px!important}",
   M + ".top .workspace-heading{flex:1 1 auto!important;min-width:0}",
@@ -118,7 +147,22 @@ export const MOBILE_CSS = [
   "html[data-mw][data-mwsearch] .top{flex-wrap:wrap!important}",
   "html[data-mw][data-mwsearch] .top #gsearch{display:block}",
   // side menu
-  M + "#mwmore{display:grid;gap:8px;margin:14px 0}" + M + "#mwmore .btn{min-height:44px;justify-content:flex-start}",
+  // 5.0: the drawer scrolls as one page, so every group is reachable; tools are a quiet row; Sign out is a plain link-style row.
+  M + ".shell>aside{overflow-y:auto!important;-webkit-overflow-scrolling:touch;padding-bottom:calc(16px + env(safe-area-inset-bottom,0))!important}",
+  M + ".shell>aside nav{overflow:visible!important;flex:none!important;max-height:none!important}",
+  M + ".shell>aside .spacer{flex:1 0 8px}",
+  M + "#mwfind{display:block;width:100%;margin:6px 0 10px;padding:10px 12px;border-radius:10px;border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.08);color:inherit;font:inherit}",
+  M + "#mwfind::placeholder{color:rgba(255,255,255,.6)}",
+  M + ".shell>aside .navlabel[role=button]{display:flex;align-items:center;justify-content:space-between;min-height:40px;margin-top:6px;cursor:pointer;user-select:none}",
+  M + ".shell>aside .navlabel[role=button]::after{content:'';width:8px;height:8px;border-right:2px solid currentColor;border-bottom:2px solid currentColor;transform:rotate(45deg);margin-right:6px;opacity:.7}",
+  M + ".shell>aside .navlabel.mwshut::after{transform:rotate(-45deg)}",
+  M + ".shell>aside .navbtn{min-height:44px}",
+  M + ".shell>aside nav [hidden]{display:none!important}",
+  M + "#mwmore{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:14px 0 6px;padding-top:12px;border-top:1px solid rgba(255,255,255,.14)}",
+  M + "#mwmore .mwtool{display:grid;justify-items:center;gap:4px;min-height:58px;padding:8px 4px;border:1px solid rgba(255,255,255,.16);border-radius:10px;background:rgba(255,255,255,.05);color:inherit;font:600 12px/1.2 inherit;font-family:inherit;cursor:pointer}",
+  M + "#mwmore .mwtool:active{background:rgba(255,255,255,.14)}",
+  M + ".shell>aside form.mwout{margin:4px 0 8px!important}",
+  M + ".shell>aside form.mwout .btn{width:100%;min-height:44px;background:none!important;border:0!important;color:inherit!important;opacity:.85;justify-content:flex-start;padding-left:10px;text-decoration:underline;text-underline-offset:3px}",
   // bottom tabs
   M + "#mwnav{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;position:fixed;left:0;right:0;bottom:0;z-index:50;background:var(--card);border-top:1px solid var(--border);padding-bottom:env(safe-area-inset-bottom,0)}",
   M + "#mwnav button{position:relative;display:grid;justify-items:center;align-content:center;gap:2px;min-height:56px;border:0;background:none;color:var(--muted);font:600 12px/1.2 inherit;font-family:inherit;cursor:pointer}",

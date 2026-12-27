@@ -13095,15 +13095,21 @@ async function apiCore(request, env, path) {
     const name = String(body.name || "").trim().slice(0, 80), id = String(body.id || "");
     if (!name) return json({error:"Enter a client name."},400);
     if ((state.clients || []).some(c => c.id !== id && c.name.toLowerCase() === name.toLowerCase())) return json({error:"A client with that name already exists."},400);
+    if (id && !(state.clients || []).some(c => c.id === id)) return json({ error:"Client not found." }, 404);
+    // A rename keeps the client's id, so its molecules, articles, cases, roles and history stay linked; every grouping name follows (regroup), and the old name still finds it.
+    let from = "";
     const saved = await write(env, data => {
       data.clients ||= [];
       let c = id && data.clients.find(x => x.id === id);
       if (!c) { c = { id:crypto.randomUUID(), created:new Date().toISOString() }; data.clients.push(c); }
-      const renamed = c.name && c.name !== name; c.name = name; data.retiredClients = (data.retiredClients || []).filter(n => n.toLowerCase() !== name.toLowerCase()); c.contact = String(body.contact || "").trim().slice(0, 120); c.note = String(body.note || "").trim().slice(0, 400);
-      if (renamed) regroup(data);
+      const renamed = c.name && c.name !== name; from = renamed ? c.name : ""; c.name = name; data.retiredClients = (data.retiredClients || []).filter(n => n.toLowerCase() !== name.toLowerCase());
+      if (body.contact !== undefined || !id) c.contact = String(body.contact || "").trim().slice(0, 120);
+      if (body.note !== undefined || !id) c.note = String(body.note || "").trim().slice(0, 400);
+      if (renamed) { (c.formerNames ||= []).push({ name:from, until:new Date().toISOString(), by:email }); c.formerNames = c.formerNames.slice(-20); regroup(data); }
       return c.id;
     });
-    return json({ ok:true, id:saved });
+    if (from) await audit(env, { by:email, action:"client.renamed", entityType:"Client", entityId:saved, detail:{ from, to:name } });
+    return json({ ok:true, id:saved, renamed:from ? { from, to:name } : null });
   }
   if (path === "/api/client-delete") {
     const id = String(body.id || "");
@@ -18706,6 +18712,7 @@ function clientsHtml(){
       '<label class="cc-sw" title="Automatic daily pull for every molecule of this client"><span class="switch"><input type="checkbox" data-ctog="'+esc(c.id)+'"'+(on?" checked":"")+(mgr?"":" disabled")+' aria-label="Automatic pull for '+esc(c.name)+'"><span class="knob"></span></span><span class="sub">'+(on?"On":"Paused")+'</span></label></div>'+
       (open?'<div class="cc-body"><div class="cc-tools"><input type="search" class="cc-search" data-ccq="'+esc(c.id)+'" value="'+esc(ccState.q[c.id]||"")+'" placeholder="Find a molecule in '+esc(c.name)+'"><button type="button" class="btn sm" data-addmol="'+esc(c.id)+'">+ Add molecules</button>'+
         (free.length?'<form data-route="client-assign" class="cc-add"><input type="hidden" name="client" value="'+esc(c.id)+'"><select name="watch" aria-label="Molecule without a client">'+watchOpts(free)+'</select><button class="btn outline sm">Assign</button></form>':"")+
+        ((mgr||data.viewer.canManageClients===true)?'<form data-route="client-save" class="cc-rename"><input type="hidden" name="id" value="'+esc(c.id)+'"><input name="name" required maxlength="80" value="'+esc(c.name)+'" aria-label="Client name for '+esc(c.name)+'"><button class="btn outline sm">Rename</button></form>':"")+
         (mgr?'<form data-route="client-delete" style="margin-left:auto"><input type="hidden" name="id" value="'+esc(c.id)+'"><button class="btn outline sm" style="color:var(--red)">Remove client</button></form>':"")+'</div>'+
         (mgr?(()=>{const sc=ccSched(c);return '<div class="cc-sched"><span class="sub"><b>Automatic pull</b></span><select data-ccevery="'+esc(c.id)+'" aria-label="How often"><option value="daily"'+(sc.every==="daily"?" selected":"")+'>Every day</option><option value="weekly"'+(sc.every==="weekly"?" selected":"")+'>Every week</option></select>'+
           '<select data-ccweekday="'+esc(c.id)+'" aria-label="Weekday"'+(sc.every==="weekly"?"":" hidden")+'>'+WEEKDAYS.map((w,i)=>'<option value="'+(i+1)+'"'+(sc.weekday===i+1?" selected":"")+'>'+w+'</option>').join("")+'</select>'+
@@ -19844,6 +19851,7 @@ document.addEventListener("submit",async event=>{
   if(body.storeRestricted)body.storeRestricted=body.storeRestricted==="true";
   const route=form.dataset.route || "review";
   if(route==="client-delete"&&!confirm("Remove this client? Its molecules are kept."))return;
+  if(route==="client-save"&&body.id){const cur=(data.clients||[]).find(c=>c.id===body.id);if(cur&&String(body.name||"").trim()===cur.name){message("The name is unchanged.");return;}}
   if(route==="assign-molecule")body.reassign=body.reassign==="on";
   if(route==="client-permission")body.allowed=body.allowed==="true";
   if(route==="watch-auto")body.on=body.on==="true";
