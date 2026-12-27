@@ -6032,6 +6032,17 @@ const articleSource = a => a?.source || "PubMed";
 // ---- Library: a folder per molecule and a subfolder per pull's date range ----
 const safeName = value => String(value || "").replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_").replace(/\s+/g, " ").trim().replace(/^\.+/, "").slice(0, 80) || "unnamed";
 // Folders are Source / Molecule / Date range. Each article sits in the first (oldest) date range that imported it, once per source and molecule.
+// 5.0 Phase 2d: every assignment this person may see, as the page receives it (with its wait, MAH, Synchrony, screening and overlap fields).
+// Shared by /api/state and the paged /api/assignments, so both give the same rows. byPmid groups all assignments by article.
+function assignmentRowsFor(state, viewer, byPmid, list) {
+  if (!byPmid) byPmid = assignmentsByPmid(state);
+  const mahOf = mahLists(state);
+  return (list || state.assignments.filter(a => !a.archived && mayAccess(state, viewer, a))).map(a => assignmentRow(state, a, byPmid, mahOf));
+}
+const assignmentsByPmid = state => { const m = new Map(); for (const x of state.assignments) { if (!m.has(x.pmid)) m.set(x.pmid, []); m.get(x.pmid).push(x); } return m; };
+function assignmentRow(state, a, byPmid, mahOf) {
+  return ({ ...((byPmid.get(a.pmid) || []).length > 1 ? { others:sameArticleElsewhere(state, a, byPmid) } : {}), ...a, ird:irdOf(state, a), wdLeft:a.dueAt ? workingDaysBetween(day(), a.dueAt, timelines(state)) : null, ...waitField(state, a), ...mahField(state, a, mahOf), ...(a.synchrony ? { synchrony:{ status:a.synchrony.status, mode:a.synchrony.mode, at:a.synchrony.at, issues:a.synchrony.issues, patients:a.synchrony.patients, created:a.synchrony.created, ai:a.synchrony.ai, shadowCount:a.synchrony.shadowCount, error:a.synchrony.error } } : {}), ...screenFieldsFor(state.articles[a.pmid], a.molecules, !a.disposition), client:clientIdFor(state, a), ...((a.molecules || []).length > 1 ? { countedUnder:primaryMolecule(a.molecules), overlap:overlapOf(state, clientIdFor(state, a)) } : {}) });
+}
 // The Library folders this person may see: every entry for a manager, otherwise only the articles of assignments they can reach.
 // Used by /api/state (lean_state off) and by the paged /api/library (5.0 Phase 2c), so both give the same entries.
 function libraryFor(state, viewer, manager) {
@@ -8993,7 +9004,7 @@ async function apiCore(request, env, path) {
     const missedAlerts = (state.missedAlerts || []).filter(x => manager || state.watches.some(w => w.client === x.client && myPf.includes(w.portfolio))).map(x => ({ ...x, clientName:(state.clients || []).find(c => c.id === x.client)?.name || "" }));
     const visibleCases = (state.cases || []).filter(c => caseVisible(state, viewer, c));
     const byPmid = new Map(); for (const x of state.assignments) { if (!byPmid.has(x.pmid)) byPmid.set(x.pmid, []); byPmid.get(x.pmid).push(x); }
-    const mahOf = mahLists(state), assignments = state.assignments.filter(a => !a.archived && mayAccess(state, viewer, a)).map(a => ({ ...((byPmid.get(a.pmid) || []).length > 1 ? { others:sameArticleElsewhere(state, a, byPmid) } : {}), ...a, ird:irdOf(state, a), wdLeft:a.dueAt ? workingDaysBetween(day(), a.dueAt, timelines(state)) : null, ...waitField(state, a), ...mahField(state, a, mahOf), ...(a.synchrony ? { synchrony:{ status:a.synchrony.status, mode:a.synchrony.mode, at:a.synchrony.at, issues:a.synchrony.issues, patients:a.synchrony.patients, created:a.synchrony.created, ai:a.synchrony.ai, shadowCount:a.synchrony.shadowCount, error:a.synchrony.error } } : {}), ...screenFieldsFor(state.articles[a.pmid], a.molecules, !a.disposition), client:clientIdFor(state, a), ...((a.molecules || []).length > 1 ? { countedUnder:primaryMolecule(a.molecules), overlap:overlapOf(state, clientIdFor(state, a)) } : {}) }));
+    const assignments = assignmentRowsFor(state, viewer, byPmid);
     const full = { viewer, clients:clientsFor(state, viewer, { assignments, cases:visibleCases }).map(c => ({ ...c, ...(flagOn(state, "mah_filter") ? { mahCountries:mahCountriesOf(c) } : {}), portal:c.portal ? { createdAt:c.portal.createdAt, expires:c.portal.expires, views:c.portal.views || 0, lastView:c.portal.lastView || "" } : undefined, molecules:state.watches.filter(w => w.client === c.id).map(w => ({ portfolio:w.portfolio, molecule:w.molecule || "", ...(w.overlap ? { overlap:w.overlap } : {}) })) })), ...(flagOn(state, "lean_state") ? { libraryPaged:true } : { library:libraryFor(state, viewer, manager) }),
       cases:await Promise.all(visibleCases.map(async c => { const a = localAssessment(c.data); return { ...c, evidenceReviewPending:caseEvidenceDelta(state, c).changes.length>0, canEdit:canEditCase(state, viewer, c), signature_intact:await signatureIntact("case", c, state.articles[c.pmid]), assessment:{ valid:a.validity.valid_icsr, missing:a.validity.missing, score:a.qc.score, ready:a.qc.ready_for_medical_review } }; })),
       routing, archivedArticles, missedAlerts, missedCheck:state.missedCheck || null, dictionaries:manager ? (state.dictionaries || {}) : {}, memberships:manager ? (state.memberships || []) : [], meddraInfo:state.meddra || null, stages:STAGE_LABEL, caseMeta:Object.fromEntries(visibleCases.map(c => [c.id, { timeline:caseTimeline(state, c), clinical:clinicalSummary(c), triage:triageFor(state, c), ird:caseIrd(state, c), stageDue:caseStageDue(state, c), wdLeft:(() => { const d = caseStageDue(state, c); return d ? workingDaysBetween(day(), d, timelines(state)) : null; })(), client:watchFor(state, c.portfolio, c.molecule || "")?.client || "" }])), assignmentStages:Object.fromEntries(state.assignments.filter(a => mayAccess(state, viewer, a)).map(a => [a.id, stageOf(a)])), caseFolders:state.caseFolders || [], standardTags:STANDARD_TAGS, archiveReasons:ARCHIVE_REASONS, deletedCases:manager ? (state.deletedCases || []).slice(-200) : [], viewerRoles:[...new Set([...(state.memberships || []).filter(m => m.email === viewer?.email).map(m => m.role), ...(state.profiles.find(p => p.email === viewer?.email && p.role === "reviewer" && !p.roles && legacyScreens(state, p)) ? ["screener"] : [])])],
@@ -12572,6 +12583,25 @@ async function apiCore(request, env, path) {
     const all = libraryFor(state, viewer, manager);
     const offset = Math.max(0, Math.floor(Number(body.offset) || 0)), limit = Math.min(20000, Math.max(1, Math.floor(Number(body.limit) || 5000))), page = all.slice(offset, offset + limit);
     return json({ items:page, total:all.length, offset, limit, more:offset + page.length < all.length, etag:stateObject?.etag || "" });
+  }
+  // 5.0 Phase 2d: the assignment rows in pages (offset, limit up to 5000), with the same rows and access rule as /api/state and the
+  // articles they show. Filters on exact fields: scope (all, or mine = assigned to me), status, client (an id, or none), molecule,
+  // assignee (an email, me or none) and q (PMID, title or molecule). Order: newest PMID first, or oldest. Nothing is changed.
+  if (path === "/api/assignments" && viewer) {
+    const str = v => String(v ?? "").slice(0, 200), q = str(body.q).trim().toLowerCase();
+    const f = { scope:body.scope === "mine" ? "mine" : "all", status:str(body.status), client:str(body.client), molecule:str(body.molecule), assignee:str(body.assignee) };
+    const who = f.assignee === "me" ? email : f.assignee;
+    // Filtered and ordered on the stored assignments, and only the page is built into full rows, so a page stays quick at 100,000.
+    let rows = state.assignments.filter(a => !a.archived && (manager || mayAccess(state, viewer, a))).map(a => ({ ...a, client:clientIdFor(state, a) })).filter(a => (f.scope !== "mine" || a.reviewer === email) && (!f.status || a.status === f.status)
+      && (!f.client || (f.client === "none" ? !a.client : a.client === f.client)) && (!f.molecule || (a.molecules || []).includes(f.molecule))
+      && (!f.assignee || (f.assignee === "none" ? !a.reviewer : a.reviewer === who))
+      && (!q || (a.pmid + " " + (state.articles[a.pmid]?.title || "") + " " + (a.molecules || []).join(" ")).toLowerCase().includes(q)));
+    const pm = a => Number(a.pmid) || 0;
+    rows = rows.sort(body.sort === "oldest" ? (x, y) => pm(x) - pm(y) || String(x.id).localeCompare(String(y.id)) : (x, y) => pm(y) - pm(x) || String(x.id).localeCompare(String(y.id)));
+    const offset = Math.max(0, Math.floor(Number(body.offset) || 0)), limit = Math.min(5000, Math.max(1, Math.floor(Number(body.limit) || 500)));
+    const stored = new Map(state.assignments.map(a => [a.id, a])), page = assignmentRowsFor(state, viewer, null, rows.slice(offset, offset + limit).map(a => stored.get(a.id)));
+    const articles = Object.fromEntries([...new Set(page.map(a => a.pmid))].map(id => [id, state.articles[id]]).filter(([, x]) => x).map(([k, x]) => [k, slimArticle(x)]));
+    return json({ rows:page, articles, total:rows.length, offset, limit, more:offset + page.length < rows.length, filter:{ ...f, q, sort:body.sort === "oldest" ? "oldest" : "newest" }, etag:stateObject?.etag || "" });
   }
   if (path === "/api/cases-export" && viewer) {
     const wanted = Array.isArray(body.ids) ? new Set(body.ids.map(String)) : null, list = (state.cases || []).filter(c => caseVisible(state, viewer, c) && (!wanted || wanted.has(c.id)));
@@ -17507,7 +17537,7 @@ let toastTimer;
 const message = (value, error=false) => { const t=$("toast"); t.textContent=value; t.className="show"+(error?" err":""); clearTimeout(toastTimer); toastTimer=setTimeout(()=>t.className="",error?6000:2800); };
 // Requests that only read are tried again when the server is briefly unreachable (HTTP 502/503/504 from the proxy, or a dropped connection),
 // so a progress check during a busy moment does not mark a pull that is still running as failed. Requests that change data are never repeated.
-const API_READS=/^(pull-job|pulls-live|background-tasks|surveillance-completeness|scheduler-status|state|run-summary|team-counts|this-week|dashboard|planner|saved-searches|alerts-preview|watch-preview|drug-lookup|search|abstracts|pulled-articles|alert-map|case-versions|drug-week-stats|meddra-search|library-trace|library)$/;
+const API_READS=/^(pull-job|pulls-live|background-tasks|surveillance-completeness|scheduler-status|state|run-summary|team-counts|this-week|dashboard|planner|saved-searches|alerts-preview|watch-preview|drug-lookup|search|abstracts|pulled-articles|alert-map|case-versions|drug-week-stats|meddra-search|library-trace|library|assignments)$/;
 async function api(route, body) {
   const url=route.startsWith("/")?route:"/api/"+route, opts=body === undefined ? {} : { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body) };
   const tries=API_READS.test(String(route).replace("/api/","").split("?")[0])||(body&&body.action==="list"&&route==="alert-map")?4:1;
