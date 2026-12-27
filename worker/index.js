@@ -12689,17 +12689,18 @@ async function apiCore(request, env, path) {
     const scope = body.scope === "mine" ? "mine" : "all", offset = Math.max(0, Math.floor(Number(body.offset) || 0)), limit = Math.min(5000, Math.max(1, Math.floor(Number(body.limit) || 500)));
     const ctx = { today:day(), me:email, oneLc:oneLifecycle(state), LC:{ isOpenWork, isLateScreening, needsScreening }, pendingEvidence:f.special === "pendingevidence" ? new Set(monitoringCounts(state, viewer).pendingEvidenceIds || []) : null };
     const artOf = a => state.articles[a.pmid], visible = a => !a.archived && (manager || mayAccess(state, viewer, a)) && (scope !== "mine" || a.reviewer === email);
+    const placed = a => f.country ? { ...artOf(a), place:placeOf(artOf(a)) } : artOf(a);
     // Filters on stored fields with a PMID order: filtered and ordered on the stored assignments, and only the page is built into
     // full rows, so a page stays quick at 100,000. Any other filter or order needs the full rows (wait, MAH, score), built for all.
     const quick = ["due", "mah", "special", "route", "tto", "combo", "label", "timing"].every(k => !f[k]) && (f.sort === "newest" || f.sort === "oldest");
     let page, total;
     if (quick) {
       const pm = a => Number(a.pmid) || 0, tie = (x, y) => String(x.id).localeCompare(String(y.id));
-      const rows = state.assignments.filter(visible).map(a => ({ row:{ ...a, client:clientIdFor(state, a) }, a })).filter(x => qfRowMatches(x.row, artOf(x.a), f, ctx))
+      const rows = state.assignments.filter(visible).map(a => ({ row:{ ...a, client:clientIdFor(state, a) }, a })).filter(x => qfRowMatches(x.row, placed(x.a), f, ctx))
         .sort(f.sort === "oldest" ? (x, y) => pm(x.a) - pm(y.a) || tie(x.a, y.a) : (x, y) => pm(y.a) - pm(x.a) || tie(x.a, y.a));
       total = rows.length; page = assignmentRowsFor(state, viewer, null, rows.slice(offset, offset + limit).map(x => x.a));
     } else {
-      const rows = assignmentRowsFor(state, viewer, null, state.assignments.filter(visible)).filter(a => qfRowMatches(a, artOf(a), f, ctx)).sort(qfRowOrder(f, artOf, null));
+      const rows = assignmentRowsFor(state, viewer, null, state.assignments.filter(visible)).filter(a => qfRowMatches(a, placed(a), f, ctx)).sort(qfRowOrder(f, artOf, null));
       total = rows.length; page = rows.slice(offset, offset + limit);
     }
     const articles = Object.fromEntries([...new Set(page.map(a => a.pmid))].map(id => [id, state.articles[id]]).filter(([, x]) => x).map(([k, x]) => [k, slimArticle(x)]));

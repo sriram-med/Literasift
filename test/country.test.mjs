@@ -33,5 +33,6 @@ test("every article in the page data has its country and the reason; nothing is 
   const res = await t.get(MANAGER, "/api/state"), p = (await res.json()).articles; assert.equal(res.status, 200);
   assert.deepEqual([p["71000001"].place.n, p["71000001"].place.b, p["71000001"].place.o], ["Malawi", "author", ["France"]]);
   assert.deepEqual([p["71000002"].place.n, p["71000002"].place.b], ["India", "patient"]); assert.match(p["71000002"].place.t, /India/);
+  for (const [country, ids] of [["India", ["a1"]], ["Malawi", ["a0"]], ["Unknown", ["a2"]]]) { const q = await t.call(MANAGER, "/api/assignments", { country }); assert.deepEqual(q.body.rows.map(r => r.id), ids, "the Country filter agrees with the card: " + country); }
   assert.ok(p["71000003"].place && !p["71000003"].place.n); assert.ok(Object.values((await t.state()).articles).every(a => !("place" in a)));
 });

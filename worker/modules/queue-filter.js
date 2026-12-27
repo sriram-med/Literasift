@@ -44,7 +44,8 @@ export function isLikely(art) {
 export function oaGroup(art) { const a = art || {}; return !a.oaCheckedAt ? "unchecked" : a.oaIsOpen ? "open" : "closed"; }
 export function ftGroup(art) { const a = art || {}; return a.fullTextKey ? "stored" : a.fullTextLink ? "link" : "none"; }
 export function sourceOf(art) { return (art && art.source) || "PubMed"; }
-export function artCountry(a) { return (a && a.patientCountry && a.patientCountry.name) || (a && a.affiliationCountry) || (a && a.journalCountry) || ""; }
+// place comes with the page data and is worked out in modules/country.js, so the filter agrees with the country shown on the card.
+export function artCountry(a) { return a && a.place ? a.place.n || "" : (a && a.patientCountry && a.patientCountry.name) || (a && a.affiliationCountry) || (a && a.journalCountry) || ""; }
 export function articleOk(art, f) {
   return (!f.oa || oaGroup(art) === f.oa) && (!f.ft || ftGroup(art) === f.ft) && (!f.source || (f.source === "pubmed") === (sourceOf(art) === "PubMed"))
     && (!f.country || (artCountry(art) || "Unknown") === f.country)
