@@ -56,7 +56,9 @@ export function createMah(table) {
     for (const [list, by] of [[f.affiliations, "author affiliation"], [f.title, "title"], [f.abstract, "abstract"]]) { const c = pick(list); if (c) return { s:"in", c, by }; }
     return f.affiliations.length && !f.incomplete ? { s:"out", c:f.affiliations[0], by:"author affiliation" } : { s:"unknown", c:"", by:"" };
   }
-  return { parse, check };
+  // The names to look for in PubMed for a list of countries, other spellings included.
+  const words = countries => [...new Set(countries.flatMap(c => [c, ...(EXTRA.find(x => x[0] === c)?.[1] || []).filter(w => !demonym.has(plain(w)) && w.length > 4)]))];
+  return { parse, check, words };
 }
 // A saved list wins, also an empty one (no restriction). Without one, a client called Laurus starts with the owner's list.
 export const mahCountriesOf = client => Array.isArray(client?.mahCountries) ? client.mahCountries : /\blaurus\b/i.test(client?.name || "") ? LAURUS_MAH : [];

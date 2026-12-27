@@ -7,7 +7,7 @@ import { uidPartition, discover, discoverStrategy, setDiff, lastCompleteSourceDa
 import { inspectTranslation, branchDiagnostics, regressionCheck, validateQuery } from "./modules/query-compiler.js";
 import { OVERLAP_DEFAULTS, overlapDays, manifestOf, gzipJson, heatmap, gapIntervals, freshness, portfolioCoverage, classifyExternal, reconcileSummary, parseExternalList, dailyReport, DISCREPANCY, SPEC_CLASS } from "./modules/surveillance.js";
 import { controller as ncbiController, buildRequest as buildNcbiRequest, parseRetryAfter, NcbiError, backoffMs as ncbiBackoff } from "./modules/ncbi-controller.js";
-import { labelIndicationCheck, bestStatus, IND_STATUS } from "./modules/indication.js";
+import { labelIndicationCheck, indicationsIn, bestStatus, IND_STATUS } from "./modules/indication.js";
 import { citationRow, citationSearchFields, citationMatches, citationFacets, citationTable, CITATION_PREFIXES } from "./modules/citation-fields.js";
 import { QUEUE_FILTER_SRC, rowMatches as qfRowMatches, rowOrder as qfRowOrder, FILTER_KEYS as QF_KEYS } from "./modules/queue-filter.js";
 import { lifecycleSnapshot, diffLifecycle, queueLifecycleEvents, CLOSING_STATUSES, decidedStatus, workStep, stepOf, oneLifecycle, stageOfStep, isOpenStep, isOpenWork, needsScreening, isLateScreening, isClosedWork, WORK_STEP_SRC } from "./modules/lifecycle.js";
@@ -39,7 +39,9 @@ import { FULLTEXT_SCRIPT, FULLTEXT_CSS } from "./modules/fulltext-client.js";
 import { createAllocator, usesEngine, isAway, POOL_REASONS } from "./modules/allocation.js";
 import { ALLOCATION_SCRIPT, ALLOCATION_CSS } from "./modules/allocation-client.js";
 import { SCREENING_SCRIPT, SCREENING_CSS } from "./modules/screening-client.js";
+import { SAFETY_SCRIPT, SAFETY_CSS } from "./modules/safety-client.js";
 import { createMah, mahCountriesOf } from "./modules/mah.js";
+import { createSafetyEngine, parseQuestion, drugQuery, countryQuery, wordQuery, GOALS } from "./modules/safety-engine.js";
 import * as OPS from "./modules/ops.js";
 import * as LEASES from "./modules/leases.js";
 const { liveVersions } = CO;
@@ -3674,6 +3676,53 @@ function countryFromAffiliation(text) {
 // MAH countries of a client (flag mah_filter, worker/modules/mah.js): whether an article is tied to one of them. Only for clients that have a list.
 const MAH = createMah(COUNTRIES.map(([name, , aliases, demonyms]) => [name, aliases, demonyms]));
 function mahLists(state) { return new Map(flagOn(state, "mah_filter") ? (state.clients || []).map(c => [c.id, mahCountriesOf(c)]).filter(([, l]) => l.length) : []); }
+// ---- Safety Finder (flag local_engine): a question in ordinary words becomes a PubMed search; the abstracts found are read by the local engine. ----
+const SF_READ = 100, SF_BROAD = 2000;
+async function safetyNames(env, molecules) { const kb = await loadKb(env); return uniq(molecules.flatMap(m => [m, ...kbExpand(kb, m)]).map(x => String(x || "").trim()).filter(x => x.length > 2)).slice(0, 60); }
+// The use named in the text against the Indications section of the US label. A use the label does not name is a hint, not proof, of off-label use.
+async function safetyLabel(env, article, drugs) {
+  const out = [];
+  for (const drug of drugs.slice(0, 3)) for (const u of indicationsIn((article.title || "") + ". " + (article.abstract || ""), [drug]).slice(0, 2)) { try { const c = await labelIndicationCheck(env, drug, u.text); if (c.status === "not_in_label") out.push({ drug, use:u.text, quote:u.evidence, label:c.label.brand || c.label.generic || drug, url:c.label.url }); } catch { return { hints:out, failed:true }; } }
+  return { hints:out, failed:false };
+}
+async function safetyRoute(env, state, viewer, path, body, cfg) {
+  const vis = visibleClientIds(state, viewer), client = body.client ? (state.clients || []).find(c => c.id === body.client && (!vis || vis.has(c.id))) : null; if (body.client && !client) return json({ error:"Choose one of your clients." }, 400);
+  const strings = (x, n) => (Array.isArray(x) ? x : []).map(v => String(v).trim().slice(0, 80)).filter(Boolean).slice(0, n);
+  const reading = async (article, names, countries, any = false) => { const r = SAFETY.read(article, names), about = r.drugs.filter(d => names.some(n => n.toLowerCase() === d.toLowerCase())), l = names.length || any ? await safetyLabel(env, article, uniq((about.length ? about : any ? r.pairs.map(p => p.drug) : []).map(d => d.toLowerCase()))) : { hints:[], failed:false };   // one label lookup per drug asked about, kept for 30 days
+    return { ...r, labelHints:l.hints, labelFailed:l.failed, mah:countries.length ? MAH.check(article, countries) : null }; };
+  if (path === "/api/safety-article") {
+    const a = state.assignments.find(x => x.id === body.id); if (!a || !mayAccess(state, viewer, a) || !state.articles[a.pmid]) return json({ error:"Article not found." }, 404);
+    const names = await safetyNames(env, a.molecules || []), c = (state.clients || []).find(x => x.id === clientIdFor(state, a));
+    return json({ id:a.id, reading:await reading(state.articles[a.pmid], names, flagOn(state, "mah_filter") ? mahCountriesOf(c) : [], true) });
+  }
+  if (path === "/api/safety-read") {
+    const ids = strings(body.ids, SF_READ).filter(x => /^\d{1,9}$/.test(x)), names = strings(body.names, 60), countries = strings(body.countries, 80); if (!ids.length) return json({ error:"Nothing to read." }, 400);
+    const mine = new Map(); for (const a of state.assignments) if (ids.includes(a.pmid) && !a.archived && mayAccess(state, viewer, a)) mine.set(a.pmid, [...(mine.get(a.pmid) || []), { id:a.id, portfolio:a.portfolio }]);
+    const have = Object.fromEntries(ids.filter(id => mine.has(id) && state.articles[id]?.abstract).map(id => [id, state.articles[id]])), ask = ids.filter(id => !have[id]);
+    if (ask.length) { const xml = {}, got = await withRetry(env, () => fetchPubmedDetails(cfg, ask, xml), { tries:3 }), one = (x, re) => xmlText(re.exec(x || "")?.[1] || "").slice(0, 600);
+      for (const [id, d] of Object.entries(got)) have[id] = { ...d, id, title:one(xml[id], /<ArticleTitle[^>]*>([\s\S]*?)<\/ArticleTitle>/) || one(xml[id], /<BookTitle[^>]*>([\s\S]*?)<\/BookTitle>/), journal:one(xml[id], /<Title>([\s\S]*?)<\/Title>/), year:/<PubDate>[\s\S]*?((?:19|20)\d\d)/.exec(xml[id] || "")?.[1] || "" }; }
+    const rows = []; for (const id of ids) { const x = have[id]; if (!x) continue; rows.push({ id, title:x.title || "", journal:x.journal || "", year:x.year || String(x.date || "").slice(0, 4), noAbstract:!x.abstract, mine:mine.get(id) || [], reading:await reading(x, names, countries) }); }
+    return json({ rows, missing:ids.filter(id => !have[id]) });
+  }
+  // The search: what was understood, the exact PubMed search, and how many it finds. It is narrowed only when it finds too many to read, and says so.
+  const text = String(body.q || "").trim().slice(0, 600), kb = await loadKb(env), iso = x => /^\d{4}-\d{2}-\d{2}$/.test(x || "") ? x : "";
+  const known = uniq([...DRUG_LEXICON, ...state.watches.map(w => w.molecule), ...kb.index.keys()].filter(x => x && x.length > 3)), u = parseQuestion(text, { drugs:known, today:day(), isCountry:p => MAH.parse([p]).countries });
+  const goals = uniq([...u.goals, ...strings(body.goals, 5)]).filter(g => GOALS[g]), molecules = uniq([...u.drugs, ...strings(body.drugs, 5).map(x => x.toLowerCase())]).slice(0, 5), names = await safetyNames(env, molecules);
+  const wantMah = body.mah === true || u.mah, list = mahCountriesOf(client), countries = uniq([...u.countries, ...(wantMah ? list : [])]); if (wantMah && !list.length && !u.countries.length) return json({ error:client ? client.name + " has no MAH countries yet. A manager adds them under Clients." : "Choose the client whose MAH countries to use." }, 400);
+  if (!molecules.length && !goals.length && !u.words.length) return json({ error:"Name a drug, an event or what to look for, such as “lack of effect of dolutegravir”." }, 400);
+  const from = iso(body.from) || u.from, to = iso(body.to) || u.to || (from ? day() : ""); if (from && from > to) return json({ error:"The start date is after the end date." }, 400);
+  const goalPart = goals.length ? "(" + goals.map(g => GOALS[g].q).join(" OR ") + ")" : "", core = [molecules.length ? drugQuery(names) : "", u.words.length ? wordQuery(u.words) : ""].filter(Boolean), notes = [];
+  const build = parts => { const x = parts.filter(Boolean).join(" AND "); return from ? searchTerm(x, from, to, "any") : x; };
+  const ask = async term => { const { esearchresult:r } = await withRetry(env, () => pubmed(cfg, "esearch", { term, retmode:"json", retmax:"9999" }), { tries:3 }), count = pubmedCount(r); if (!Array.isArray(r?.idlist) || count === null) throw new Error("PubMed search answer incomplete."); return { term, count, ids:uniq(r.idlist.map(String)).filter(x => /^\d+$/.test(x)), warnings:warnList(r) }; };
+  try {
+    let parts = core.length ? core : [goalPart], got = await ask(build(parts));
+    if (core.length && goalPart && got.count > SF_BROAD) { notes.push(got.count.toLocaleString("en") + " articles match without the topic; PubMed was asked only for those whose record mentions it."); parts = [...core, goalPart]; got = await ask(build(parts)); }
+    if (countries.length && got.count > SF_BROAD) { notes.push(got.count.toLocaleString("en") + " articles match in all countries; PubMed was asked only for those naming a chosen country. Articles whose record names no country are not in this list."); parts = [...parts, countryQuery(MAH.words(countries))]; got = await ask(build(parts)); }
+    if (got.count > got.ids.length) notes.push("PubMed gives the newest " + got.ids.length.toLocaleString("en") + " of " + got.count.toLocaleString("en") + ". Add dates or a drug to reach the rest.");
+    await audit(env, { by:viewer.email, action:"safety_finder.search", target:(client?.name ? client.name + ": " : "") + text.slice(0, 160), detail:{ count:got.count, goals:goals.join(","), drugs:molecules.join(","), countries:countries.length, from, to } });
+    return json({ ...got, notes, goals, goalLabels:Object.fromEntries(goals.map(g => [g, GOALS[g].label])), drugs:molecules, names, words:u.words, countries, from, to, step:SF_READ });
+  } catch (error) { return json({ error:"PubMed did not answer: " + String(error.message).slice(0, 160) + ". Try again." }, 502); }
+}
 const mahField = (state, a, lists) => { const l = lists.size && lists.get(clientIdFor(state, a)); return l ? { mah:MAH.check(state.articles[a.pmid], l) } : {}; };
 const patientWords = /\b(patient|man|woman|boy|girl|male|female|child|infant|neonate|newborn|toddler|adolescent|case|admitted|hospital|presented)\b/i;
 // A country attached to the patient in a case-report sentence ("a 54-year-old Japanese man", "a patient from Brazil").
@@ -3839,6 +3888,8 @@ function isNegated(words, start, end) {
 }
 
 const EVENT_VERSION = 5;
+// The local safety engine (flag local_engine, worker/modules/safety-engine.js): language rules over title and abstract, no network and no AI tokens.
+export const SAFETY = createSafetyEngine({ lexicon:EVENT_ALL, drugs:DRUG_LEXICON, negated:negatedAt });
 // Candidate adverse events in the title and abstract, each with the sentence that supports it. IME terms come first.
 // ---- Verbatim phraser: finds the exact words the article used for an event, the sentence around them and the section they sit in ----
 // Abbreviations such as "Dr." or "et al." do not end a sentence.
@@ -10086,6 +10137,10 @@ async function apiCore(request, env, path) {
     if (made) await audit(env, { by:email, action:"docrequest.create", target:"PMID " + item.pmid, detail:{ kind, workflow:made.workflow, ird:made.ird } });
     return json({ ok:true, existing:!made });
   }
+  if (["/api/safety-search", "/api/safety-read", "/api/safety-article"].includes(path) && viewer) {
+    if (!flagOn(state, "local_engine")) return json({ error:"Switch on “Safety Finder” in Settings first." }, 409);
+    return safetyRoute(env, state, viewer, path, body, withSettings(env, state));
+  }
   if (path === "/api/screening-pace" && viewer) {
     // Decisions of the last 7 days per person, with the time per decision where the panel measured it. A person sees their own; a manager sees everybody.
     if (!flagOn(state, "faster_screening")) return json({ error:"Switch on “Faster screening” in Settings first." }, 409);
@@ -14359,6 +14414,7 @@ const paths = {
   "Background tasks":'<path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5M12 7v5l3 2"/>',
   Account:'<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
   Team:'<circle cx="9" cy="8" r="4"/><path d="M2 21a7 7 0 0 1 14 0M17 4a4 4 0 0 1 0 8M22 21a7 7 0 0 0-4-6"/>',
+  "Safety Finder":'<path d="M12 3 5 6v5c0 4.5 3 8 7 10 4-2 7-5.5 7-10V6z"/><path d="m9 12 2 2 4-4"/>',
   Discover:'<circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5z"/>',
   Search:'<circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/>',
   Clients:'<path d="M3 21h18M5 21V7l7-4 7 4v14M9 21v-6h6v6M9 10h.01M15 10h.01"/>',
@@ -14377,7 +14433,7 @@ const paths = {
   alert:'<path d="M12 9v4M12 17h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/>'
 };
 const ic = name => '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+paths[name]+'</svg>';
-const subtitles = {"Full Text":"Articles that cannot be decided until the full text is found, by client, longest wait first.",Insights:"Time to onset, temporal relationship, route of administration and product combinations across articles and cases. Click any bar or cell to filter the list.","This Week":"The week on one screen: what was pulled, screened, rejected and found, what waits for QC, what is overdue, per client and per team.",Allocation:"A fresh list every week. Set up teams (a DE and their QC), share the week between them in one step, or give a client to one team.",Screened:"Rejected and safety present articles by client, with the DE comment and the QC re-check. Download them as a Word file.",Dashboard:"Your workload by workflow: what is open, late and coming up, and for which clients and molecules.",Planner:"A calendar of what to screen, check or review, and when each is due. Dates run from the IRD.","My Desk":"Your work in three steps: data entry, QC, medical review. Each has its own list and its own actions.","Line Listing":"Every case in one table, built automatically from the cases and kept up to date. Download it any time.",Clients:"Add clients, assign molecules to them, and see each client's workload.",Discover:"Search PubMed, Europe PMC, Crossref and DOAJ together, with open-access links from Unpaywall.",Search:"Find any citation or case, with seriousness, listedness, tag and folder filters.",Archive:"Archived cases: restore, search and (managers) delete.",Admin:"People, allocation and routing for the whole team.",Overview:"Screening progress across clients.","My Queue":"Citations assigned to you.","All Assignments":"Every citation across the team.","Search & Pull":"Pull by client or by molecule from PubMed and PubMed Central, with or without dates.",Batches:"Imports and evidence processing.",Watchlists:"Molecules and PubMed queries that feed the screening queue.","Background tasks":"Every pull since each client\'s watchlist pull time: articles pulled, molecules done, pending and failed, and what is running now.",Team:"People, their roles and clients, availability and sign-in access.",Settings:"Integrations and open-access checks.",Account:"Your sign-in and password.",Library:"A folder per molecule, with a subfolder for each pull's date range.",Audit:"Who did what and when. Tamper-evident and read-only.","Review board":"Disputes between two reviewers, settled by a third. Both positions with their evidence; the decision, its rationale and who made it are kept on the record.",Signals:"Drug and event pairs under medical review: references, evidence for and against, alternative explanations, owner, due date, decision and follow-ups. Counts are context, not incidence.",Operations:"Which pull, evidence, review or delivery step is blocked and who owns it, your alert choices, and the latest restore rehearsal.","Labels & policy":"Reference documents by product, market, client and assessment type, each approved before use, and each client's policy for which reference applies.",Closeout:"Close a client week: which windows are certified as exact PMID sets, the exceptions still open, search changes waiting for approval, and the frozen client pack.",Synchrony:"The ICSR workbench: track, assign, code, sign and export case safety reports from LiteraSift articles."};
+const subtitles = {"Safety Finder":"Ask PubMed in ordinary words. Reads titles and abstracts on this server, without AI tokens.","Full Text":"Articles that cannot be decided until the full text is found, by client, longest wait first.",Insights:"Time to onset, temporal relationship, route of administration and product combinations across articles and cases. Click any bar or cell to filter the list.","This Week":"The week on one screen: what was pulled, screened, rejected and found, what waits for QC, what is overdue, per client and per team.",Allocation:"A fresh list every week. Set up teams (a DE and their QC), share the week between them in one step, or give a client to one team.",Screened:"Rejected and safety present articles by client, with the DE comment and the QC re-check. Download them as a Word file.",Dashboard:"Your workload by workflow: what is open, late and coming up, and for which clients and molecules.",Planner:"A calendar of what to screen, check or review, and when each is due. Dates run from the IRD.","My Desk":"Your work in three steps: data entry, QC, medical review. Each has its own list and its own actions.","Line Listing":"Every case in one table, built automatically from the cases and kept up to date. Download it any time.",Clients:"Add clients, assign molecules to them, and see each client's workload.",Discover:"Search PubMed, Europe PMC, Crossref and DOAJ together, with open-access links from Unpaywall.",Search:"Find any citation or case, with seriousness, listedness, tag and folder filters.",Archive:"Archived cases: restore, search and (managers) delete.",Admin:"People, allocation and routing for the whole team.",Overview:"Screening progress across clients.","My Queue":"Citations assigned to you.","All Assignments":"Every citation across the team.","Search & Pull":"Pull by client or by molecule from PubMed and PubMed Central, with or without dates.",Batches:"Imports and evidence processing.",Watchlists:"Molecules and PubMed queries that feed the screening queue.","Background tasks":"Every pull since each client\'s watchlist pull time: articles pulled, molecules done, pending and failed, and what is running now.",Team:"People, their roles and clients, availability and sign-in access.",Settings:"Integrations and open-access checks.",Account:"Your sign-in and password.",Library:"A folder per molecule, with a subfolder for each pull's date range.",Audit:"Who did what and when. Tamper-evident and read-only.","Review board":"Disputes between two reviewers, settled by a third. Both positions with their evidence; the decision, its rationale and who made it are kept on the record.",Signals:"Drug and event pairs under medical review: references, evidence for and against, alternative explanations, owner, due date, decision and follow-ups. Counts are context, not incidence.",Operations:"Which pull, evidence, review or delivery step is blocked and who owns it, your alert choices, and the latest restore rehearsal.","Labels & policy":"Reference documents by product, market, client and assessment type, each approved before use, and each client's policy for which reference applies.",Closeout:"Close a client week: which windows are certified as exact PMID sets, the exceptions still open, search changes waiting for approval, and the frozen client pack.",Synchrony:"The ICSR workbench: track, assign, code, sign and export case safety reports from LiteraSift articles."};
 async function exportPdf(pmids,title,subtitle){
   pmids=[...new Set(pmids)];
   if(!pmids.length)throw new Error("Nothing to export.");
@@ -18853,7 +18909,7 @@ function navStrip(navTabs,open){let el=$("tabstrip");const top=document.querySel
 function render() {
   const manager=data.viewer.role==="manager";
   if(!live.started){live.started=true;setTimeout(livePoll,1200);}else setTimeout(liveChip,0);
-  const tabs=(manager?["This Week","Dashboard","Insights","Planner","My Desk","Search & Pull","Library","My Queue","Screened"].concat(ftwOn()?["Full Text"]:[]).concat(["Allocation","All Assignments","Clients","Synchrony","Line Listing","Batches","Watchlists","Background tasks"]).concat(flagOnC("coverage_certificate")||flagOnC("query_governance")||flagOnC("frozen_pack")?["Closeout"]:[]).concat(flagOnC("adjudication")?["Review board"]:[]).concat(flagOnC("client_policy")?["Labels & policy"]:[]).concat(flagOnC("signal_register")?["Signals"]:[]).concat(flagOnC("ops_readiness")?["Operations"]:[]).concat(["Team","Admin","Audit","Settings"]):["Dashboard","Insights","Planner","My Desk","Search & Pull","Library","My Queue","Screened"].concat(ftwOn()?["Full Text"]:[]).concat(["Synchrony","Line Listing","Watchlists","Background tasks"]).concat(data.clientAdmin?["Clients"]:[]).concat(flagOnC("adjudication")?["Review board"]:[]).concat(flagOnC("signal_register")&&canMedical()?["Signals"]:[]).concat(flagOnC("ops_readiness")?["Operations"]:[])).concat(["Search","Discover"]).concat(canMedical()||(data.viewerRoles||[]).includes("qc")?["Archive"]:[]).concat(data.config.accounts?["Account"]:[]);
+  const tabs=(manager?["This Week","Dashboard","Insights","Planner","My Desk","Search & Pull","Library","My Queue","Screened"].concat(ftwOn()?["Full Text"]:[]).concat(["Allocation","All Assignments","Clients","Synchrony","Line Listing","Batches","Watchlists","Background tasks"]).concat(flagOnC("coverage_certificate")||flagOnC("query_governance")||flagOnC("frozen_pack")?["Closeout"]:[]).concat(flagOnC("adjudication")?["Review board"]:[]).concat(flagOnC("client_policy")?["Labels & policy"]:[]).concat(flagOnC("signal_register")?["Signals"]:[]).concat(flagOnC("ops_readiness")?["Operations"]:[]).concat(["Team","Admin","Audit","Settings"]):["Dashboard","Insights","Planner","My Desk","Search & Pull","Library","My Queue","Screened"].concat(ftwOn()?["Full Text"]:[]).concat(["Synchrony","Line Listing","Watchlists","Background tasks"]).concat(data.clientAdmin?["Clients"]:[]).concat(flagOnC("adjudication")?["Review board"]:[]).concat(flagOnC("signal_register")&&canMedical()?["Signals"]:[]).concat(flagOnC("ops_readiness")?["Operations"]:[])).concat(["Search"]).concat(flagOnC("local_engine")?["Safety Finder"]:[]).concat(["Discover"]).concat(canMedical()||(data.viewerRoles||[]).includes("qc")?["Archive"]:[]).concat(data.config.accounts?["Account"]:[]);
   if(!navState.init){navState.init=true;const h=decodeURIComponent(location.hash.slice(1));if(h&&tabs.includes(h))tab=h;}
   if(!tabs.includes(tab))tab=tabs[0];
   if(navState.last!==tab){const url="#"+encodeURIComponent(tab);try{if(navState.last===undefined||navState.pop)history.replaceState({tab},"",url);else history.pushState({tab},"",url);}catch(e){}if(navState.last!==undefined&&!navState.pop)window.scrollTo(0,0);navState.pop=false;navState.last=tab;}
@@ -18861,7 +18917,7 @@ function render() {
   const items=data.assignments, mine=items.filter(a=>a.reviewer===data.viewer.email);
   const open=myOpenCount();
   $("identity").innerHTML="<b>"+esc(data.viewer.name)+"</b><small>"+esc(data.viewer.email)+" · "+esc(data.viewer.role)+"</small>";
-  const NAVG={"This Week":0,Dashboard:0,Insights:0,Planner:0,Allocation:0,"My Desk":1,"My Queue":1,Screened:1,"Full Text":1,Synchrony:1,"Line Listing":1,"All Assignments":1,"Review board":1,Signals:0,Operations:1,"Search & Pull":2,Search:2,Discover:2,Library:2,Batches:2,Watchlists:2,"Background tasks":2,Closeout:2,"Labels & policy":2,Archive:2,Clients:3,Team:3,Admin:3,Audit:3,Settings:3,Account:3}, NAVL=["Plan","Work","Sources","Team and settings"];curTabs=tabs;
+  const NAVG={"This Week":0,Dashboard:0,Insights:0,Planner:0,Allocation:0,"My Desk":1,"My Queue":1,Screened:1,"Full Text":1,Synchrony:1,"Line Listing":1,"All Assignments":1,"Review board":1,Signals:0,Operations:1,"Search & Pull":2,Search:2,"Safety Finder":2,Discover:2,Library:2,Batches:2,Watchlists:2,"Background tasks":2,Closeout:2,"Labels & policy":2,Archive:2,Clients:3,Team:3,Admin:3,Audit:3,Settings:3,Account:3}, NAVL=["Plan","Work","Sources","Team and settings"];curTabs=tabs;
   const navTabs=tabs.map((x,i)=>[x,i]).sort((a,b)=>(NAVG[a[0]]||0)-(NAVG[b[0]]||0)||a[1]-b[1]).map(x=>x[0]);
   let lastG=-1;
   $("nav").innerHTML=navTabs.map(x=>{const g=NAVG[x]||0,head=g!==lastG?'<div class="navlabel">'+NAVL[g]+'</div>':"";lastG=g;return head+'<button class="navbtn" title="'+x+'" data-tab="'+x+'" '+(x===tab?'aria-current="page"':'')+'>'+ic(x)+'<span class="nl">'+x+'</span>'+(x==="My Queue"&&open?'<span class="n">'+open+"</span>":"")+'</button>';}).join("");
@@ -19043,6 +19099,7 @@ function render() {
     panel("Your account",'<div class="row"><span>Name</span><b>'+esc(data.viewer.name)+'</b></div><div class="row"><span>Email</span><b>'+esc(data.viewer.email)+'</b></div><div class="row"><span>Role</span>'+badge(data.viewer.role,data.viewer.role==="manager"?"blue":"")+'</div>');
   if(tab==="Admin")html=adminHtml();
   if(tab==="Search")html=searchHtml();
+  if(tab==="Safety Finder")html=sfHtml();
   if(tab==="Discover")html=discoverHtml();
   if(tab==="Archive")html=archiveHtml();
   if(tab==="Clients")html=clientsHtml();
@@ -20062,7 +20119,7 @@ async function portalPage(request, env, path) {
 }
 // LiteraSift 3.0: the design tokens (--ls-*) and the 3.0 workspace script are added after the main page script. They are joined here, outside
 // the page template, so the script source needs no template escaping; a replacer function keeps "$" sequences in it literal.
-const appPage = html.replace("</script></html>", () => "</script><style>" + tokensCss(":root") + WORKBENCH_CSS + OPS_CSS + P1_CSS + P2_CSS + P4_CSS + FULLTEXT_CSS + ALLOCATION_CSS + SCREENING_CSS + MOBILE_CSS + "</style><script>" + WORKBENCH_SCRIPT + "</script><script>" + OPS_SCRIPT + "</script><script>" + P1_SCRIPT + "</script><script>" + P2_SCRIPT + P3_SCRIPT + P4_SCRIPT + FULLTEXT_SCRIPT + ALLOCATION_SCRIPT + "\n" + SCREENING_SCRIPT + "\n" + MOBILE_SCRIPT + "</script></html>");
+const appPage = html.replace("</script></html>", () => "</script><style>" + tokensCss(":root") + WORKBENCH_CSS + OPS_CSS + P1_CSS + P2_CSS + P4_CSS + FULLTEXT_CSS + ALLOCATION_CSS + SCREENING_CSS + SAFETY_CSS + MOBILE_CSS + "</style><script>" + WORKBENCH_SCRIPT + "</script><script>" + OPS_SCRIPT + "</script><script>" + P1_SCRIPT + "</script><script>" + P2_SCRIPT + P3_SCRIPT + P4_SCRIPT + FULLTEXT_SCRIPT + ALLOCATION_SCRIPT + "\n" + SCREENING_SCRIPT + "\n" + SAFETY_SCRIPT + "\n" + MOBILE_SCRIPT + "</script></html>");
 // P2: the light queue page (fast_queue flag). It carries no data; the list comes from /api/p2/queue.
 const QUEUE_PAGE = queuePage(tokensCss(":root"));
 export default {
