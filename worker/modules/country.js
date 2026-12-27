@@ -308,6 +308,39 @@ function fromText(title, abstract) {
     for (const m of names) { const before = s.slice(Math.max(0, m.at - 70), m.at); if (!LEAD.test(before) || TRADE.test(before)) continue; if (one && CASE.test(s)) return { patient:say(m.c) }; if (!i || STUDY.test(s)) study ||= say(m.c); } }
   return { study };
 }
+// The full text. It also talks about other people's patients, and the reference marks are not always kept, so only the article's own
+// parts are read (case, methods, results, ethics), never the introduction or the discussion, and nothing in a review.
+// Without headings a sentence must say itself that it is about this article.
+export const TEXT_PLACE_VERSION = 1;
+const OTHER_PART = /\b(?:introduction|background|discussion|conclusions?|comments?|literature|previous|references|bibliography|acknowledge?ments?|funding|conflicts?|competing|contributions?|limitations?|abbreviations|supplement\w*|appendix|abstract|summary|keywords?|key words)\b/i;
+const OWN_PART = /\b(?:methods?|methodology|materials?|patients?|participants?|subjects?|cases?|presentation|setting|study (?:design|population|area|site|period)|results?|findings|ethic\w*|data (?:source|collection)s?|population|informed consent)\b/i;
+const HEADING = /^[ \t]*(?:(?:\d{1,2}|[IVX]{1,4})(?:\.\d{1,2})*[.)]?[ \t]+)?((?:abstract|summary|key ?words|introduction|background|literature review|review of (?:the )?literature|(?:patients?|materials?|subjects?|participants?)(?: and|,| &)? methods?|methods?(?: and (?:materials?|patients?|subjects?))?|methodology|study (?:design|population|area|site|setting)(?: and \w+)?|setting|participants|patients|case(?: (?:reports?|presentations?|descriptions?|history|series|study))?(?: \d)?|clinical (?:case|presentation)|results?(?: and discussion)?|findings|discussion(?: and conclusions?)?|comments?|conclusions?|limitations?|references|bibliography|acknowledge?ments?|funding|conflicts? of interests?|competing interests?|(?:authors?'? )?contributions?|ethic\w*(?: (?:approval|statement|considerations?|declarations?))?(?: and (?:informed )?consent[\w ]*)?|informed consent))[ \t]*[.:]?[ \t]*$/gimu;
+const CITED = /\bet al\b|\[\d{1,3}(?:\s*[,\u2013-]\s*\d{1,3})*\]|\([^()]{2,60},? (?:19|20)\d\d[a-z]?\)|\b(?:previous(?:ly)?|earlier|other|another|similar|several|prior|published|literature|reported (?:by|in|from)|according to|in contrast|compared (?:with|to)|systematic review|meta-analysis)\b/i;
+const VENDOR = /\b(?:Inc|Ltd|GmbH|Corp|LLC|Co\.|S\.A\.|software|version \d|SPSS|Stata|SAS Institute|kits?|reagents?|purchased|supplied by|manufactur\w*|assays?|analy[sz]er|guide(?:lines?)? for)\b/;
+const ETHICS = /\b(?:ethic\w*|institutional review board|IRB|review committee)\b/i, OURS = /\b(?:our|we|this|the present|the current)\b[^.]{0,80}\b(?:study|case|hospital|cent(?:er|re)|clinic|department|institution|patients?|cohort|survey|trial|report|recruited|enrolled|included|conducted)\b/i;
+const CAME = /\b(?:presented|admitted|referred|brought|attended|hospitali[sz]ed|visited|treated|seen|living|resident|residing|native|from)\b/i;
+function ownParts(input) {
+  if (input.sections) return input.sections.filter(x => x.level > 0 || x.path === "Body").map(x => { const path = String(x.path || x.title || ""), body = x.paragraphs.join("\n"); return path === "Body" || !(OTHER_PART.test(path) || OWN_PART.test(path)) ? { t:body, own:false } : OTHER_PART.test(path) ? null : { t:body, own:true }; }).filter(Boolean);
+  const text = String(input.text || "").slice(0, 600000).replace(/[\u2018\u2019]/g, "'"), heads = [...text.matchAll(HEADING)], parts = heads.map((m, i) => ({ h:m[1], t:text.slice(m.index + m[0].length, heads[i + 1]?.index ?? text.length) }));
+  const own = parts.filter(x => !OTHER_PART.test(x.h) && OWN_PART.test(x.h)); if (own.length) return own.map(x => ({ t:x.t, own:true }));
+  const end = parts.find(x => /^(?:references|bibliography)/i.test(x.h)); return [{ t:end ? text.slice(0, text.indexOf(end.t)) : text, own:false }];
+}
+// input: { sections, authors } of a parsed XML, or { text }; review: the article is a review. Returns { p, s, a }: patient, study, author, each { c, t } or absent.
+export function placeInFullText(input, review = false) {
+  const out = {};
+  if (!review) for (const part of ownParts(input)) { for (const raw of part.t.replace(/-\n(?=\p{Ll})/gu, "").replace(/\s+/g, " ").split(/(?<=[.!?])\s+(?=[A-Z])/)) {
+    if (raw.length < 20 || raw.length > 900 || CITED.test(raw) || VENDOR.test(raw)) continue; const s = tidy(raw), names = namesIn(s), people = names.length ? [] : peopleIn(s); if (!names.length && !people.length) continue;
+    const say = c => ({ c, t:raw.trim().slice(0, 200) }), one = ONE.test(s) && CASE.test(s) && (part.own || CAME.test(s)), ok = part.own || OURS.test(s), ethics = ETHICS.test(s);
+    const led = names.find(m => { const before = s.slice(Math.max(0, m.at - 70), m.at); return LEAD.test(before) && !TRADE.test(before); });
+    if (one && (led || people[0])) { out.p = say((led || people[0]).c); return addAuthor(out, input); }
+    if (!out.s && ok && ((led && STUDY.test(s)) || (ethics && names.length))) out.s = say((led || names[names.length - 1]).c); } }
+  return addAuthor(out, input);
+}
+// The author's address from the full text, for an article whose PubMed record has none.
+function addAuthor(out, input) {
+  const lines = input.authors ? input.authors.flatMap(x => x.affiliations || []) : String(input.text || "").slice(0, 4000).split("\n").filter(l => l.length < 400 && /\b(?:Universit\w*|Hospital|Department|Institute|School|College|Facult\w*|Cent(?:er|re))\b/.test(l) && /,/.test(l) && !/\b(?:was|were|had|is|are)\b/.test(l));
+  for (const l of lines) { const x = fromAffiliation(l); if (x && x.sure) { out.a = { c:x.c, t:l.trim().slice(0, 200) }; break; } } return out;
+}
 const JOURNAL_NAMES = { "korea (south)":"South Korea", "korea":"South Korea", "china (republic : 1949- )":"Taiwan", "russia (federation)":"Russia", "russia (pre-1917)":"Russia", "germany (west)":"Germany", "germany (east)":"Germany", "congo (democratic republic)":"DR Congo", "ireland":"Ireland", "georgia (republic)":"Georgia", "yugoslavia":"Serbia", "czechoslovakia":"Czech Republic", "ussr":"Russia", "macedonia (republic)":"North Macedonia", "bosnia and hercegovina":"Bosnia and Herzegovina" };
 export const canonical = name => { const s = String(name || "").trim(); if (!s) return ""; if (JOURNAL_NAMES[s.toLowerCase()]) return JOURNAL_NAMES[s.toLowerCase()]; if (NAME.has(s)) return NAME.get(s); const k = s.toLowerCase(); for (const [n, c] of NAME) if (n.toLowerCase() === k) return c; return ""; };
 // "Indian journal of ..." names its country when PubMed's own field is missing.
@@ -316,17 +349,20 @@ const fromJournal = t => { const s = String(t || ""), m = findName(s)[0]; return
 function read(a) {
   const text = fromText(a.title, a.abstract), first = String(a.affiliation || ""), all = [...new Set([...(a.affiliations || []), ...(a.authorDetails || []).flatMap(x => x.affiliations || [])].filter(Boolean))];
   const split = s => String(s).split(/;/).map(x => x.trim()).filter(Boolean), of = l => l.flatMap(split).map(x => ({ ...(fromAffiliation(x) || {}), t:x.slice(0, 200) })).filter(x => x.c), F = of([first]), O = of(all), also = [...new Set([...F, ...O].map(x => x.c))];
-  const put = (n, b, t = "") => ({ n, b, t, all:[...new Set([n, ...also])] });
+  const full = a.textPlace || {}, put = (n, b, t = "", f = false) => ({ n, b, t, ...(f ? { f:true } : {}), all:[...new Set([n, ...also])] });
   if (text.patient) return put(text.patient.c, "patient", text.patient.t); if (a.patientCountry?.name) return put(canonical(a.patientCountry.name) || a.patientCountry.name, "patient", String(a.patientCountry.evidence || "").slice(0, 200));
-  if (text.study) return put(text.study.c, "study", text.study.t);
+  if (full.p) return put(full.p.c, "patient", full.p.t, true);
+  if (text.study) return put(text.study.c, "study", text.study.t); if (full.s) return put(full.s.c, "study", full.s.t, true);
   const sure = F.find(x => x.sure); if (sure) return put(sure.c, "author", sure.t); if (a.affiliationCountry) return put(canonical(a.affiliationCountry) || a.affiliationCountry, "author", first.slice(0, 200));
   const other = O.find(x => x.sure); if (F.length) return put(F[0].c, "clue", F[0].t); if (other) return put(other.c, "coauthor", other.t); if (O.length) return put(O[0].c, "clue", O[0].t);
+  if (full.a) return put(full.a.c, "clue", full.a.t, true);
   const j = canonical(a.journalCountry) || String(a.journalCountry || "").trim() || fromJournal(a.journal); return j ? { n:j, b:"journal", t:a.journalCountry ? "The journal is published there. The article names no country." : "Read from the journal's name.", all:[] } : { n:"", b:"", t:"", all:[] };
 }
 const memo = new Map(), size = v => typeof v === "string" ? v.length : Array.isArray(v) ? v.length : 0;
+// f:true when the full text says it, not the record.
 // { n:country or "", b:a key of BASIS or "", t:the words it rests on, all:every country the event or the authors point to (never the journal's) }
 export function placeOf(a) {
   if (!a) return { n:"", b:"", t:"", all:[] };
-  const sig = [size(a.title), size(a.abstract), size(a.affiliation), size(a.affiliations), size(a.authorDetails), a.affiliationCountry || "", a.patientCountry?.name || "", a.journalCountry || ""].join("|"), k = a.id || "", hit = k && memo.get(k); if (hit && hit.sig === sig && hit.title === a.title) return hit.p;
+  const sig = [size(a.title), size(a.abstract), size(a.affiliation), size(a.affiliations), size(a.authorDetails), a.affiliationCountry || "", a.patientCountry?.name || "", a.journalCountry || "", a.textPlace?.key || ""].join("|"), k = a.id || "", hit = k && memo.get(k); if (hit && hit.sig === sig && hit.title === a.title) return hit.p;
   const p = read(a); if (k) { if (memo.size > 60000) memo.clear(); memo.set(k, { sig, title:a.title, p }); } return p;
 }

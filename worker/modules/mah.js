@@ -41,11 +41,11 @@ export function createMah(table) {
   function read(article) {
     const cut = [], places = [], raw = [...new Set([...(article.affiliations || []), article.affiliation, ...(article.authorDetails || []).flatMap(a => a.affiliations || [])].filter(Boolean))];
     for (const text of raw) { if (text.length >= AFFILIATION_CUT) cut.push(text); for (const part of text.split(/;/)) { const c = ofAffiliation(part); if (c) places.push(c); } }
-    return { affiliations:[...new Set(places)], patient:article.patientCountry?.name || "", title:[...new Set(named(article.title, true))], abstract:[...new Set(named(article.abstract, true))], incomplete:cut.length > 0 || (article.affiliations || []).length >= AFFILIATIONS_MAX };
+    return { affiliations:[...new Set(places)], patient:article.patientCountry?.name || "", full:[article.textPlace?.p, article.textPlace?.s].filter(Boolean).flatMap(x => named(x.c, false).slice(0, 1)), title:[...new Set(named(article.title, true))], abstract:[...new Set(named(article.abstract, true))], incomplete:cut.length > 0 || (article.affiliations || []).length >= AFFILIATIONS_MAX };
   }
   const memo = new Map();
   function facts(article) {
-    const sig = [(article.affiliations || []).length, (article.affiliation || "").length, (article.authorDetails || []).length, (article.title || "").length, (article.abstract || "").length, article.patientCountry?.name || ""].join("|"), hit = memo.get(article.id);
+    const sig = [(article.affiliations || []).length, (article.affiliation || "").length, (article.authorDetails || []).length, (article.title || "").length, (article.abstract || "").length, article.patientCountry?.name || "", article.textPlace?.key || ""].join("|"), hit = memo.get(article.id);
     if (hit && hit.sig === sig && hit.title === article.title) return hit.f;
     const f = read(article); if (memo.size > 60000) memo.clear(); memo.set(article.id, { sig, title:article.title, f }); return f;
   }
@@ -54,7 +54,7 @@ export function createMah(table) {
     if (!article) return { s:"unknown", c:"", by:"" };
     const f = facts(article), want = new Set(countries), pick = l => l.find(c => want.has(c));
     if (f.patient && want.has(f.patient)) return { s:"in", c:f.patient, by:"patient" };
-    for (const [list, by] of [[f.affiliations, "author affiliation"], [f.title, "title"], [f.abstract, "abstract"]]) { const c = pick(list); if (c) return { s:"in", c, by }; }
+    for (const [list, by] of [[f.affiliations, "author affiliation"], [f.title, "title"], [f.abstract, "abstract"], [f.full, "full text"]]) { const c = pick(list); if (c) return { s:"in", c, by }; }
     return f.affiliations.length && !f.incomplete ? { s:"out", c:f.affiliations[0], by:"author affiliation" } : { s:"unknown", c:"", by:"" };
   }
   // The names to look for in PubMed for a list of countries, other spellings included.

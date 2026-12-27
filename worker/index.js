@@ -44,7 +44,7 @@ import { VISUAL_SCRIPT, VISUAL_CSS } from "./modules/visual-client.js";
 import { ASSIGNMENTS_SCRIPT, ASSIGNMENTS_CSS } from "./modules/assignments-client.js";
 import { ASSISTANT_SCRIPT, ASSISTANT_CSS } from "./modules/assistant-client.js";
 import { createAssistant } from "./modules/assistant.js";
-import { placeOf, BASIS } from "./modules/country.js";
+import { placeOf, BASIS, placeInFullText, TEXT_PLACE_VERSION } from "./modules/country.js";
 import { createMah, mahCountriesOf } from "./modules/mah.js";
 import { createMahList, ingredientsOf } from "./modules/mah-list.js";
 import { createSafetyEngine, parseQuestion, drugQuery, countryQuery, wordQuery, GOALS } from "./modules/safety-engine.js";
@@ -4448,8 +4448,8 @@ const STAGES = ["screening", "qc", "medical_review", "closed"];
 const STAGE_LABEL = { screening:"Screening", qc:"QC", medical_review:"Medical review", closed:"Closed" };
 // The page data carries every article, so the long abstract is left out and fetched when an article is opened (POST /api/abstracts).
 // The page also gets the article's country: n name, b basis, t the sentence for a patient or study country, o other countries of its authors.
-function slimArticle(a) { if (!a) return a; const p = placeOf(a), o = p.all.filter(c => c !== p.n).slice(0, 6), place = { n:p.n, b:p.b, ...(p.b === "patient" || p.b === "study" ? { t:p.t } : {}), ...(o.length ? { o } : {}) };
-  if (typeof a.abstract !== "string" || a.abstract.length < 200) return { ...a, place }; const { abstract, ...rest } = a; return { ...rest, hasAbstract:true, place }; }
+function slimArticle(a) { if (!a) return a; const p = placeOf(a), o = p.all.filter(c => c !== p.n).slice(0, 6), place = { n:p.n, b:p.b, ...(p.f ? { f:1 } : {}), ...(p.b === "patient" || p.b === "study" ? { t:p.t } : {}), ...(o.length ? { o } : {}) };
+  if (typeof a.abstract !== "string" || a.abstract.length < 200) { const { textPlace:_, ...all } = a; return { ...all, place }; } const { abstract, textPlace:_, ...rest } = a; return { ...rest, hasAbstract:true, place }; }
 function stageOf(a) {
   if (a.stage) return a.stage;
   if (!a.disposition) return "screening";
@@ -7406,6 +7406,22 @@ function settleEvidence(env, ids) {
   if (env.DEFER_EVIDENCE === "1") { Promise.resolve().then(() => collectEvidence(env, ids)).catch(() => {}); return Promise.resolve(null); }
   return collectEvidence(env, ids);
 }
+// The country the stored full text gives, kept with the article as { key, p, s, a } (patient, study, author), each with its sentence. The article
+// list does not hold the texts, so they are read once here, and again only when the file changes. Returns how many are still to be read.
+const textPlaceKey = a => a.evidence?.parsed?.key || a.fullTextTextKey ? TEXT_PLACE_VERSION + "|" + (a.evidence?.parsed?.sha256 || a.evidence?.fulltext?.sha256 || a.fullTextTextKey) : "";
+const needsTextPlace = a => { const k = textPlaceKey(a); return Boolean(k) && a.textPlace?.key !== k; };
+async function readTextPlaces(env, ids, limit = 150) {
+  const { state } = await load(env), due = (ids ? ids.map(id => state.articles[id]).filter(Boolean) : Object.values(state.articles)).filter(needsTextPlace), done = [];
+  for (const a of due.slice(0, limit)) {
+    let input = null;
+    try { const o = a.evidence?.parsed?.key ? await env.BUCKET.get(a.evidence.parsed.key) : null; if (o) input = JSON.parse(await o.text());
+      if (!input?.sections?.length) { const t = a.fullTextTextKey ? await env.BUCKET.get(a.fullTextTextKey) : null; if (t) input = { ...(input || {}), sections:null, text:await t.text() }; } } catch { /* an unreadable file gives no country */ }
+    const types = (a.pubTypes || []).join(" "), review = /review|meta-analysis|editorial|comment/i.test(types) && !/case reports?/i.test(types) || /\b(?:systematic|narrative|scoping|literature) review\b|\bmeta-analysis\b/i.test(a.title || "") && !/\bcase\b/i.test(a.title || "");
+    done.push([a.id, { key:textPlaceKey(a), ...(input ? placeInFullText(input, review) : {}) }]);
+  }
+  if (done.length) await write(env, d => { for (const [id, p] of done) if (d.articles[id]) d.articles[id].textPlace = p; });
+  return due.length - done.length;
+}
 async function collectEvidence(baseEnv, ids, opts = {}) {
   // The background backlog never competes with a pull for NCBI's rate limit or for the data file: while a pull runs, it waits (a named batch still runs).
   if (!ids && [...pullJobs.values()].some(j => j.state === "running")) return { processed:0, queued:1, paused:true };
@@ -7557,7 +7573,8 @@ async function collectEvidence(baseEnv, ids, opts = {}) {
     const intake = await write(env, data => icsrIntake(data, "system", a => syncModeFor(data, a.portfolio)!=="active", 50, "", splits));
     if (intake.created.length) await audit(env, { by:"system", action:"case.intake", target:intake.created.length + " cases", detail:{ cases:intake.created.join(", "), source:"automatic, articles with stored full text" } });
   }
-  const queued = articles.filter(a=>needsFullText(a) || needsScreen(a) || needsRetraction(a) || needsOa(a) || needsEntities(a) || needsLinks(a) || needsPdfText(a) || needsSmpc(a) || needsDetect(a)).length;
+  const placesLeft = await evidenceWriteLock(() => readTextPlaces(baseEnv, ids)).catch(() => 0);
+  const queued = placesLeft + articles.filter(a=>needsFullText(a) || needsScreen(a) || needsRetraction(a) || needsOa(a) || needsEntities(a) || needsLinks(a) || needsPdfText(a) || needsSmpc(a) || needsDetect(a)).length;
   if (!ids) await write(env, d => { d.evidenceQueue = { lastPassAt:new Date().toISOString(), processed:pending.length, queued }; });
   return {processed:pending.length, queued, unattempted:articles.filter(a=>!a.evidenceAttempt).length,
     screenshotConfigured:enabled, unpaywallConfigured:Boolean(env.UNPAYWALL_EMAIL), grobidConfigured:Boolean(env.GROBID_URL)};
@@ -8660,6 +8677,7 @@ async function attachFullText(env, state, id, article, body, email, docx = null)
     try { const built = await buildFullTextEvidence(env, id, { ...article, ...status }, Boolean(text)); if (built) { evidencePatch = built.patch; if (built.text) text = built.text; } } catch { /* best effort */ }
     Object.assign(status, applyDetection({ ...article, ...status }, molecules, ime, state.settings?.imePromotions || [], text));
     const moved = await write(env, data => { Object.assign(data.articles[id], status); if (evidencePatch) data.articles[id].evidence = { ...(data.articles[id].evidence || {}), ...evidencePatch }; return fullTextArrived(data, [id], { by:email, uploaded:true }); });
+    await readTextPlaces(env, [id]).catch(() => 0);
     await auditReturned(env, moved, email);
     await audit(env, { by:email, action:"upload.fulltext", target:"PMID " + id, detail:{ type:ext, bytes:bytes.length, text_read:Boolean(text) } });
     return { ok:true, textRead:Boolean(text), events:(status.events || []).length, ...(moved.length ? { returned:moved.length } : {}) };
@@ -17656,9 +17674,9 @@ const levelColor={High:"red",Medium:"amber",Low:""};
 const artCitation=a=>{const au=((a&&a.authors)||[]).filter(Boolean),names=au.slice(0,6).join(", ")+(au.length>6?", et al":"");return [names,String((a&&a.title)||"").replace(/\.+$/,""),a&&a.journal,a&&(a.date||a.pubDate)].filter(Boolean).map(x=>String(x).trim()).join(". ")+".";};
 const artCountry=a=>(a&&a.place&&a.place.n)||(a&&a.patientCountry&&a.patientCountry.name)||(a&&a.affiliationCountry)||(a&&a.journalCountry)||"";
 const PLACE_BY={patient:"patient (from the text)",study:"study setting (from the text)",author:"first author affiliation",coauthor:"co-author affiliation",clue:"read from the author address",journal:"journal only, the article names no country"},PLACE_TAG={patient:"patient",study:"study",author:"author",coauthor:"co-author",clue:"address",journal:"journal"};
-const artCountryBasis=a=>a&&a.place&&a.place.n?PLACE_BY[a.place.b]||"":a&&a.patientCountry&&a.patientCountry.name?"patient (from the abstract)":a&&a.affiliationCountry?"first author affiliation":a&&a.journalCountry?"journal":"";
+const artCountryBasis=a=>a&&a.place&&a.place.n?(a.place.f?(a.place.b==="patient"?"patient":a.place.b==="study"?"study setting":"author address")+" (from the full text)":PLACE_BY[a.place.b]||""):a&&a.patientCountry&&a.patientCountry.name?"patient (from the abstract)":a&&a.affiliationCountry?"first author affiliation":a&&a.journalCountry?"journal":"";
 // The country of an article in one tag, always with what it rests on. Used in every list.
-const placeTag=a=>{const c=artCountry(a),b=(a&&a.place&&a.place.b)||(a&&a.patientCountry&&a.patientCountry.name?"patient":a&&a.affiliationCountry?"author":"journal");return c?'<span class="plc p-'+b+'" title="'+esc((a.place&&a.place.t)||"Country: "+artCountryBasis(a))+'"><b>'+esc(c)+'</b> '+PLACE_TAG[b]+'</span>':'<span class="plc none" title="The article, its authors and its journal record name no country">Country not stated</span>';};
+const placeTag=a=>{const c=artCountry(a),b=(a&&a.place&&a.place.b)||(a&&a.patientCountry&&a.patientCountry.name?"patient":a&&a.affiliationCountry?"author":"journal");return c?'<span class="plc p-'+b+'" title="'+esc((a.place&&a.place.t)||"Country: "+artCountryBasis(a))+'"><b>'+esc(c)+'</b> '+PLACE_TAG[b]+(a.place&&a.place.f?", full text":"")+'</span>':'<span class="plc none" title="The article, its authors and its journal record name no country">Country not stated</span>';};
 const maColor={Authorised:"green",Withdrawn:"red","Not authorised":"red","Under review":"amber"};
 const maOf=(molecule,country)=>(data.config.ma||[]).find(e=>e.molecule.toLowerCase()===String(molecule||"").toLowerCase()&&e.country===country);
 const maChip=(molecules,country)=>{if(!(data.config.ma||[]).length||!country)return "";const m=(molecules||[])[0],e=maOf(m,country);

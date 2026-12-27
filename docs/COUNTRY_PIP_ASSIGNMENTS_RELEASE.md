@@ -11,7 +11,6 @@
 ## Limits
 - Pip works by word rules, not a trained model. A filter finds articles that *mention* a term and do not deny it. It is not a coded event or a causality judgement, and the words are not MedDRA terms.
 - A country taken from an author or a journal is not the country of the event. It is labelled so, and does not change the MAH check, which is unchanged.
-- A country in the full text only is not read yet.
 
 ## Tests
 `test/country.test.mjs`, `test/pip-parameters.test.mjs`. Synthetic articles only.
@@ -20,4 +19,13 @@
 New: `worker/modules/country.js`, `worker/modules/pip-parameters.js`. Changed: `worker/index.js`, `assistant.js`, `assistant-client.js`, `assignments-client.js`, `mobile-client.js`, `queue-filter.js`, `flags.js`.
 
 ## Migration and rollback
-No migration: the country is worked out when read and stored nowhere. Roll back with `git revert` of the release commits; the earlier list and no Pip are also available by switching off "New assignments list" and "Pip, the assistant" in Settings.
+No migration: the country is worked out when read and stored nowhere, except what a full text says (below). Roll back with `git revert` of the release commits; the earlier list and no Pip are also available by switching off "New assignments list" and "Pip, the assistant" in Settings.
+
+## Added: the country from the full text
+- Stored full texts (fetched or uploaded) are read in the background for the patient's country, the study's country and, when PubMed has no address, the author's. Texts already stored are read too, 150 per pass. The tag says "full text" and the sentence is under "Abstract and details".
+- Order: patient in the abstract, patient in the full text, study in the abstract, study in the full text, authors, address in the full text, journal.
+- Only the article's own parts are read (case, methods, results, ethics). The introduction, the discussion, sentences about other people's work, suppliers, and all reviews are skipped. Without headings a sentence must speak of "our" or "this" study or patient.
+- **MAH check:** a patient or study country in the full text that is on the client's list now brings the article inside. It never takes an article out.
+- Stored: one small field per article, `textPlace` (countries and their sentences). Additive; older code ignores it.
+- Limits: a scanned PDF without readable text gives nothing. Word rules can miss an unusual sentence.
+- Tests: `test/country-fulltext.test.mjs`.
