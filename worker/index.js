@@ -9,7 +9,7 @@ import { OVERLAP_DEFAULTS, overlapDays, manifestOf, gzipJson, heatmap, gapInterv
 import { controller as ncbiController, buildRequest as buildNcbiRequest, parseRetryAfter, NcbiError, backoffMs as ncbiBackoff } from "./modules/ncbi-controller.js";
 import { labelIndicationCheck, bestStatus, IND_STATUS } from "./modules/indication.js";
 import { citationRow, citationSearchFields, citationMatches, citationFacets, citationTable, CITATION_PREFIXES } from "./modules/citation-fields.js";
-import { lifecycleSnapshot, diffLifecycle, queueLifecycleEvents } from "./modules/lifecycle.js";
+import { lifecycleSnapshot, diffLifecycle, queueLifecycleEvents, CLOSING_STATUSES, decidedStatus } from "./modules/lifecycle.js";
 import { recordRev } from "./modules/models.js";
 import { v3Api } from "./modules/v3-api.js";
 import { intelApi, makeExecutor } from "./modules/intel/intel-api.js";
@@ -280,13 +280,13 @@ function dashboardItems(state, viewer, opts = {}) {
 // ---- Requests for a full text or a translation, raised from any of the three workflows (screening, QC, medical review) and counted on each dashboard. ----
 const DOC_KIND = { fulltext:"Full text", translation:"Translation" };
 const docWorkflow = a => ({ screening:"screening", qc:"qc", medical_review:"medical" })[stageOf(a)] || "screening";
-function addDocRequest(d, a, kind, by, note) {
+function addDocRequest(d, a, kind, by, note, quiet = false) {
   const list = (d.docRequests ||= []);
   if (list.some(r => r.assignmentId === a.id && r.kind === kind && r.status === "open")) return null;
   const at = new Date().toISOString(), art = d.articles?.[a.pmid] || {}, r = { id:crypto.randomUUID(), assignmentId:a.id, pmid:a.pmid, portfolio:a.portfolio, client:clientIdFor(d, a), molecules:a.molecules || [], kind, workflow:docWorkflow(a), by, ird:irdOf(d, a), note:String(note || "").trim().slice(0, 500), at, status:"open" };
   list.push(r);
   const who = d.profiles?.find(p => p.email === by)?.name || by, title = String(art.title || "PMID " + a.pmid).slice(0, 110);
-  for (const m of d.profiles || []) if (m.role === "manager" && m.active && m.email !== by) pushNote(d, m.email, { kind:"work", title:DOC_KIND[kind] + " requested by " + who, text:title + " · IRD " + r.ird + (r.note ? " · " + r.note : ""), tab:"Dashboard" });
+  if (!quiet) for (const m of d.profiles || []) if (m.role === "manager" && m.active && m.email !== by) pushNote(d, m.email, { kind:"work", title:DOC_KIND[kind] + " requested by " + who, text:title + " · IRD " + r.ird + (r.note ? " · " + r.note : ""), tab:"Dashboard" });
   return r;
 }
 function docRequestRows(state, viewer, { workflow = "", kind = "", status = "open" } = {}) {
@@ -5753,6 +5753,7 @@ function signPolicyProblems(state, kind, record, meaning, viewer, manager) {
   if (activeSignature(record)) problems.push("Already signed. A manager must supersede the signature before it can change.");
   if (meaning.approval && (settings.esignApprovers || "manager") === "manager" && !manager) problems.push("Only managers may sign approvals (this can be changed in Settings).");
   if (kind === "case" && meaning.approval && settings.esignFourEyes === true && record.createdBy === viewer.email) problems.push("Four-eyes rule: the person who created the case cannot approve it.");
+  if (kind === "screening" && flagOn(state, "decision_required") && !record.disposition?.value) problems.push("Record a screening decision before signing.");
   if (kind === "case") {
     const local = localAssessment(record.data);
     if (meaning.status === "Ready for medical review" && !local.qc.ready_for_medical_review) problems.push("Not ready for medical review yet. " + (local.validity.missing.length ? "Missing: " + local.validity.missing.join(", ") + ". " : "") + local.qc.findings.filter(f => f.severity === "major" || f.severity === "critical").slice(0, 3).map(f => f.title).join("; "));
@@ -8759,6 +8760,28 @@ async function apiCore(request, env, path) {
   if (path === "/api/bulk-status" && viewer) {
     if (!["Pending","In review","Complete","Full text needed"].includes(body.status)) return json({error:"Invalid status."},400);
     const ids = new Set(Array.isArray(body.ids) ? body.ids.map(String).slice(0, 5000) : []);
+    // Flag decision_required: nothing is closed in bulk, and "Full text needed" is recorded as each article's screening decision. An article that already
+    // has a decision, waits for QC, is signed or is with an adjudicator is left alone and counted as skipped.
+    if (flagOn(state, "decision_required") && CLOSING_STATUSES.includes(body.status)) {
+      if (body.status === "Complete") return json({ error:"Articles cannot be completed in bulk without a decision. Record the screening decision for each article." }, 409);
+      const at = new Date().toISOString(), note = "Flagged for manual retrieval";
+      const done = await write(env, data => {
+        const pmids = []; let skipped = 0;
+        for (const a of data.assignments) {
+          if (!ids.has(a.pmid) || a.archived || (!manager && a.reviewer !== email)) continue;
+          if (a.disposition || a.qc?.status === "pending" || CLOSING_STATUSES.includes(a.status) || activeSignature(a) || (flagOn(data, "adjudication") && (P1.openDispute(data.adjudications, "screening", a.id, "validity") || P1.adjudicatedValue(data.adjudications, "screening", a.id, "validity")))) { skipped++; continue; }
+          (a.history ||= []).push({ status:a.status, note:"Disposition: full_text_needed - " + note, by:email, at });
+          a.disposition = { value:"full_text_needed", reason:"", note, by:email, at, evidence:evidenceRef(data.articles[a.pmid]) };
+          a.status = decidedStatus(a); delete a.stage; delete a.routedToMedical;
+          addDocRequest(data, a, "fulltext", email, note, true); pmids.push(a.pmid);
+        }
+        // One notice for the batch, not one per article.
+        if (pmids.length) for (const m of data.profiles || []) if (m.role === "manager" && m.active && m.email !== email) pushNote(data, m.email, { kind:"work", title:"Full text requested for " + pmids.length + " article" + (pmids.length === 1 ? "" : "s"), text:"Flagged for manual retrieval by " + (viewer.name || email), tab:"Dashboard" });
+        return { pmids, skipped };
+      });
+      if (done.pmids.length) await audit(env, { by:email, action:"review.disposition", entityType:"Assignment", entityId:done.pmids.length + " articles", detail:{ value:"full_text_needed", bulk:true, pmids:done.pmids.slice(0, 200).join(", "), skipped:done.skipped } });
+      return json({ ok:true, updated:done.pmids.length, skipped:done.skipped });
+    }
     const updated = await write(env, data => {
       let count = 0;
       for (const a of data.assignments) {
@@ -8771,7 +8794,10 @@ async function apiCore(request, env, path) {
     return json({ ok:true, updated });
   }
   if (path === "/api/review" && viewer) {
-    if (!["Pending","In review","Complete","Full text needed"].includes(body.status)) return json({error:"Invalid status."},400);
+    // Flag decision_required: this route saves the note and Pending / In review. The status an article already has may be sent back unchanged, or left out,
+    // to save a note only; closing it is refused, because that takes a recorded decision.
+    const strict = flagOn(state, "decision_required"), wantedStatus = String(body.status || "");
+    if (!["Pending","In review","Complete","Full text needed"].includes(body.status) && !(strict && ["", "Awaiting QC", "QC returned"].includes(wantedStatus))) return json({error:"Invalid status."},400);
     const reviewed = await write(env, data => {
       const item = data.assignments.find(a => a.id === body.id && mayAccess(state, viewer, a));
       if (!item) throw new Error("Assignment unavailable.");
@@ -8779,13 +8805,15 @@ async function apiCore(request, env, path) {
       // 3.0 conflict detection: a client that sends the revision it last saw is refused if someone changed the item since.
       if (typeof body.rev === "string" && body.rev && body.rev !== recordRev(item)) return { conflict:true, current:{ status:item.status, note:item.note || "", rev:recordRev(item), by:(item.history || []).slice(-1)[0]?.by || "" } };
       const before = item.status;
-      item.status = body.status;
+      if (strict && wantedStatus && wantedStatus !== before && !["Pending", "In review"].includes(wantedStatus)) return { refused:true };
+      if (!strict || wantedStatus) item.status = body.status;
       item.note = String(body.note || "").slice(0, 4000);
       (item.history ||= []).push({ status:item.status, note:item.note, by:email, at:new Date().toISOString() });
-      return { pmid:item.pmid, before, rev:recordRev(item) };
+      return { pmid:item.pmid, before, after:item.status, rev:recordRev(item) };
     });
     if (reviewed.conflict) return json({ error:"Someone else changed this article since you opened it. Reload it to see their change.", conflict:true, current:reviewed.current }, 409);
-    await audit(env, { by:email, action:"review", target:"PMID " + reviewed.pmid, detail:reviewed.before + " → " + body.status + (body.note ? " (note saved)" : "") });
+    if (reviewed.refused) return json({ error:"Record a screening decision to close this article. The status box can only set Pending or In review.", decisionRequired:true }, 409);
+    await audit(env, { by:email, action:"review", target:"PMID " + reviewed.pmid, detail:reviewed.before + " → " + reviewed.after + (body.note ? " (note saved)" : "") });
     return json({ ok:true, rev:reviewed.rev });
   }
   if (path === "/api/synchrony-stage" && service) {
@@ -12137,7 +12165,10 @@ async function apiCore(request, env, path) {
       const target = kind === "case" ? data.cases.find(c => c.id === record.id) : data.assignments.find(a => a.id === record.id);
       if (activeSignature(target)) throw new Error("Already signed.");
       (target.signatures ||= []).push(signature);
-      target.status = meaning.status;
+      // Flag decision_required: signing a screening decision keeps the status that decision and its QC imply, so a signature never closes an article waiting for QC.
+      const strict = kind === "screening" && flagOn(data, "decision_required");
+      if (strict && !target.disposition?.value) throw new Error("Record a screening decision before signing.");
+      target.status = strict ? decidedStatus(target) : meaning.status;
       if (kind === "case") target.locked = true;
       (target.history ||= []).push({ at:signature.signed_at, by:email, action:"signed: " + meaning.label });
       return target;
@@ -17182,12 +17213,12 @@ function queueView(items){
   const rset=new Map();items.forEach(a=>((artClin(a)||{}).routes||[]).forEach(r=>rset.set(r.code,r.term)));
   const clinSel=flagOnC("clinical_insights")?sel("route","Route",[["","Any route"]].concat([...rset].sort((x,y)=>x[1].localeCompare(y[1])),[["none","Not stated"]]))+sel("tto","Time to onset",[["","Any"]].concat(Q_TTO))+sel("combo","Products",[["","Any"],["Single drug","Single drug"],["With co-medication","With co-medication"],["Fixed-dose combination","Fixed-dose combination"]])+sel("timing","Timing",[["","Any"],["after_start","Onset after start"],["before","Onset before drug"],["unknown","Not stated"]])+(flagOnC("indication_check")?sel("label","Approved use",[["",'Any']].concat(INS_LABELS)):""):"";
   const t0=todayStr(),qc=(f)=>items.filter(f).length;
-  const quick=[["overdue","Overdue",qc(a=>isOpenItem(a)&&a.dueAt&&a.dueAt<t0)],["unassigned","Unassigned",qc(a=>!a.reviewer)],["qcreturned","QC returned",qc(a=>a.qc&&a.qc.status==="returned")]].map(([k,l,n])=>'<button type="button" class="qchip'+(filt.special===k?" on":"")+'" data-qspecial="'+k+'" aria-pressed="'+(filt.special===k)+'">'+l+' <b>'+n+'</b></button>').join("")+
+  const quick=[["overdue","Overdue",qc(a=>isOpenItem(a)&&a.dueAt&&a.dueAt<t0)],["unassigned","Unassigned",qc(a=>!a.reviewer)],["qcreturned","QC returned",qc(a=>a.qc&&a.qc.status==="returned")]].concat(flagOnC("decision_required")&&data.viewer.role==="manager"?[["nodecision","Closed without decision",qc(noDecision)]]:[]).map(([k,l,n])=>'<button type="button" class="qchip'+(filt.special===k?" on":"")+'" data-qspecial="'+k+'" aria-pressed="'+(filt.special===k)+'">'+l+' <b>'+n+'</b></button>').join("")+
     '<button type="button" class="qchip'+(filt.sort==="likely"?" on":"")+'" data-qlikely="1" aria-pressed="'+(filt.sort==="likely")+'">Likely cases first <b>'+qc(isLikely)+'</b></button>'+
     '<button type="button" class="qchip'+(filt.ime==="ime"?" on":"")+'" data-qime="1" aria-pressed="'+(filt.ime==="ime")+'">IME <b>'+qc(a=>(data.articles[a.pmid]||{}).imeCount>0)+'</b></button>'+
     ((filt.route||filt.tto||filt.combo||filt.label||filt.timing)?'<button type="button" class="qchip clear" data-qclinclear="1">Clear clinical filters ×</button>':"");
   const exp='<details class="menu"><summary class="btn outline">Export</summary><div class="menubox"><button data-pdf="queue" title="The filtered list as a PDF with a snapshot of each article">PDF with snapshots</button><button data-zip="queue" title="Stored full texts for the filtered list">Full texts (ZIP)</button><button data-cite="ris" data-scope="queue" title="EndNote, Zotero, Mendeley">Citations (RIS)</button><button data-retrieval="csv" title="Articles without stored full text, with DOI links">Retrieval list (CSV)</button><button data-retrieval="flag" title="Mark the listed articles without stored full text as Full text needed">Flag for manual retrieval</button></div></details>';
-  const chip=filt.special?'<button type="button" class="badge blue" data-clearspecial="1" style="cursor:pointer" title="Clear this filter">'+esc({unassigned:"Unassigned",overdue:"Overdue",qcreturned:"QC returned",qcpending:"Waiting for QC",pendingevidence:"Evidence pending"}[filt.special]||filt.special)+' ×</button>':"";
+  const chip=filt.special?'<button type="button" class="badge blue" data-clearspecial="1" style="cursor:pointer" title="Clear this filter">'+esc({unassigned:"Unassigned",overdue:"Overdue",qcreturned:"QC returned",qcpending:"Waiting for QC",pendingevidence:"Evidence pending",nodecision:"Closed without decision"}[filt.special]||filt.special)+' ×</button>':"";
   setTimeout(()=>ldLoad("q"),0);
   const t1=todayStr(),nOpen=items.filter(isOpenItem).length,nLate=items.filter(a=>isOpenItem(a)&&a.dueAt&&a.dueAt<t1).length,sumOpen=(()=>{try{return localStorage.getItem("ls-qsum2")==="1";}catch(e){return false;}})();
   return '<details class="qsum" data-qsum="1"'+(sumOpen?" open":"")+'><summary><b>Workload and clinical summary</b><span class="sub">'+items.length+' articles · '+nOpen+' open'+(nLate?' · <span style="color:var(--red);font-weight:600">'+nLate+' overdue</span>':"")+'</span></summary>'+queueStrip(items)+qClinStrip(items)+'</details>'+ldShell("q")+'<section class="qwrap"><div class="filters slim"><input data-filter="q" placeholder="Search title, PMID or molecule" value="'+esc(filt.q)+'" aria-label="Search">'+chip+sel("status","Status",[["","All"]].concat(["Pending","In review","Full text needed","Awaiting QC","QC returned","Complete"]))+clinSel+'<details class="menu"><summary class="btn outline">More filters</summary><div class="menubox wide2">'+more+'</div></details>'+exp+'</div><div class="qchips" role="group" aria-label="Quick filters">'+quick+'</div><div id="qtable">'+queueBody(applyFilter(items))+"</div></section>";
@@ -17211,7 +17242,8 @@ function clinChips(a){const c=artClin(a);if(!c||!flagOnC("clinical_insights"))re
   if(k&&k!=="Single drug"){const cm=((c.combination||{}).concomitants||[]).concat(((c.combination||{}).fixedDose||[]).map(x=>x.name));out.push('<span class="badge cc-combo" title="'+esc(k+(cm.length?": "+cm.join(", "):""))+'">'+esc(k)+'</span>');}
   return out.join("");}
 function fmtDays(d){if(d==null)return "";const n=Math.abs(d);return n<1?"under 1 day":n<60?Math.round(n)+" d":n<730?Math.round(n/30.4)+" mo":(n/365).toFixed(1)+" y";}
-const specialOk=a=>!filt.special||({unassigned:!a.reviewer,overdue:isOpenItem(a)&&a.dueAt&&a.dueAt<todayStr(),qcreturned:a.qc&&a.qc.status==="returned",qcpending:a.qc&&a.qc.status==="pending",pendingevidence:((data.monitoring||{}).pendingEvidenceIds||[]).includes(a.pmid)}[filt.special]);
+const noDecision=a=>a.status==="Complete"&&!a.disposition&&!a.stage;
+const specialOk=a=>!filt.special||({nodecision:noDecision(a),unassigned:!a.reviewer,overdue:isOpenItem(a)&&a.dueAt&&a.dueAt<todayStr(),qcreturned:a.qc&&a.qc.status==="returned",qcpending:a.qc&&a.qc.status==="pending",pendingevidence:((data.monitoring||{}).pendingEvidenceIds||[]).includes(a.pmid)}[filt.special]);
 const DISPO_LABEL={potential_icsr:"Potential ICSR",full_text_needed:"Full text needed",aggregate_safety:"Aggregate safety relevance",excluded:"Excluded"};
 const todayStr=()=>istToday(), isOpenItem=a=>!["Complete","Full text needed"].includes(a.status);
 const isLikely=a=>{const art=data.articles[a.pmid]||{},f=art.caseFacts||{};return Boolean(f.caseReport&&(f.minimum||{}).patient&&(art.events||[]).length&&(art.caseFacts.patient||{}).count!==undefined&&((art.caseFacts.patient||{}).count||1)<=1);};
@@ -19119,7 +19151,7 @@ document.addEventListener("click",event=>{
     if(!list.length){message("Every article in this list already has full text stored.");return;}
     if(target.dataset.retrieval==="flag"){
       target.disabled=true;
-      api("bulk-status",{ids:list.map(a=>a.pmid),status:"Full text needed"}).then(r=>{message(r.updated+" article"+(r.updated===1?"":"s")+" flagged.");return refresh();}).catch(e=>message(e.message,true)).finally(()=>{target.disabled=false;});
+      api("bulk-status",{ids:list.map(a=>a.pmid),status:"Full text needed"}).then(r=>{message(r.updated+" article"+(r.updated===1?"":"s")+" flagged."+(r.skipped?" "+r.skipped+" already decided or closed, left as they are.":""));return refresh();}).catch(e=>message(e.message,true)).finally(()=>{target.disabled=false;});
       return;
     }
     const cell=v=>'"'+String(v??"").replace(/^[=+@\\-]/,"'$&").replaceAll('"','""')+'"';
@@ -19327,7 +19359,12 @@ function openReview(id){
       (art.fullTextKey?'<div style="margin-top:8px"><a href="/api/full-text/'+esc(active.pmid)+'">Download full text</a>'+(art.fullTextOrigin==="Uploaded"?' <span class="sub">(uploaded by '+esc(art.fullTextUploadedBy||"")+')</span>':"")+'</div>':"")+
       closedAccessHtml(art)+(data.viewer.role==="manager"?'<div style="margin-top:12px"><button type="button" class="btn outline sm" data-articledel="'+esc(active.pmid)+'" style="color:var(--red)">Delete this article from the library</button></div>':"");
     renderDispo();loadExtraction();rvIndAuto(active.pmid);
-    $("review").elements.status.value=["Pending","In review","Full text needed","Complete"].includes(active.status)?active.status:"In review";
+    const stBox=$("review").elements.status,strictSt=flagOnC("decision_required");
+    // With "decision required" the box offers Pending, In review and the status the article has now, so saving a note never closes or reopens it.
+    const stOpts=strictSt?["Pending","In review"].concat(["Pending","In review"].includes(active.status)?[]:[active.status||"Pending"]):["Pending","In review","Full text needed","Complete"];
+    stBox.innerHTML=[...new Set(stOpts)].map(o=>'<option>'+esc(o)+'</option>').join("");
+    stBox.value=strictSt?(active.status||"Pending"):stOpts.includes(active.status)?active.status:"In review";
+    $("review").querySelector("button.btn").textContent=strictSt?"Save note":"Save decision";
     $("review").elements.note.value=active.note||"";
     if(!$("dialog").open)$("dialog").showModal();
     rvNav();$("dialog").scrollTop=0;

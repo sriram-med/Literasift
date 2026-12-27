@@ -1,6 +1,6 @@
 # Plan: overhaul of assignments and screening
 
-Status: draft for review. No code has changed. Line numbers refer to `worker/index.js` at `518af59`.
+Status: phase 1 is built (`docs/ASSIGNMENTS_P1_RELEASE.md`, flag `decision_required`, off by default); phases 2 to 6 are proposals. Line numbers refer to `worker/index.js` at `518af59`.
 
 ## 1. What exists today
 
@@ -9,7 +9,7 @@ Status: draft for review. No code has changed. Line numbers refer to `worker/ind
   - a molecule owner gets every article for that molecule;
   - otherwise the active screener for the client with the fewest overdue items and the lowest open/capacity ratio, skipping people marked away;
   - when everyone is at capacity, the item is left with no screener.
-- **Screening** records one of four decisions (`/api/disposition`, line 11775): Potential ICSR, Aggregate safety, Exclude (with a reason) or Full text needed. QC sampling then decides whether it goes to QC; a Potential ICSR always does.
+- **Screening** records one of four decisions (`/api/disposition`, line 11775): Potential ICSR, Aggregate safety, Exclude (with a reason) or Full text needed. The QC settings then decide whether it goes to QC.
 - **QC** approves or returns with a note and an error code (`/api/qc-decision`). An approved Potential ICSR routes to a medical reviewer and, with full text stored, becomes a draft case.
 - **The screen dialog** (line 13832) has the decision cards and also a separate Status drop-down (Pending, In review, Full text needed, Complete) saved through `/api/review`.
 
@@ -17,7 +17,7 @@ Status: draft for review. No code has changed. Line numbers refer to `worker/ind
 
 | # | Problem | Where | Effect |
 |---|---|---|---|
-| P1 | **QC can be bypassed.** `/api/review` lets anyone who can see the item set Status to **Complete** with no decision and no QC. | line 8773; drop-down at 13832 | An article can be closed with no recorded decision and no reason, and QC never sees it. Biggest risk. |
+| P1 | **QC can be bypassed.** `/api/review` lets anyone who can see the item set Status to **Complete** with no decision and no QC. | line 8773; drop-down at 13832. Found while building: `/api/bulk-status` (8759) and signing (`/api/sign`) do the same | An article can be closed with no recorded decision and no reason, and QC never sees it. Biggest risk. |
 | P2 | **Two sources of truth.** `status`, `disposition`, `qc.status`, `stage` and `archived` all describe progress; `stageOf` (line 4145) works out the stage from them. | throughout | Screens disagree on what is open. |
 | P3 | **"Open" is written 11 different ways.** | lines 246, 403, 2196, 7102, 8525, 14166, 14917, … | Counts on the dashboard, queue, planner and allocation can differ for the same data. |
 | P4 | **"Full text needed" falls out of everything.** It counts as closed for workload, the worklist and overdue. | lines 246, 403 | These articles wait with no owner, no clock and no reminder until someone remembers them. |
@@ -48,16 +48,14 @@ Each phase sits behind its own pilot flag, default off. Migrations are additive 
 
 ### Phase 2: one lifecycle (P2, P3)
 
-- New module `worker/modules/lifecycle.js` with `stepOf(a)` returning exactly one of:
-  `to_screen`, `awaiting_fulltext`, `awaiting_qc`, `returned`, `medical_review`, `done`, `archived`;
-  and `isOpenWork(a)` / `holderOf(a)` built on it.
+- Use the module that already exists: `worker/modules/lifecycle.js` (`reviewState`, seven states), with `ownerOf` and `OPEN_STATES` in `ops.js`. Today only the 3.0 views use it. Add `isOpenWork(a)` on top.
 - Replace the 11 "open" checks and `stageOf` with these functions. Stored fields stay as they are for compatibility, so no data migration is needed.
 - Tests: a table test of every combination of stored fields → one step; the dashboard, queue, planner and allocation counts agree on a synthetic data set.
 
 ### Phase 3: Full text needed becomes a tracked wait (P4)
 
-- `awaiting_fulltext` has an owner (the screener, or a retrieval person set per client), a start date and a due date from the client's timelines. It counts in workload and turns overdue like any other step.
-- When full text is stored (upload, retrieval or capture), the item goes back to the screener's queue automatically as `to_screen`, with a "full text arrived" marker.
+- `full_text_needed` has an owner (the screener, or a retrieval person set per client), a start date and a due date from the client's timelines. It counts in workload and turns overdue like any other step.
+- When full text is stored (upload, retrieval or capture), the item goes back to the screener's queue automatically as `screening`, with a "full text arrived" marker.
 - A retrieval view: everything waiting for full text, by client and age, with the existing retrieval CSV and DOI links.
 - Tests: the wait counts in workload; storing the full text returns the item to the screener; the overdue state works.
 

@@ -129,7 +129,7 @@ export function workbenchClient() {
     bar.innerHTML = '<b>' + (changed ? "Someone else changed this article after you started." : "You have an unsaved draft.") + '</b> <span class="sub">Kept ' + E(time(d.at)) + ": status " + E(d.status) + (d.note ? ", note “" + E(d.note.slice(0, 80)) + (d.note.length > 80 ? "…" : "") + "”" : "") + '.' + (changed ? " The form shows the saved version now; restore yours to compare before saving." : "") + '</span> <button type="button" class="btn sm" data-ls3restore="1">Restore my draft</button> <button type="button" class="btn outline sm" data-ls3discard="1">Discard it</button>';
     bar.hidden = false;
   }
-  function restoreDraft() { const d = store.get(draftKey(ws.id), null), f = byId("review"); if (!d || !f) return; f.elements.status.value = d.status; f.elements.note.value = d.note; byId("ls3draft").hidden = true; draftStatus("Draft restored, not saved yet"); }
+  function restoreDraft() { const d = store.get(draftKey(ws.id), null), f = byId("review"); if (!d || !f) return; f.elements.status.value = d.status; if (!f.elements.status.value && ws.saved) f.elements.status.value = ws.saved.status; f.elements.note.value = d.note; byId("ls3draft").hidden = true; draftStatus("Draft restored, not saved yet"); }
 
   async function loadRev(id) {
     try { const r = await getJson("/api/v3/reviews/" + encodeURIComponent(id)); if (ws.id !== id) return; ws.rev = r.review.rev; const f = byId("review"); if (f && f.elements.rev) f.elements.rev.value = ws.rev;

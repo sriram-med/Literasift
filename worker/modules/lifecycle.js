@@ -84,6 +84,17 @@ export function reviewIssues(a) {
   return out;
 }
 
+// ---- closing needs a decision (flag decision_required) ----
+// The two statuses that take an article out of the screening work. With the flag on, only a recorded decision may set them.
+export const CLOSING_STATUSES = ["Complete", "Full text needed"];
+// The status a recorded decision and its QC imply; null when there is no decision.
+export function decidedStatus(a) {
+  if (!a?.disposition?.value) return null;
+  if (isPending(a)) return "Awaiting QC";
+  if (isReturned(a)) return "QC returned";
+  return a.disposition.value === "full_text_needed" ? "Full text needed" : "Complete";
+}
+
 // ---- change detection around one write ----
 // Cheap enough to run on every write: one pass over the review items and cases, keeping only id -> state.
 export function lifecycleSnapshot(state) {
