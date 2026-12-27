@@ -4,7 +4,7 @@
 // reworked, waiting a long time for full text, stuck in one stage, or in a workflow state that does not add up. Bottlenecks show where
 // open work piles up: by stage (how many, how old) and by person (open work against capacity), with the stage moves of the last days.
 // Everything here only reads. Nothing is reassigned, closed or changed.
-import { reviewState, reviewIssues } from "./lifecycle.js";
+import { reviewState, reviewIssues, stepOf } from "./lifecycle.js";
 
 export const OPEN_STATES = ["unallocated", "screening", "full_text_needed", "qc_pending", "qc_returned", "medical_review"];
 export const EXCEPTION_KINDS = [
@@ -41,10 +41,10 @@ export function ownerOf(a, s = reviewState(a)) {
 // One row per item that needs attention, with every reason that applies. `eventAt`: Map of item id -> time of its newest lifecycle event.
 export function exceptionsOf(state, items, { now = Date.now(), eventAt = null, ...limits } = {}) {
   const L = { ...EXCEPTION_DEFAULTS, ...Object.fromEntries(Object.entries(limits).filter(([, v]) => Number.isFinite(v) && v >= 0)) };
-  const out = [];
+  const out = [], step = stepOf(state);
   for (const a of items) {
     if (a.archived) continue;
-    const s = reviewState(a); if (s === "closed" || s === "removed") continue;
+    const s = step(a); if (s === "closed" || s === "removed") continue;
     const kinds = [], since = stateSince(a, eventAt), age = days(since, now), owner = ownerOf(a, s);
     const issues = reviewIssues(a).filter(x => x !== "no_client");
     if (issues.length) kinds.push("inconsistent");
@@ -69,11 +69,11 @@ export function exceptionsOf(state, items, { now = Date.now(), eventAt = null, .
 // Where work piles up. `events`: lifecycle events of the last `windowDays` days (any order).
 export function bottlenecksOf(state, items, { now = Date.now(), eventAt = null, events = [], windowDays = 7, defaultCapacity = 100 } = {}) {
   const byState = Object.fromEntries(OPEN_STATES.map(s => [s, { state:s, count:0, ages:[], oldest:null }]));
-  const people = new Map();
+  const people = new Map(), step = stepOf(state);
   const person = e => { if (!people.has(e)) { const p = (state.profiles || []).find(x => x.email === e) || {}; people.set(e, { email:e, name:p.name || e, capacity:Number(p.capacity) > 0 ? Number(p.capacity) : defaultCapacity, de:0, qc:0, mr:0, overdue:0 }); } return people.get(e); };
   for (const a of items) {
     if (a.archived) continue;
-    const s = reviewState(a); if (!byState[s]) continue;
+    const s = step(a); if (!byState[s]) continue;
     const row = byState[s], age = days(stateSince(a, eventAt), now) ?? 0;
     row.count++; row.ages.push(age); if (!row.oldest || age > row.oldest.ageDays) row.oldest = { id:String(a.id), articleId:String(a.pmid), ageDays:age };
     const owner = ownerOf(a, s); if (!owner) continue;

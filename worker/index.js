@@ -9,7 +9,7 @@ import { OVERLAP_DEFAULTS, overlapDays, manifestOf, gzipJson, heatmap, gapInterv
 import { controller as ncbiController, buildRequest as buildNcbiRequest, parseRetryAfter, NcbiError, backoffMs as ncbiBackoff } from "./modules/ncbi-controller.js";
 import { labelIndicationCheck, bestStatus, IND_STATUS } from "./modules/indication.js";
 import { citationRow, citationSearchFields, citationMatches, citationFacets, citationTable, CITATION_PREFIXES } from "./modules/citation-fields.js";
-import { lifecycleSnapshot, diffLifecycle, queueLifecycleEvents, CLOSING_STATUSES, decidedStatus } from "./modules/lifecycle.js";
+import { lifecycleSnapshot, diffLifecycle, queueLifecycleEvents, CLOSING_STATUSES, decidedStatus, workStep, stepOf, oneLifecycle, stageOfStep, isOpenStep, isOpenWork, needsScreening, isLateScreening, isClosedWork, WORK_STEP_SRC } from "./modules/lifecycle.js";
 import { recordRev } from "./modules/models.js";
 import { v3Api } from "./modules/v3-api.js";
 import { intelApi, makeExecutor } from "./modules/intel/intel-api.js";
@@ -17,7 +17,7 @@ import { runApproved as intelRunApproved, appendEvents as intelAppendEvents, lis
 import { platformChecks } from "./modules/intel/platform.js";
 import { ORG_KEY } from "./modules/org.js";
 import { decide as gatewayDecide, maskMessages as gatewayMask, injectionScan as gatewayScan } from "./modules/intel/gateway.js";
-import { readLifecycle as intelReadLifecycle, reviewState as intelReviewState } from "./modules/lifecycle.js";
+import { readLifecycle as intelReadLifecycle } from "./modules/lifecycle.js";
 import { rootOf as intelRootOf } from "./modules/intel/signals.js";
 import { qcPolicyFor, sampledReason, normalizeQcPolicy, qcPolicyReport } from "./modules/qc-policy.js";
 import { OPS_SCRIPT, OPS_CSS } from "./modules/ops-client.js";
@@ -32,6 +32,7 @@ import * as P2 from "./modules/p2.js";
 import * as P3 from "./modules/p3.js";
 import { P3_SCRIPT } from "./modules/p3-client.js";
 import { P4_SCRIPT, P4_CSS } from "./modules/p4-client.js";
+import { MOBILE_SCRIPT, MOBILE_CSS } from "./modules/mobile-client.js";
 import * as OPS from "./modules/ops.js";
 const { liveVersions } = CO;
 const CLINICAL_VERSION = 3;
@@ -240,10 +241,11 @@ const WORKFLOW_LABEL = { screening:"Screening", qc:"QC", medical:"Medical review
 function workItems(state, viewer) {
   const tl = timelines(state), today = day(), out = [], clients = new Map((state.clients || []).map(c => [c.id, c.name]));
   const finish = (it, watch) => { it.due = it.override?.due || it.due; it.daysLeft = it.due ? workingDaysBetween(today, it.due, tl) : null; it.overdue = Boolean(it.due) && it.due < today; it.priority = priorityOf(state, it, watch); it.clientName = clients.get(it.client) || ""; return it; };
+  const one = oneLifecycle(state);
   for (const a of state.assignments || []) {
     if (a.archived) continue;
     if (!mayAccess(state, viewer, a)) continue;
-    const st = stageOf(a), wf = WORKFLOW_OF[st]; if (!wf || (st === "screening" && ["Complete", "Full text needed"].includes(a.status))) continue;
+    const step = one ? workStep(a) : "", st = one ? stageOfStep(step) : stageOf(a), wf = WORKFLOW_OF[st]; if (!wf || (one ? !isOpenStep(step) : st === "screening" && ["Complete", "Full text needed"].includes(a.status))) continue;
     const watch = watchFor(state, a.portfolio, (a.molecules || [])[0] || ""), ird = irdOf(state, a), art = state.articles[a.pmid] || {};
     const start = wf === "screening" ? ird : wf === "qc" ? String(a.qc?.requestedAt || a.disposition?.at || ird).slice(0, 10) : String(a.qc?.decidedAt || a.disposition?.at || ird).slice(0, 10);
     const days = daysFor(state, watch, wf === "screening" ? "screen" : wf === "qc" ? "qc" : "medical"), override = a.timeline?.[wf] || null;
@@ -400,7 +402,7 @@ function allocate(state, item) {
   if (!state.profiles.some(p => p.active && p.role === "reviewer" && (p.roles ? p.roles.includes("screener") : legacyScreens(state, p)))) candidates = state.profiles.filter(p => p.role === "manager" && p.active).map(p => ({ ...p, capacity:Infinity }));
   // Availability (away dates), workload against capacity, and overdue work decide who gets the next item; every item gets a due date.
   const today = day(), away = p => p.awayFrom && p.awayFrom <= today && (!p.awayUntil || p.awayUntil >= today);
-  const isOpen = a => !["Complete", "Full text needed"].includes(a.status);
+  const isOpen = screeningOpen(state);
   const open = p => state.assignments.filter(a => a.reviewer === p.email && isOpen(a)).length, overdue = p => state.assignments.filter(a => a.reviewer === p.email && isOpen(a) && a.dueAt && a.dueAt < today).length;
   const reviewer = candidates.filter(p => !away(p)).map(p => ({ ...p, capacity:Number(p.capacity) > 0 ? p.capacity : DEFAULT_CAPACITY, open:open(p), late:overdue(p) }))
     .filter(p => p.open < p.capacity).sort((a, b) => a.late - b.late || a.open / a.capacity - b.open / b.capacity || a.email.localeCompare(b.email))[0];
@@ -2193,10 +2195,10 @@ async function extractClinical(env, article, state, correction = null) {
 }
 // Central monitoring counts for the dashboard, scoped to what the viewer may see.
 function monitoringCounts(state, viewer) {
-  const today = day(), scope = state.assignments.filter(a => mayAccess(state, viewer, a)), open = a => !["Complete", "Full text needed"].includes(a.status);
+  const today = day(), scope = state.assignments.filter(a => mayAccess(state, viewer, a)), one = oneLifecycle(state), open = screeningOpen(state);
   const runs = viewer?.role === "manager" ? state.runs : state.runs.filter(r => scope.some(a => a.portfolio === r.portfolio));
   return { importGaps:runs.filter(r => (r.gaps || []).length).length, pendingEvidence:uniq(scope.map(a => a.pmid)).filter(id => state.articles[id] && !isFinalEvidence(evidenceStatus(state.articles[id]))).length,
-    pendingEvidenceIds:uniq(scope.map(a => a.pmid)).filter(id => state.articles[id] && !isFinalEvidence(evidenceStatus(state.articles[id]))).slice(0, 500), unassigned:scope.filter(a => !a.reviewer).length, overdue:scope.filter(a => open(a) && a.dueAt && a.dueAt < today).length, qcReturned:scope.filter(a => a.qc?.status === "returned").length, qcPending:scope.filter(a => a.qc?.status === "pending").length };
+    pendingEvidenceIds:uniq(scope.map(a => a.pmid)).filter(id => state.articles[id] && !isFinalEvidence(evidenceStatus(state.articles[id]))).slice(0, 500), unassigned:scope.filter(a => !a.reviewer && (!one || open(a))).length, overdue:scope.filter(a => one ? isLateScreening(a, today) : open(a) && a.dueAt && a.dueAt < today).length, qcReturned:scope.filter(a => a.qc?.status === "returned").length, qcPending:scope.filter(a => a.qc?.status === "pending").length };
 }
 // ---- ICH E2D(R1) minimum criteria and one draft per supported patient. The four criteria are assessed for each patient on its own evidence, as supported, uncertain or missing.
 // ---- Investigations (laboratory, radiological and other tests) read from the text. Only what the article states is returned: a test with a result. ----
@@ -2694,10 +2696,10 @@ const decisionGroup = v => v === "excluded" ? "rejected" : v === "potential_icsr
 // and anyone whose load changes. Open DE work is an article they screen that has no decision yet (or came back from QC); open QC work is
 // an article planned for them or waiting in their QC.
 function allocationLoad(before, after, groups) {
-  const count = st => { const m = new Map(), bump = (e, k) => { if (!e) return; const x = m.get(e) || { de:0, qc:0 }; x[k]++; m.set(e, x); };
-    for (const a of st.assignments || []) { if (a.archived || a.status === "Complete") continue;
-      if (!a.disposition || a.status === "QC returned") bump(a.reviewer, "de");
-      if (a.qc?.status === "pending") bump(a.qc.reviewer, "qc"); else if (a.qcPlanned && a.qc?.status !== "approved") bump(a.qcPlanned, "qc"); }
+  const count = st => { const one = oneLifecycle(st), m = new Map(), bump = (e, k) => { if (!e) return; const x = m.get(e) || { de:0, qc:0 }; x[k]++; m.set(e, x); };
+    for (const a of st.assignments || []) { if (a.archived || (one ? isClosedWork(a) : a.status === "Complete")) continue;
+      if (one ? needsScreening(a) : !a.disposition || a.status === "QC returned") bump(a.reviewer, "de");
+      if (a.qc?.status === "pending") bump(a.qc.reviewer, "qc"); else if (a.qcPlanned && a.qc?.status !== "approved" && !(one && workStep(a) === "medical_review")) bump(a.qcPlanned, "qc"); }
     return m; };
   const b = count(before), f = count(after), named = new Set(groups.flatMap(g => [g.de, g.qc]).filter(Boolean));
   for (const e of new Set([...b.keys(), ...f.keys()])) { const x = b.get(e) || { de:0, qc:0 }, y = f.get(e) || { de:0, qc:0 }; if (x.de !== y.de || x.qc !== y.qc) named.add(e); }
@@ -4149,6 +4151,11 @@ function stageOf(a) {
   if (a.qc?.status === "returned") return "screening";
   return a.disposition.value === "potential_icsr" ? "medical_review" : "closed";
 }
+// The stage of an article for the planner, notifications, hand-over and dashboards. With one_lifecycle on it follows the shared rule
+// (modules/lifecycle.js); otherwise stageOf. Routing permissions keep using stageOf either way.
+const stageFn = state => oneLifecycle(state) ? a => stageOfStep(workStep(a)) : stageOf;
+// Old and new answers to "with the screener and open": used for load, overdue and reassignment.
+const screeningOpen = state => oneLifecycle(state) ? needsScreening : a => !CLOSING_STATUSES.includes(a.status);
 // The portfolios a person may pull into: a manager any, everyone else the portfolio on their profile and the ones they hold a role in. "all" means no restriction was set for them.
 function myPortfolios(state, viewer) {
   const all = uniq([...(state.watches || []).map(w => w.portfolio), ...(state.assignments || []).map(a => a.portfolio)]).filter(Boolean).sort();
@@ -4201,7 +4208,7 @@ function pickMedical(state, portfolio, exclude = "", molecule = "", hint = null)
   const chosen = designatedOwner(state, portfolio, molecule, "medicalOwner", exclude); if (chosen) return chosen;
   const today = day(), away = p => p.awayFrom && p.awayFrom <= today && (!p.awayUntil || p.awayUntil >= today);
   const pool = state.profiles.filter(p => p.active && p.email !== exclude && !away(p) && (state.memberships || []).some(m => m.email === p.email && m.role === "medical_reviewer" && (m.portfolio === "*" || m.portfolio === portfolio)));
-  const load = p => state.assignments.filter(a => a.medicalReviewer === p.email && stageOf(a) === "medical_review").length + (state.cases || []).filter(c => c.assignee === p.email && !caseClosed(c)).length;
+  const stage = stageFn(state), load = p => state.assignments.filter(a => a.medicalReviewer === p.email && stage(a) === "medical_review").length + (state.cases || []).filter(c => c.assignee === p.email && !caseClosed(c)).length;
   return pool.map(p => ({ p, n:load(p) })).sort((x, y) => x.n - y.n || x.p.email.localeCompare(y.p.email))[0]?.p.email || "";
 }
 // Clocks: how much of the reporting period is used. Warnings at 50% and 80%, a breach once the due date has passed.
@@ -6412,8 +6419,9 @@ function pushNote(d, to, note, at) { if (!to) return; const list = (d.notificati
   list.push({ id:crypto.randomUUID(), to, at:when, read:false, emailed:false, ...note }); if (list.length > 3000) { const keep = list.filter(x => !x.read || Date.now() - Date.parse(x.at) < 30 * 864e5); d.notifications = keep.slice(-3000); } }
 function pendingFor(state) {
   const m = new Map(), add = (email, key, kind) => { if (email) (m.get(email) || m.set(email, []).get(email)).push({ key, kind }); };
-  for (const a of state.assignments || []) { if (a.archived) continue; const st = stageOf(a);
-    if (st === "screening") { if (a.status === "QC returned") add(a.reviewer, "a:" + a.id + ":ret:" + (a.qc?.rounds || 0), "returned"); else if (!a.disposition && a.status !== "Complete") add(a.reviewer, "a:" + a.id + ":scr", "screen"); }
+  const one = oneLifecycle(state), stage = stageFn(state);
+  for (const a of state.assignments || []) { if (a.archived || (one && !isOpenWork(a))) continue; const st = stage(a);
+    if (st === "screening") { if (one ? workStep(a) === "qc_returned" : a.status === "QC returned") add(a.reviewer, "a:" + a.id + ":ret:" + (a.qc?.rounds || 0), "returned"); else if (one || (!a.disposition && a.status !== "Complete")) add(a.reviewer, "a:" + a.id + ":scr", "screen"); }
     else if (st === "qc") add(a.qc?.reviewer, "a:" + a.id + ":qc:" + (a.qc?.rounds || 0), "qc");
     else if (st === "medical_review") add(a.medicalReviewer, "a:" + a.id + ":mr", "medical"); }
   for (const c of state.cases || []) { if (caseClosed(c)) continue; const st = c.stage || "medical_review"; add(c.assignee, "c:" + c.id + ":" + st + ":" + (c.assignedAt || ""), st === "screening" && c.qc?.status === "returned" ? "case_returned" : "case_" + st); }
@@ -7100,7 +7108,7 @@ async function collectEvidence(baseEnv, ids, opts = {}) {
     }
   }
   // Articles somebody still has to screen, QC or review come first, so the queue in front of people is filled before the backlog.
-  const openWork = new Set(state.assignments.filter(x => !["Complete", "Full text needed"].includes(x.status) || (x.qc && x.qc.status === "pending")).map(x => x.pmid));
+  const openWork = new Set(state.assignments.filter(oneLifecycle(state) ? isOpenWork : x => !["Complete", "Full text needed"].includes(x.status) || (x.qc && x.qc.status === "pending")).map(x => x.pmid));
   const pending = articles.filter(a=>needsFullText(a) || needsScreen(a) || needsRetraction(a) || needsOa(a) || needsEnrich(a) || needsEntities(a) || needsLinks(a) || needsPdfText(a) || needsSmpc(a))
     .sort((a,b)=>(openWork.has(b.id)-openWork.has(a.id)) || String(a.evidenceAttempt || "").localeCompare(String(b.evidenceAttempt || ""))).slice(0, ids ? 300 : opts.batch ? opts.batch : Math.max(4, Math.min(40, Number(env.EVIDENCE_BATCH || 12))));
   const processOne = async article => {
@@ -7338,9 +7346,12 @@ function scoreArticle(article, molecules) {
   score = Math.max(0, Math.min(100, Math.round(score)));
   return { score, level:score >= 60 ? "High" : score >= 30 ? "Medium" : "Low", why };
 }
+// With one_lifecycle on: an article can go to another screener until medical review has it or it is closed.
+const canReassign = a => !["medical_review", "closed", "removed"].includes(workStep(a));
 // The open assignments of one watchlist in a chosen order; positions (1, 2, 3…) are what "assign by number" refers to.
 function rankedList(state, portfolio, molecule, order, pool) {
-  let list = state.assignments.filter(a => a.portfolio === portfolio && a.status !== "Complete" && (!molecule || (a.molecules || []).includes(molecule)));
+  const one = oneLifecycle(state);
+  let list = state.assignments.filter(a => a.portfolio === portfolio && (one ? canReassign(a) : a.status !== "Complete") && (!molecule || (a.molecules || []).includes(molecule)));
   if (pool === "unassigned") list = list.filter(a => !a.reviewer);
   const ranked = list.map(a => ({ a, ...scoreArticle(state.articles[a.pmid], a.molecules) })), num = x => Number(x.a.pmid) || 0;
   ranked.sort(order === "newest" ? (x, y) => num(y) - num(x) : order === "oldest" ? (x, y) => num(x) - num(y) : (x, y) => y.score - x.score || num(y) - num(x));
@@ -8523,7 +8534,7 @@ function insightItems(state, viewer, source) {
       const cl = art.clinicalV === CLINICAL_VERSION && art.clinical ? art.clinical : art.caseFacts ? articleClinical(art, a.molecules || [], art.caseFacts) : null;
       const mols = (a.molecules || []).map(low), co = (cl?.combination.concomitants || []).map(low), clientId = a.client || clientOfPf(a.portfolio, a.molecules?.[0]);
       items.push({ kind:"article", id:a.id, pmid:a.pmid, number:"", title:art.title || "PMID " + a.pmid, clientId, clientName:cname(clientId), molecule:a.molecules?.[0] || "",
-        status:a.status || "", overdue:Boolean(a.dueAt && a.dueAt < today && !["Complete", "Full text needed"].includes(a.status)),
+        status:a.status || "", overdue:oneLifecycle(state) ? isLateScreening(a, today) : Boolean(a.dueAt && a.dueAt < today && !["Complete", "Full text needed"].includes(a.status)),
         routes:cl?.routes || [], temporal:cl ? cl.temporal : { category:"unknown", categoryLabel:TEMPORAL_CATEGORIES.unknown, latencyDays:null, bucket:"unknown" },
         // The article's own indication is not an adverse event, even where the event scanner tagged the term.
         combination:{ kind:cl?.combination.kind || "Single drug" }, drugs:mols, events:[...new Set((art.events || []).map(e => low(e.term)).filter(t => { const ind = low(art.indicationCheck?.indication || cl?.indication?.text); return t && !(ind && (" " + ind + " ").includes(" " + t + " ")); }))],
@@ -8566,7 +8577,7 @@ function intelDeps(env, state) {
       return out; },
     // The review queue as the planner needs it: open items with their stage, holder and due date; active people with capacity and load.
     planInputs:() => {
-      const items = state.assignments.filter(a => !a.archived).map(a => ({ a, s:intelReviewState(a) })).filter(x => x.s !== "closed")
+      const items = state.assignments.filter(a => !a.archived).map(a => ({ a, s:stepOf(state)(a) })).filter(x => x.s !== "closed")
         .map(({ a, s }) => ({ id:a.id, pmid:a.pmid, portfolio:a.portfolio, client:clientIdFor(state, a), state:s, owner:OPS.ownerOf(a, s), dueAt:a.dueAt || "" }));
       const open = new Map(); for (const it of items) if (it.owner) open.set(it.owner, (open.get(it.owner) || 0) + 1);
       const today = day(), people = state.profiles.filter(p => p.active).map(p => ({ email:p.email, name:p.name || p.email, capacity:Number(p.capacity) > 0 ? Number(p.capacity) : DEFAULT_CAPACITY,
@@ -9018,7 +9029,7 @@ async function apiCore(request, env, path) {
         if (a.archived) continue;
         const ird = irdOf(state, a), cid = clientIdFor(state, a), carry = carryOn && ird < from && (!a.disposition || a.status === "QC returned") && a.status !== "Full text needed";
         if (((from && ird < from) && !carry) || (to && ird > to) || (client !== "all" && cid !== client)) continue;
-        if (only === "open" && (a.disposition || a.status === "Complete")) continue;
+        if (only === "open" && (oneLifecycle(state) ? !needsScreening(a) : a.disposition || a.status === "Complete")) continue;
         if (only === "unassigned" && (a.reviewer || a.disposition)) continue;
         const ms = a.molecules || [], drug = ms.length > 1 && overlapOf(state, cid) === "once" ? primaryMolecule(ms) : ms[0] || "";
         rows.push({ id:a.id, pmid:a.pmid, client:cname(cid), drug, molecules:ms.length ? ms : [watchFor(state, a.portfolio)?.molecule].filter(Boolean), title:state.articles?.[a.pmid]?.title || "", ird, ...(carry ? { carry:true } : {}), de:a.reviewer || "", deName:pname(a.reviewer), qc:a.qc?.status === "pending" ? a.qc.reviewer || a.qcPlanned || "" : a.qcPlanned || "", qcName:pname(a.qc?.status === "pending" ? a.qc.reviewer || a.qcPlanned : a.qcPlanned), status:a.status || "" });
@@ -9838,7 +9849,7 @@ async function apiCore(request, env, path) {
     // Needs a manager: sent back three times or more, or waiting with someone who is away.
     const today0 = day(), awayNow = e => { const p = state.profiles.find(x => x.email === e); return Boolean(p?.awayFrom && p.awayFrom <= today0 && (!p.awayUntil || p.awayUntil >= today0)); }, pn = e => state.profiles.find(p => p.email === e)?.name || e || "";
     const attention = [];
-    for (const a of state.assignments || []) { if (a.archived) continue; const st = stageOf(a); if (st === "closed") continue; const t = state.articles?.[a.pmid]?.title || "";
+    for (const a of state.assignments || []) { if (a.archived) continue; const st = stageFn(state)(a); if (st === "closed") continue; const t = state.articles?.[a.pmid]?.title || "";
       if ((a.qc?.rounds || 0) >= 3) attention.push({ kind:"assignment", id:a.id, ref:"PMID " + a.pmid, title:t, role:"qc", why:"Sent back " + a.qc.rounds + " times", who:pn(a.reviewer) + " / " + pn(a.qc?.reviewer) });
       else if (st === "qc" && awayNow(a.qc?.reviewer)) attention.push({ kind:"assignment", id:a.id, ref:"PMID " + a.pmid, title:t, role:"qc", why:"QC away: " + pn(a.qc.reviewer), who:pn(a.qc.reviewer) });
       else if (st === "screening" && !a.disposition && awayNow(a.reviewer)) attention.push({ kind:"assignment", id:a.id, ref:"PMID " + a.pmid, title:t, role:"de", why:"DE away: " + pn(a.reviewer), who:pn(a.reviewer) });
@@ -10196,7 +10207,7 @@ async function apiCore(request, env, path) {
     const onlyClient = String(body.client || "");
     const found = [];
     const add = (k, x, r, why) => found.push({ kind:k, id:x.id, role:r, ref:k === "case" ? x.number : "PMID " + x.pmid, portfolio:x.portfolio, client:cname(x.portfolio), title:k === "case" ? (state.articles?.[x.pmid]?.title || "") : (state.articles?.[x.pmid]?.title || "") });
-    for (const a of state.assignments || []) { if (a.archived || (kind === "case" && !from) || (ids.size && !ids.has(a.id)) || (!from && kind !== "assignment")) continue; const st = stageOf(a); if (st === "closed") continue;
+    for (const a of state.assignments || []) { if (a.archived || (kind === "case" && !from) || (ids.size && !ids.has(a.id)) || (!from && kind !== "assignment")) continue; const st = stageFn(state)(a); if (st === "closed") continue;
       const roles = from ? ["de", "qc", "medical"].filter(r => !role || r === role) : [role];
       for (const r of roles) { const holds = !from || (r === "de" ? a.reviewer === from : r === "qc" ? (st === "qc" && a.qc?.reviewer === from) || (st !== "qc" && a.qcPlanned === from) : st === "medical_review" && a.medicalReviewer === from);
         if (holds) add("assignment", a, r); } }
@@ -10225,7 +10236,7 @@ async function apiCore(request, env, path) {
           else if (f.role === "qc") { if (st === "qc") { c.assignee = to; c.assignedAt = at; } else c.qcAssigned = to; }
           else { if (st === "medical_review") { c.assignee = to; c.assignedAt = at; } else c.medicalAssigned = to; }
           c.updatedAt = at; (c.history ||= []).push({ at, by:email, action:note(f.role === "de" ? "DE" : f.role === "qc" ? "QC" : "medical reviewer") }); }
-        else { const a = data.assignments.find(y => y.id === f.id), st = stageOf(a);
+        else { const a = data.assignments.find(y => y.id === f.id), st = stageFn(data)(a);
           if (f.role === "de") a.reviewer = to; else if (f.role === "qc") { if (a.qc?.status === "pending") a.qc.reviewer = to; a.qcPlanned = to; } else a.medicalReviewer = to;
           (a.history ||= []).push({ status:a.status, note:note(f.role === "de" ? "DE" : f.role === "qc" ? "QC" : "medical reviewer"), by:email, at }); }
       } });
@@ -11054,9 +11065,9 @@ async function apiCore(request, env, path) {
     if (viewer.role !== "manager") return json({ error:"Manager access required." }, 403);
     const target = String(body.email || "").trim().toLowerCase(), at = new Date().toISOString(); if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(target)) return json({ error:"Enter a valid email address." }, 400);
     const release = (d, em) => { // the person's open work goes back to routing
-      for (const a of d.assignments) { if (a.reviewer === em && !["Complete", "Full text needed"].includes(a.status) && !a.disposition) { a.reviewer = ""; allocate(d, a); }
+      for (const a of d.assignments) { if (a.reviewer === em && screeningOpen(d)(a) && (oneLifecycle(d) || !a.disposition)) { a.reviewer = ""; allocate(d, a); }
         if (a.qc?.reviewer === em && a.qc.status === "pending") { const q = pickArticleQc(d, { ...a, reviewer:"" }); if (q && q !== em) a.qc.reviewer = q; }
-        if (a.medicalReviewer === em && stageOf(a) === "medical_review") a.medicalReviewer = pickMedical(d, a.portfolio, em, (a.molecules || [])[0] || "") || undefined; }
+        if (a.medicalReviewer === em && stageFn(d)(a) === "medical_review") a.medicalReviewer = pickMedical(d, a.portfolio, em, (a.molecules || [])[0] || "") || undefined; }
       for (const c of d.cases || []) if (c.assignee === em && !c.locked && !c.archived && !caseClosed(c)) { const st = stageOf(c), next = pickRole(d, c.portfolio, st === "qc" ? "qc" : st === "medical_review" ? "medical_reviewer" : "screener", em, c.molecule || ""); if (next && next !== em) { c.assignee = next; c.assignedAt = at; (c.history ||= []).push({ at, by:email, action:"Reassigned to " + next + " because " + em + " is no longer available" }); } }
     };
     if (path === "/api/person-remove") {
@@ -13175,7 +13186,7 @@ async function apiCore(request, env, path) {
       if (owner) watch.owner = owner; else delete watch.owner;
       let count = 0;
       for (const a of data.assignments) {
-        if (a.portfolio !== portfolio || a.status === "Complete" || (molecule && !(a.molecules || []).includes(molecule))) continue;
+        if (a.portfolio !== portfolio || (oneLifecycle(data) ? !canReassign(a) : a.status === "Complete") || (molecule && !(a.molecules || []).includes(molecule))) continue;
         const target = owner || (body.reassign === true ? "" : a.reviewer);
         if (a.reviewer === target || (a.reviewer && body.reassign !== true)) continue;
         a.reviewer = target; count++;
@@ -13352,7 +13363,7 @@ async function apiCore(request, env, path) {
   } else return json({ error:"Route unavailable." },404);
   return json({ ok:true });
 }
-const html = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+const html = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>LiteraSift</title><link rel="icon" type="image/svg+xml" href="${FAVICON}"><style>
 :root{--bg:#f4f5f3;--fg:#0d1512;--muted:#59655e;--card:#fff;--border:#e1e5e0;--accent:#edefec;--primary:#0e6a5d;--primary-fg:#fff;--brand:#0e6a5d;--brand-soft:#e2f1ed;--ring:#8fa097;--red:#c32f27;--red-soft:#fce9e7;--amber:#955004;--amber-soft:#fbefd9;--green:#1b7a44;--green-soft:#e1f3e8;--blue:#1d5cb8;--blue-soft:#e3ecfa;--radius:14px;--shadow:0 1px 2px #0d15120d;--side:#0d1512;--side-fg:#c9d3cd;--side-hover:#1a2520;--side-label:#9aa9a0;--font:"Geist",ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;--mono:"Geist Mono",ui-monospace,SFMono-Regular,Menlo,monospace}
 [data-theme=dark]{--bg:#0a100e;--fg:#edf2ef;--muted:#93a199;--card:#121a17;--border:#243029;--accent:#1a2420;--primary:#3cc3ab;--primary-fg:#04110d;--brand:#3cc3ab;--brand-soft:#103a33;--ring:#3c4b43;--red:#f27b73;--red-soft:#3a1412;--amber:#f0a94a;--amber-soft:#3a2508;--green:#55c987;--green-soft:#0f3320;--blue:#7eaef0;--blue-soft:#12294d;--shadow:none;--side:#070c0a;--side-fg:#b6c2bb;--side-hover:#16201c;--side-label:#8fa096}
@@ -13360,7 +13371,7 @@ const html = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="v
 button,input,select,textarea{font:inherit;color:inherit}a{color:var(--brand);text-decoration:none}a:hover{text-decoration:underline}
 .navscrim{display:none}
 .shell{display:grid;grid-template-columns:232px minmax(0,1fr);min-height:100vh}.shell>div{min-width:0}
-aside{background:var(--side);color:var(--side-fg);padding:18px 14px;display:flex;flex-direction:column;gap:2px;position:sticky;top:0;height:100vh;overflow-y:auto}.navlabel{font-size:11px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--side-label);padding:12px 10px 4px}.navlabel:first-child{padding-top:4px}
+.shell>aside{background:var(--side);color:var(--side-fg);padding:18px 14px;display:flex;flex-direction:column;gap:2px;position:sticky;top:0;height:100vh;overflow-y:auto}.navlabel{font-size:11px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--side-label);padding:12px 10px 4px}.navlabel:first-child{padding-top:4px}
 .brand{display:flex;align-items:center;gap:10px;padding:4px 10px 14px;font-weight:600;font-size:16px;letter-spacing:-.02em;color:#fff}
 .logo{width:30px;height:30px;border-radius:9px;background:#0e6a5d;display:grid;place-items:center;color:#fff}
 .ic{width:16px;height:16px;flex:none}
@@ -13371,9 +13382,9 @@ aside{background:var(--side);color:var(--side-fg);padding:18px 14px;display:flex
 .top #sidetoggle{padding:7px 9px;flex:none}
 .shell{transition:grid-template-columns .22s ease}
 .shell.collapsed{grid-template-columns:68px minmax(0,1fr)}
-.shell.collapsed aside{padding:14px 8px;align-items:center}
-.shell.collapsed .nl,.shell.collapsed .navlabel,.shell.collapsed .who,.shell.collapsed aside form,.shell.collapsed .brand>:not(.logo){display:none}
-.shell.collapsed .brand{padding:4px 0 14px}.shell.collapsed aside nav{width:100%;align-items:center}
+.shell.collapsed>aside{padding:14px 8px;align-items:center}
+.shell.collapsed .nl,.shell.collapsed .navlabel,.shell.collapsed .who,.shell.collapsed>aside form,.shell.collapsed .brand>:not(.logo){display:none}
+.shell.collapsed .brand{padding:4px 0 14px}.shell.collapsed>aside nav{width:100%;align-items:center}
 .shell.collapsed .navbtn{justify-content:center;padding:9px 0;position:relative}.shell.collapsed .navbtn .n{position:absolute;top:2px;right:6px;font-size:11px;padding:0 5px}
 .shell.collapsed .navlabel+.navbtn{margin-top:0}
 .fbar{display:flex;gap:8px;flex-wrap:wrap;margin:4px 0 16px}
@@ -13449,9 +13460,9 @@ td:has(.cellart){padding-top:14px;padding-bottom:14px}
 .sumrow{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:18px;align-items:start;margin-bottom:18px}.sumrow>section{margin:0}
 .mx{display:grid;gap:8px;grid-template-columns:70px repeat(3,minmax(0,1fr));align-items:center}.mx>.sub{text-align:center}.mx>.mxl{text-align:left;line-height:1.25}.mx .card{min-width:0}
 section>header p{max-width:80ch}
-aside nav{display:flex;flex-direction:column;gap:1px;overflow-y:auto;min-height:0;flex:0 1 auto;scrollbar-width:thin;scrollbar-color:#ffffff30 transparent}aside nav::-webkit-scrollbar{width:6px}aside nav::-webkit-scrollbar-thumb{background:#ffffff30;border-radius:6px}aside .brand,aside .who,aside form{flex:none}
-aside{overflow:hidden}
-aside .btn.outline{color:#fff;border-color:#ffffff40;background:#ffffff12}aside .btn.outline:hover{background:#ffffff26}
+.shell>aside nav{display:flex;flex-direction:column;gap:1px;overflow-y:auto;min-height:0;flex:0 1 auto;scrollbar-width:thin;scrollbar-color:#ffffff30 transparent}.shell>aside nav::-webkit-scrollbar{width:6px}.shell>aside nav::-webkit-scrollbar-thumb{background:#ffffff30;border-radius:6px}.shell>aside .brand,.shell>aside .who,.shell>aside form{flex:none}
+.shell>aside{overflow:hidden}
+.shell>aside .btn.outline{color:#fff;border-color:#ffffff40;background:#ffffff12}.shell>aside .btn.outline:hover{background:#ffffff26}
 .top .btn.outline{box-shadow:0 1px 0 #fff inset,0 2px 4px #0d151214}
 /* 3D language: raised surfaces, soft layered shadows, a little perspective on hover */
 .card,.clientcard,.qstat,.clientgrp{box-shadow:0 1px 0 #ffffffb3 inset,0 1px 2px #0d15120f,0 8px 18px -8px #0d151233;transform-style:preserve-3d}
@@ -13610,11 +13621,11 @@ dialog form{display:grid;gap:14px}dialog h2{margin:0 0 4px}
 #toast{position:fixed;right:20px;bottom:20px;z-index:20;max-width:380px;padding:11px 16px;border-radius:10px;background:var(--primary);color:var(--primary-fg);box-shadow:0 10px 30px #0004;transform:translateY(20px);opacity:0;pointer-events:none;transition:all .25s}
 #toast.show{transform:none;opacity:1}#toast.err{background:var(--red);color:#fff}
 .skel{height:14px;border-radius:6px;background:linear-gradient(90deg,var(--accent),var(--border),var(--accent));background-size:200% 100%;animation:sh 1.2s infinite;margin:12px 0}@keyframes sh{to{background-position:-200% 0}}
-@media(max-width:860px){.shell{grid-template-columns:1fr}aside{position:static;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center}.brand{padding:4px 10px}.who,.spacer{display:none}.navbtn{width:auto}.grid2{grid-template-columns:1fr}.top,main{padding-left:16px;padding-right:16px}}
+@media(max-width:860px){.shell{grid-template-columns:1fr}.shell>aside{position:static;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center}.brand{padding:4px 10px}.who,.spacer{display:none}.navbtn{width:auto}.grid2{grid-template-columns:1fr}.top,main{padding-left:16px;padding-right:16px}}
 @media(max-width:860px){
 .shell,.shell.collapsed{grid-template-columns:minmax(0,1fr)}
-aside,.shell.collapsed aside{position:fixed;top:0;left:0;bottom:0;width:min(300px,84vw);height:100vh;height:100dvh;z-index:60;transform:translateX(-105%);transition:transform .22s ease;flex-direction:column;flex-wrap:nowrap;align-items:stretch;padding:18px 14px;overflow-y:auto;box-shadow:0 0 40px #0006;visibility:hidden}
-.shell.navopen aside{transform:none;visibility:visible}
+.shell>aside,.shell.collapsed>aside{position:fixed;top:0;left:0;bottom:0;width:min(300px,84vw);height:100vh;height:100dvh;z-index:60;transform:translateX(-105%);transition:transform .22s ease;flex-direction:column;flex-wrap:nowrap;align-items:stretch;padding:18px 14px;overflow-y:auto;box-shadow:0 0 40px #0006;visibility:hidden}
+.shell.navopen>aside{transform:none;visibility:visible}
 .navscrim{display:none}.shell.navopen .navscrim{display:block;position:fixed;inset:0;background:#0007;z-index:55}
 .navbtn{width:100%}.who{display:block}.spacer{display:block;flex:1}
 .top{flex-wrap:wrap;padding:10px 14px;min-height:0;gap:8px 10px}.top h1{font-size:22px;line-height:1.2}#subhead{display:none}
@@ -14194,7 +14205,7 @@ function ftHtml(pmid,molecules,diseases,max){
   return '<div class="sub" style="margin:0 0 6px">'+label+(full&&r.origin?" ("+esc(r.origin)+")":"")+(r.truncated?", shortened":"")+'</div><div class="ftbody">'+out+'</div>'+(shortened?'<div class="sub">Open the article for the rest of the text.</div>':"");
 }
 const fcState={list:[],i:0,reason:"",open:false,busy:false};
-function fcItems(){const me=data.viewer.email,mgr=data.viewer.role==="manager",all=(data.assignments||[]).filter(a=>!a.disposition&&a.status!=="Complete"&&a.status!=="Full text needed");
+function fcItems(){const me=data.viewer.email,mgr=data.viewer.role==="manager",all=(data.assignments||[]).filter(undecided);
   const mine=all.filter(a=>a.reviewer===me);return (mine.length||!mgr?mine:all).slice().sort((x,y)=>String(x.dueAt||x.ird||"").localeCompare(String(y.dueAt||y.ird||""))||String(x.pmid).localeCompare(String(y.pmid)));}
 function fcOpen(){fcState.list=fcItems();fcState.i=0;if(!fcState.list.length){message("Nothing left to screen in your queue.");return;}fcState.open=true;
   let d=$("fcdlg");if(!d){d=document.createElement("dialog");d.id="fcdlg";d.className="fcdlg";document.body.appendChild(d);d.addEventListener("close",()=>{fcState.open=false;refresh();});d.addEventListener("click",fcClick);document.addEventListener("keydown",ev=>{if(fcState.open)fcKey(ev);});}
@@ -14945,10 +14956,10 @@ async function refreshCase(){await refresh();const c=(data.cases||[]).find(x=>x.
 
 function adminHtml(){
   const today=istToday(), people=(data.profiles||[]), act=people.filter(p=>p.active), mem=data.memberships||[];
-  const openA=(data.assignments||[]).filter(a=>!["Complete","Full text needed"].includes(a.status)), unassigned=openA.filter(a=>!a.reviewer);
+  const openA=(data.assignments||[]).filter(isOpenItem), unassigned=openA.filter(isUnassignedItem);
   const closedC=c=>c.status==="Sent to PV Nexus"||c.status==="Closed: not a valid ICSR"||Boolean(c.archived), openC=(data.cases||[]).filter(c=>!closedC(c));
   const stat=(label,n,tone)=>'<div class="card" style="padding:10px 12px"><div class="sub">'+label+'</div><b style="font-size:20px;color:'+(tone&&n?"var(--red)":"inherit")+'">'+n+'</b></div>';
-  const tiles='<div style="display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));margin-bottom:14px">'+stat("Active people",act.length)+stat("Unassigned citations",unassigned.length,1)+stat("Overdue citations",openA.filter(a=>a.dueAt&&a.dueAt<today).length,1)+stat("Open cases",openC.length)+stat("Cases without owner",openC.filter(c=>!c.assignee).length,1)+stat("Ready for medical review",openC.filter(c=>c.status==="Ready for medical review").length)+'</div>';
+  const tiles='<div style="display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));margin-bottom:14px">'+stat("Active people",act.length)+stat("Unassigned citations",unassigned.length,1)+stat("Overdue citations",openA.filter(isLateItem).length,1)+stat("Open cases",openC.length)+stat("Cases without owner",openC.filter(c=>!c.assignee).length,1)+stat("Ready for medical review",openC.filter(c=>c.status==="Ready for medical review").length)+'</div>';
   const personOpts=sel=>'<option value="">Nobody</option>'+act.map(p=>'<option value="'+esc(p.email)+'"'+(p.email===sel?" selected":"")+'>'+esc(p.name||p.email)+'</option>').join("");
   const roleOf=p=>[...new Set(mem.filter(m=>m.email===p.email).map(m=>m.role.replace("_"," ")+(m.portfolio==="*"?"":" ("+m.portfolio+")")))].join(", ")||(p.role==="manager"?"owner":"screener");
   const capAll=panel("Open limit for everyone",'<div style="display:flex;gap:10px;align-items:end;flex-wrap:wrap"><label class="fl"><span class="sub">Articles each person can hold open</span><input type="number" min="1" max="500" id="adm_capall" value="100" style="width:110px"></label><label class="check" style="margin:0"><input type="checkbox" id="adm_capunset">&nbsp;only people with no limit yet</label><button type="button" class="btn sm" data-p4="capall">Apply to everyone</button></div>','Allocation shares work by this limit. 100 is the default for new people and for anyone without a limit.');
@@ -17109,7 +17120,7 @@ function queueRows(items){
   const clientNames=new Map((data.clients||[]).map(c=>[c.id,c.name]));
   const cards=items.map(a=>{
     const item=data.articles[a.pmid]||{}; item._molecules=a.molecules;
-    const rev=a.reviewer?((people.find(x=>x.email===a.reviewer)||{}).name||a.reviewer):"", late=isOpenItem(a)&&a.dueAt&&a.dueAt<todayStr();
+    const rev=a.reviewer?((people.find(x=>x.email===a.reviewer)||{}).name||a.reviewer):"", late=isLateItem(a);
     const clientName=clientNames.get(a.client);
     const first=(item.authors||[])[0]?item.authors[0]+((item.authors||[]).length>1?" et al.":""):"";
     const ev=eventChips(item), key=[(isLikely(a)?tbadge("Likely case","green","A single patient with an event and a drug, from a case report"):""),(a.level?'<span class="badge '+(levelColor[a.level]||"")+'" title="'+esc((a.why||[]).join(" · "))+'">'+esc(a.level)+" "+(a.score??"")+'</span>':""),(a.disposition?'<span class="badge">'+esc(DISPO_LABEL[a.disposition.value]||a.disposition.value)+'</span>':""),alsoTag(a)].join("");
@@ -17172,9 +17183,9 @@ function queueBody(list){
   page.forEach(a=>{const c=cOf(a), m=molOf(a);((byC[c]||={})[m]||=[]).push(a);});
   const order=clients.map(c=>c.id).filter(id=>byC[id]).concat(byC[""]?[""]:[]);
   return qPager(full.length)+order.map(cid=>{
-    const name=cid?((clients.find(c=>c.id===cid)||{}).name||"Client"):"No client assigned", mols=byC[cid], all=allC[cid], done=all.filter(a=>a.status==="Complete").length, pct=all.length?Math.round(done/all.length*100):0, open=all.length-done;
+    const name=cid?((clients.find(c=>c.id===cid)||{}).name||"Client"):"No client assigned", mols=byC[cid], all=allC[cid], done=all.filter(isDoneItem).length, pct=all.length?Math.round(done/all.length*100):0, open=oneLc()?all.filter(isOpenItem).length:all.length-done;
     return '<details class="clientgrp" open><summary><span class="tile3d" aria-hidden="true">'+esc(name.slice(0,1).toUpperCase())+'</span><span class="cg-main"><b>'+esc(name)+'</b><span class="sub">'+Object.keys(mols).length+' molecule'+(Object.keys(mols).length===1?"":"s")+' · '+all.length+' articles · '+open+' open</span></span><span class="cg-prog"><span class="sub">'+pct+'%</span><span class="bar"><i style="width:'+pct+'%"></i></span></span></summary>'+
-      Object.entries(mols).sort((x,y)=>x[0].localeCompare(y[0])).map(([m,arr])=>{const am=allM[cid+"|"+m]||arr,d=am.filter(a=>a.status==="Complete").length;return '<details class="molgrp" open><summary><span class="mol-dot"></span><b>'+esc(m)+'</b><span class="sub">'+d+' of '+am.length+' complete'+(am.length>arr.length?" · "+arr.length+" on this page":"")+'</span></summary><div class="tablewrap">'+queueRows(arr)+'</div></details>';}).join("")+'</details>';
+      Object.entries(mols).sort((x,y)=>x[0].localeCompare(y[0])).map(([m,arr])=>{const am=allM[cid+"|"+m]||arr,d=am.filter(isDoneItem).length;return '<details class="molgrp" open><summary><span class="mol-dot"></span><b>'+esc(m)+'</b><span class="sub">'+d+' of '+am.length+' complete'+(am.length>arr.length?" · "+arr.length+" on this page":"")+'</span></summary><div class="tablewrap">'+queueRows(arr)+'</div></details>';}).join("")+'</details>';
   }).join("")+qPager(full.length,true);
 }
 function qRepaint(scroll){const t=$("qtable");if(!t)return;t.innerHTML=queueBody(applyFilter(shown));if(scroll){const y=t.getBoundingClientRect().top+window.scrollY-130;window.scrollTo({top:Math.max(0,y),behavior:"smooth"});}}
@@ -17186,9 +17197,9 @@ document.addEventListener("change",e=>{const t=e.target;if(!t||!t.dataset||!t.da
 function queueStrip(items){
   const t=todayStr(), c=(f)=>items.filter(f).length;
   return infographic("Assignment workload",[
-    ["Open",c(isOpenItem),"blue"],["Due today",c(a=>isOpenItem(a)&&a.dueAt===t),"amber"],
-    ["Overdue",c(a=>isOpenItem(a)&&a.dueAt&&a.dueAt<t),"red"],["QC returned",c(a=>a.qc&&a.qc.status==="returned"),"red"],
-    ["Complete",c(a=>a.status==="Complete"),"green"]],"Counts cover all assignments in this view before list filters.");
+    ["Open",c(isOpenItem),"blue"],["Due today",c(a=>oneLc()?LC.needsScreening(a)&&LC.screenDue(a)===t:isOpenItem(a)&&a.dueAt===t),"amber"],
+    ["Overdue",c(isLateItem),"red"],["QC returned",c(a=>a.qc&&a.qc.status==="returned"),"red"],
+    ["Complete",c(isDoneItem),"green"]].concat(oneLc()?[["Waiting for full text",c(isWaitingItem),"amber"]]:[]),"Counts cover all assignments in this view before list filters."+(oneLc()?" Overdue means late for screening; open includes QC and medical review.":""));
 }
 // Clinical summary of the assignments in view: each tile is a filter on the list below (the same filters as the selects above).
 function qClinStrip(items){
@@ -17213,15 +17224,15 @@ function queueView(items){
   const rset=new Map();items.forEach(a=>((artClin(a)||{}).routes||[]).forEach(r=>rset.set(r.code,r.term)));
   const clinSel=flagOnC("clinical_insights")?sel("route","Route",[["","Any route"]].concat([...rset].sort((x,y)=>x[1].localeCompare(y[1])),[["none","Not stated"]]))+sel("tto","Time to onset",[["","Any"]].concat(Q_TTO))+sel("combo","Products",[["","Any"],["Single drug","Single drug"],["With co-medication","With co-medication"],["Fixed-dose combination","Fixed-dose combination"]])+sel("timing","Timing",[["","Any"],["after_start","Onset after start"],["before","Onset before drug"],["unknown","Not stated"]])+(flagOnC("indication_check")?sel("label","Approved use",[["",'Any']].concat(INS_LABELS)):""):"";
   const t0=todayStr(),qc=(f)=>items.filter(f).length;
-  const quick=[["overdue","Overdue",qc(a=>isOpenItem(a)&&a.dueAt&&a.dueAt<t0)],["unassigned","Unassigned",qc(a=>!a.reviewer)],["qcreturned","QC returned",qc(a=>a.qc&&a.qc.status==="returned")]].concat(flagOnC("decision_required")&&data.viewer.role==="manager"?[["nodecision","Closed without decision",qc(noDecision)]]:[]).map(([k,l,n])=>'<button type="button" class="qchip'+(filt.special===k?" on":"")+'" data-qspecial="'+k+'" aria-pressed="'+(filt.special===k)+'">'+l+' <b>'+n+'</b></button>').join("")+
+  const quick=[["overdue","Overdue",qc(isLateItem)],["unassigned","Unassigned",qc(isUnassignedItem)],["qcreturned","QC returned",qc(a=>a.qc&&a.qc.status==="returned")]].concat(flagOnC("decision_required")&&data.viewer.role==="manager"?[["nodecision","Closed without decision",qc(noDecision)]]:[]).map(([k,l,n])=>'<button type="button" class="qchip'+(filt.special===k?" on":"")+'" data-qspecial="'+k+'" aria-pressed="'+(filt.special===k)+'">'+l+' <b>'+n+'</b></button>').join("")+
     '<button type="button" class="qchip'+(filt.sort==="likely"?" on":"")+'" data-qlikely="1" aria-pressed="'+(filt.sort==="likely")+'">Likely cases first <b>'+qc(isLikely)+'</b></button>'+
     '<button type="button" class="qchip'+(filt.ime==="ime"?" on":"")+'" data-qime="1" aria-pressed="'+(filt.ime==="ime")+'">IME <b>'+qc(a=>(data.articles[a.pmid]||{}).imeCount>0)+'</b></button>'+
     ((filt.route||filt.tto||filt.combo||filt.label||filt.timing)?'<button type="button" class="qchip clear" data-qclinclear="1">Clear clinical filters ×</button>':"");
   const exp='<details class="menu"><summary class="btn outline">Export</summary><div class="menubox"><button data-pdf="queue" title="The filtered list as a PDF with a snapshot of each article">PDF with snapshots</button><button data-zip="queue" title="Stored full texts for the filtered list">Full texts (ZIP)</button><button data-cite="ris" data-scope="queue" title="EndNote, Zotero, Mendeley">Citations (RIS)</button><button data-retrieval="csv" title="Articles without stored full text, with DOI links">Retrieval list (CSV)</button><button data-retrieval="flag" title="Mark the listed articles without stored full text as Full text needed">Flag for manual retrieval</button></div></details>';
   const chip=filt.special?'<button type="button" class="badge blue" data-clearspecial="1" style="cursor:pointer" title="Clear this filter">'+esc({unassigned:"Unassigned",overdue:"Overdue",qcreturned:"QC returned",qcpending:"Waiting for QC",pendingevidence:"Evidence pending",nodecision:"Closed without decision"}[filt.special]||filt.special)+' ×</button>':"";
   setTimeout(()=>ldLoad("q"),0);
-  const t1=todayStr(),nOpen=items.filter(isOpenItem).length,nLate=items.filter(a=>isOpenItem(a)&&a.dueAt&&a.dueAt<t1).length,sumOpen=(()=>{try{return localStorage.getItem("ls-qsum2")==="1";}catch(e){return false;}})();
-  return '<details class="qsum" data-qsum="1"'+(sumOpen?" open":"")+'><summary><b>Workload and clinical summary</b><span class="sub">'+items.length+' articles · '+nOpen+' open'+(nLate?' · <span style="color:var(--red);font-weight:600">'+nLate+' overdue</span>':"")+'</span></summary>'+queueStrip(items)+qClinStrip(items)+'</details>'+ldShell("q")+'<section class="qwrap"><div class="filters slim"><input data-filter="q" placeholder="Search title, PMID or molecule" value="'+esc(filt.q)+'" aria-label="Search">'+chip+sel("status","Status",[["","All"]].concat(["Pending","In review","Full text needed","Awaiting QC","QC returned","Complete"]))+clinSel+'<details class="menu"><summary class="btn outline">More filters</summary><div class="menubox wide2">'+more+'</div></details>'+exp+'</div><div class="qchips" role="group" aria-label="Quick filters">'+quick+'</div><div id="qtable">'+queueBody(applyFilter(items))+"</div></section>";
+  const t1=todayStr(),nOpen=items.filter(isOpenItem).length,nLate=items.filter(isLateItem).length,nWait=items.filter(isWaitingItem).length,sumOpen=(()=>{try{return localStorage.getItem("ls-qsum2")==="1";}catch(e){return false;}})();
+  return '<details class="qsum" data-qsum="1"'+(sumOpen?" open":"")+'><summary><b>Workload and clinical summary</b><span class="sub">'+items.length+' articles · '+nOpen+' open'+(nWait?' · '+nWait+' waiting for full text':"")+(nLate?' · <span style="color:var(--red);font-weight:600">'+nLate+' overdue</span>':"")+'</span></summary>'+queueStrip(items)+qClinStrip(items)+'</details>'+ldShell("q")+'<section class="qwrap"><div class="filters slim"><input data-filter="q" placeholder="Search title, PMID or molecule" value="'+esc(filt.q)+'" aria-label="Search">'+chip+sel("status","Status",[["","All"]].concat(["Pending","In review","Full text needed","Awaiting QC","QC returned","Complete"]))+clinSel+'<details class="menu"><summary class="btn outline">More filters</summary><div class="menubox wide2">'+more+'</div></details>'+exp+'</div><div class="qchips" role="group" aria-label="Quick filters">'+quick+'</div><div id="qtable">'+queueBody(applyFilter(items))+"</div></section>";
 }
 const Q_TTO=[["lt1","Under 1 day"],["1to7","1 to 7 days"],["8to30","8 to 30 days"],["31to90","31 to 90 days"],["91to365","91 to 365 days"],["gt365","Over 1 year"],["unknown","Not stated"]];
 const artClin=a=>(data.articles[a.pmid]||{}).clinical||null;
@@ -17243,9 +17254,19 @@ function clinChips(a){const c=artClin(a);if(!c||!flagOnC("clinical_insights"))re
   return out.join("");}
 function fmtDays(d){if(d==null)return "";const n=Math.abs(d);return n<1?"under 1 day":n<60?Math.round(n)+" d":n<730?Math.round(n/30.4)+" mo":(n/365).toFixed(1)+" y";}
 const noDecision=a=>a.status==="Complete"&&!a.disposition&&!a.stage;
-const specialOk=a=>!filt.special||({nodecision:noDecision(a),unassigned:!a.reviewer,overdue:isOpenItem(a)&&a.dueAt&&a.dueAt<todayStr(),qcreturned:a.qc&&a.qc.status==="returned",qcpending:a.qc&&a.qc.status==="pending",pendingevidence:((data.monitoring||{}).pendingEvidenceIds||[]).includes(a.pmid)}[filt.special]);
+const specialOk=a=>!filt.special||({nodecision:noDecision(a),unassigned:isUnassignedItem(a),overdue:isLateItem(a),qcreturned:a.qc&&a.qc.status==="returned",qcpending:a.qc&&a.qc.status==="pending",pendingevidence:((data.monitoring||{}).pendingEvidenceIds||[]).includes(a.pmid)}[filt.special]);
 const DISPO_LABEL={potential_icsr:"Potential ICSR",full_text_needed:"Full text needed",aggregate_safety:"Aggregate safety relevance",excluded:"Excluded"};
-const todayStr=()=>istToday(), isOpenItem=a=>!["Complete","Full text needed"].includes(a.status);
+// The step an article is in, from the same source as the server (modules/lifecycle.js). Flag one_lifecycle; off keeps the old status checks.
+const LC=${WORK_STEP_SRC}, oneLc=()=>flagOnC("one_lifecycle");
+const todayStr=()=>istToday(), isOpenItem=a=>oneLc()?LC.isOpenWork(a):!["Complete","Full text needed"].includes(a.status);
+const isLateItem=a=>oneLc()?LC.isLateScreening(a,todayStr()):isOpenItem(a)&&a.dueAt&&a.dueAt<todayStr();
+const isDoneItem=a=>oneLc()?LC.isClosedWork(a):a.status==="Complete";
+const isWaitingItem=a=>oneLc()&&LC.isWaiting(a);
+const isUnassignedItem=a=>!a.reviewer&&(!oneLc()||LC.needsScreening(a));
+const toScreen=a=>oneLc()?LC.needsScreening(a):a.status!=="Complete";
+const undecided=a=>!a.disposition&&(oneLc()?LC.needsScreening(a):a.status!=="Complete"&&a.status!=="Full text needed");
+// Screened: the screener has recorded a decision and it was not sent back (waiting for full text is not screened yet).
+const isScreenedItem=a=>oneLc()?!LC.needsScreening(a)&&!LC.isWaiting(a):a.status==="Complete";
 const isLikely=a=>{const art=data.articles[a.pmid]||{},f=art.caseFacts||{};return Boolean(f.caseReport&&(f.minimum||{}).patient&&(art.events||[]).length&&(art.caseFacts.patient||{}).count!==undefined&&((art.caseFacts.patient||{}).count||1)<=1);};
 function applyFilter(items,skipLd){
   const q=filt.q.trim().toLowerCase();
@@ -17456,7 +17477,7 @@ function deskHtml(){
   const body=list.length?'<div class="acards flat">'+list.map(c=>caseCard(c,{flag:true,action:verb,noWho:!mgr})).join("")+'</div>':'<div class="empty">No cases here right now.</div>';
   let articles="";
   if(deskTab==="screening"){
-    const todo=data.assignments.filter(a=>a.reviewer===me&&a.status!=="Complete"&&!a.disposition);
+    const todo=data.assignments.filter(a=>a.reviewer===me&&(oneLc()?LC.needsScreening(a):a.status!=="Complete"&&!a.disposition));
     articles='<h3 class="cg-title" style="margin-top:22px">Articles waiting for your screening <span class="sub">'+todo.length+'</span></h3>'+(todo.length?'<div class="acards flat">'+todo.slice(0,12).map(a=>{const ar=data.articles[a.pmid]||{},late=a.dueAt&&a.dueAt<todayStr();return '<article class="acard"><div class="ac-main"><div class="ac-title" style="-webkit-line-clamp:2">'+esc(ar.title||"PMID "+a.pmid)+'</div><div class="ac-meta">PMID '+esc(a.pmid)+' · '+esc((a.molecules||[]).join(", "))+'</div>'+irdLine(a.ird,a.dueAt,a.wdLeft,"Screen by")+'</div><div class="ac-side"><div class="sub"'+(late?' style="color:var(--red);font-weight:600"':"")+'>'+(a.dueAt?(late?"Overdue · ":"Due ")+esc(a.dueAt):"no date")+'</div><button type="button" class="btn outline sm" data-review="'+esc(a.id)+'">Screen</button></div></article>';}).join("")+'</div>'+(todo.length>12?'<div class="sub" style="padding:8px 4px">Showing 12 of '+todo.length+'. Open My Queue for all.</div>':""):'<div class="empty">Nothing waiting. New articles appear here when they are assigned to you.</div>');
   }
   return '<div style="margin-bottom:12px"><button type="button" class="btn outline sm" data-cal-open>Screening calibration</button></div><div id="deskq"></div>'+tiles+'<div id="deskdash"></div>'+(deskTab!=="medical_review"?deskVisual(base):"")+'<p class="sub" style="margin:4px 2px 14px">'+esc(f[4])+'</p>'+body+articles;
@@ -17916,7 +17937,7 @@ const roleChip=c=>{const m=c.r==="portfolio"?["Client manager","blue"]:ROLE_META
 function teamHtml(){
   const hosted=data.config.accounts,accts=(data.accounts||{}).users||{},today=todayStr(),away=p=>p.awayFrom&&p.awayFrom<=today&&(!p.awayUntil||p.awayUntil>=today);
   const all=data.profiles||[],has=(p,r)=>personRoles(p).some(c=>c.r===r),count=r=>all.filter(p=>p.active&&has(p,r)).length;
-  const load=p=>{const own=(data.assignments||[]).filter(a=>a.reviewer===p.email&&!["Complete","Full text needed"].includes(a.status)&&!a.disposition),qc=(data.assignments||[]).filter(a=>a.qc&&a.qc.reviewer===p.email&&a.qc.status==="pending"),cs=(data.cases||[]).filter(c=>c.assignee===p.email&&!c.archived&&c.status!=="Sent to PV Nexus"&&c.status!=="Closed: not a valid ICSR"),late=own.filter(a=>a.dueAt&&a.dueAt<today).length;return {open:own.length+qc.length+cs.length,late};};
+  const load=p=>{const own=(data.assignments||[]).filter(a=>a.reviewer===p.email&&(oneLc()?LC.needsScreening(a):isOpenItem(a)&&!a.disposition)),qc=(data.assignments||[]).filter(a=>a.qc&&a.qc.reviewer===p.email&&a.qc.status==="pending"),cs=(data.cases||[]).filter(c=>c.assignee===p.email&&!c.archived&&c.status!=="Sent to PV Nexus"&&c.status!=="Closed: not a valid ICSR"),late=own.filter(isLateItem).length;return {open:own.length+qc.length+cs.length,late};};
   const q=teamState.q.trim().toLowerCase(),list=all.filter(p=>(!teamState.role||(teamState.role==="inactive"?(!p.active||away(p)):p.active&&has(p,teamState.role)))&&(!q||(p.name+" "+p.email).toLowerCase().includes(q)));
   const chip=(k,l,n)=>'<button type="button" class="fchip'+(teamState.role===k?" on":"")+'" data-teamrole="'+k+'">'+l+'<b>'+n+'</b></button>';
   const bar='<div class="fbar">'+chip("","Everyone",all.length)+chip("manager","Managers",count("manager"))+chip("screener","Screeners",count("screener"))+chip("qc","QC",count("qc"))+chip("medical_reviewer","Medical reviewers",count("medical_reviewer"))+chip("inactive","Away or inactive",all.filter(p=>!p.active||away(p)).length)+'</div>';
@@ -18278,7 +18299,7 @@ function clientsHtml(){
   const watchOpts=list=>list.map(w=>'<option value="'+esc(wk(w))+'">'+esc(w.molecule||w.portfolio)+'</option>').join("");
   if(ccState.open.size===0&&clients.length===1)ccState.open.add(clients[0].id);
   const rows=clients.map(c=>{
-    const mols=data.watches.filter(w=>w.client===c.id).sort((a,b)=>String(a.molecule).localeCompare(String(b.molecule))),mine=items.filter(a=>a.client===c.id),done=mine.filter(a=>a.status==="Complete").length,pct=mine.length?Math.round(done/mine.length*100):0,on=c.autoPull!==false,open=ccState.open.has(c.id);
+    const mols=data.watches.filter(w=>w.client===c.id).sort((a,b)=>String(a.molecule).localeCompare(String(b.molecule))),mine=items.filter(a=>a.client===c.id),done=mine.filter(isDoneItem).length,pct=mine.length?Math.round(done/mine.length*100):0,on=c.autoPull!==false,open=ccState.open.has(c.id);
     return '<section class="cc'+(open?" open":"")+(on?"":" off")+'">'+
       '<div class="cc-row"><button type="button" class="cc-toggle" data-ccopen="'+esc(c.id)+'" aria-expanded="'+open+'"><span class="cc-chev" aria-hidden="true">'+(open?"▾":"▸")+'</span><span class="tile3d">'+esc(c.name.slice(0,1).toUpperCase())+'</span><span class="cc-name"><b>'+esc(c.name)+'</b><span class="sub">'+esc(c.contact||"No contact set")+'</span></span></button>'+
       '<span class="cc-figs"><span><b>'+mols.length+'</b> molecules</span><span><b>'+mine.length+'</b> articles</span><span><b>'+(mine.length-done)+'</b> open</span><span><b>'+pct+'%</b> done</span><span title="'+esc(ccSchedText(c))+'">'+(on?'Next pull <b>'+esc(ccNextText(c))+'</b> <span class="sub" data-countdown="'+esc((()=>{const n=ccNext(c);return n?n.day+" "+n.time:"";})())+'"></span>':'<b>Paused</b>')+'</span>'+(alertsC(c)?'<span title="Pulled and counted by the date articles are added to PubMed">'+badge("Like PubMed alerts","blue")+'</span>':"")+'</span>'+
@@ -18323,7 +18344,7 @@ function render() {
   if(navState.last!==tab){const url="#"+encodeURIComponent(tab);try{if(navState.last===undefined||navState.pop)history.replaceState({tab},"",url);else history.pushState({tab},"",url);}catch(e){}if(navState.last!==undefined&&!navState.pop)window.scrollTo(0,0);navState.pop=false;navState.last=tab;}
   libNumbers=null;
   const items=data.assignments, mine=items.filter(a=>a.reviewer===data.viewer.email);
-  const open=mine.filter(a=>a.status!=="Complete").length;
+  const open=mine.filter(toScreen).length;
   $("identity").innerHTML="<b>"+esc(data.viewer.name)+"</b><small>"+esc(data.viewer.email)+" · "+esc(data.viewer.role)+"</small>";
   const NAVG={"This Week":0,Dashboard:0,Insights:0,Planner:0,Allocation:0,"My Desk":1,"My Queue":1,Screened:1,Synchrony:1,"Line Listing":1,"All Assignments":1,"Review board":1,Signals:0,Operations:1,"Search & Pull":2,Search:2,Discover:2,Library:2,Batches:2,Watchlists:2,"Background tasks":2,Closeout:2,"Labels & policy":2,Archive:2,Clients:3,Team:3,Admin:3,Audit:3,Settings:3,Account:3}, NAVL=["Plan","Work","Sources","Team and settings"];curTabs=tabs;
   const navTabs=tabs.map((x,i)=>[x,i]).sort((a,b)=>(NAVG[a[0]]||0)-(NAVG[b[0]]||0)||a[1]-b[1]).map(x=>x[0]);
@@ -18339,15 +18360,15 @@ function render() {
   if(tab==="This Week"&&manager){
     const mon=data.monitoring||{}, tile=(label,n,target,special,hot)=>'<button type="button" class="card" data-monitor="'+target+'|'+special+'" style="text-align:left;cursor:pointer;padding:12px'+(hot&&n?";border-color:var(--red)":"")+'"><div class="sub">'+label+'</div><div style="font-size:24px;font-weight:600">'+n+'</div></button>';
     var monitorHtml=panel("Central monitoring",'<div style="display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(150px,1fr))">'+tile("Import gaps",mon.importGaps||0,"Batches","",true)+tile("Evidence pending",mon.pendingEvidence||0,"All Assignments","pendingevidence",false)+tile("Unassigned",mon.unassigned||0,"All Assignments","unassigned",true)+tile("Overdue reviews",mon.overdue||0,"All Assignments","overdue",true)+tile("QC returned",mon.qcReturned||0,"All Assignments","qcreturned",true)+tile("Waiting for QC",mon.qcPending||0,"All Assignments","qcpending",false)+'</div>',"Click a count to open the matching list.");
-    const done=items.filter(a=>a.status==="Complete").length, pct=items.length?Math.round(done/items.length*100):0;
+    const done=items.filter(isDoneItem).length, pct=items.length?Math.round(done/items.length*100):0;
     const arts=Object.values(data.articles);
     const alerts=arts.filter(flagged).length, retry=arts.filter(a=>a.fullTextStatus==="Retry needed").length;
     const portfolios=[...new Set(items.map(a=>a.portfolio))].sort();
     const checkedOa=arts.filter(a=>a.oaCheckedAt), openOa=checkedOa.filter(a=>a.oaIsOpen);
     const oaCounts={};checkedOa.forEach(a=>{oaCounts[a.oaStatus]=(oaCounts[a.oaStatus]||0)+1;});
-    ovHtml=monitorHtml+'<div class="cards">'+stat("Unique citations",arts.length,"Batches")+stat("Assigned",items.filter(a=>a.reviewer).length,"Team")+stat("Unassigned",items.filter(a=>!a.reviewer).length,"alert",true)+stat("Complete",done,"My Queue")+stat("Retraction alerts",alerts,"alert",true)+stat("Open access %",checkedOa.length?Math.round(openOa.length/checkedOa.length*100):0,"Watchlists")+'</div>'+
+    ovHtml=monitorHtml+'<div class="cards">'+stat("Unique citations",arts.length,"Batches")+stat("Assigned",items.filter(a=>a.reviewer).length,"Team")+stat("Unassigned",items.filter(isUnassignedItem).length,"alert",true)+stat("Complete",done,"My Queue")+stat("Retraction alerts",alerts,"alert",true)+stat("Open access %",checkedOa.length?Math.round(openOa.length/checkedOa.length*100):0,"Watchlists")+'</div>'+
       '<div class="grid2">'+panel("Screening progress",'<div class="row"><span>'+done+" of "+items.length+' complete</span><b>'+pct+'%</b></div><div class="bar"><i data-width="'+pct+'"></i></div>'+
-        portfolios.map(p=>{const list=items.filter(a=>a.portfolio===p),d=list.filter(a=>a.status==="Complete").length;return '<div class="row"><span>'+esc(p)+'</span><span class="sub">'+d+" / "+list.length+"</span></div>";}).join(""))+
+        portfolios.map(p=>{const list=items.filter(a=>a.portfolio===p),d=list.filter(isDoneItem).length;return '<div class="row"><span>'+esc(p)+'</span><span class="sub">'+d+" / "+list.length+"</span></div>";}).join(""))+
       panel("By source",(data.config.sources||[]).map(x=>{const n=arts.filter(a=>sourceOf(a)===x.id).length;return '<div class="row"><span>'+esc(x.label)+(x.active?"":' <span class="sub">(not enabled)</span>')+'</span><b>'+n+'</b></div>';}).join(""),"PubMed articles are kept separate from government agency material everywhere: queues, Library folders and exports.")+
       panel("Open access (Unpaywall)",data.config.unpaywall?(checkedOa.length?Object.entries(oaCounts).sort((x,y)=>y[1]-x[1]).map(([k,v])=>'<div class="row"><span>'+badge(oaLabel({oaStatus:k}),oaColor[k]||"")+'</span><span class="sub">'+v+" · "+Math.round(v/checkedOa.length*100)+'%</span></div>').join("")+'<div class="row"><span class="sub">'+(arts.length-checkedOa.length)+' not yet checked</span></div>':'<div class="empty">Checks start with the next evidence run.</div>'):'<div class="empty">Add a contact email under Settings to turn on Unpaywall.</div>')+
       panel("Needs attention",
@@ -18446,8 +18467,8 @@ function render() {
     }
   }
   if(tab==="My Queue"){
-    const groups={};mine.forEach(a=>{const k=molOf(a);(groups[k]||={n:0,d:0}).n++;if(a.status==="Complete")groups[k].d++;});
-    const done=mine.filter(a=>a.status==="Complete").length;
+    const groups={};mine.forEach(a=>{const k=molOf(a);(groups[k]||={n:0,d:0}).n++;if(isScreenedItem(a))groups[k].d++;});
+    const done=mine.filter(isScreenedItem).length;
     html=(mine.length?'<div class="covcard"><div class="cov-top"><div><b class="cov-n">'+Math.round(done/mine.length*100)+'%</b><span class="sub"> screened · '+done+' of '+mine.length+' articles</span></div><div class="chips">'+Object.entries(groups).sort((x,y)=>y[1].n-x[1].n).slice(0,8).map(([k,g])=>'<span class="badge mol">'+esc(k)+' '+g.d+'/'+g.n+'</span>').join("")+'</div></div><div class="bar"><i data-width="'+Math.round(done/mine.length*100)+'"></i></div></div>':"")+(mqState.view==="list"?"":qClinStrip(mine))+'<div class="mqtabs"><span class="seg" role="group" aria-label="View"><button type="button" class="segb'+(mqState.view==="timeline"?" on":"")+'" data-mqview="timeline">Timeline</button><button type="button" class="segb'+(mqState.view==="list"?" on":"")+'" data-mqview="list">Full list, filters and exports</button></span></div>'+(mqState.view==="list"?queueView(mine):'<div id="mqbox"><div class="skel"></div><div class="skel"></div></div>');
   }
   if(tab==="All Assignments") html=queueView(items);
@@ -19518,7 +19539,7 @@ async function portalPage(request, env, path) {
 }
 // LiteraSift 3.0: the design tokens (--ls-*) and the 3.0 workspace script are added after the main page script. They are joined here, outside
 // the page template, so the script source needs no template escaping; a replacer function keeps "$" sequences in it literal.
-const appPage = html.replace("</script></html>", () => "</script><style>" + tokensCss(":root") + WORKBENCH_CSS + OPS_CSS + P1_CSS + P2_CSS + P4_CSS + "</style><script>" + WORKBENCH_SCRIPT + "</script><script>" + OPS_SCRIPT + "</script><script>" + P1_SCRIPT + "</script><script>" + P2_SCRIPT + P3_SCRIPT + P4_SCRIPT + "</script></html>");
+const appPage = html.replace("</script></html>", () => "</script><style>" + tokensCss(":root") + WORKBENCH_CSS + OPS_CSS + P1_CSS + P2_CSS + P4_CSS + MOBILE_CSS + "</style><script>" + WORKBENCH_SCRIPT + "</script><script>" + OPS_SCRIPT + "</script><script>" + P1_SCRIPT + "</script><script>" + P2_SCRIPT + P3_SCRIPT + P4_SCRIPT + MOBILE_SCRIPT + "</script></html>");
 // P2: the light queue page (fast_queue flag). It carries no data; the list comes from /api/p2/queue.
 const QUEUE_PAGE = queuePage(tokensCss(":root"));
 export default {

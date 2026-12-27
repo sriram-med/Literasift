@@ -9,10 +9,12 @@
 //
 // The event log is append-only and partitioned by day (lifecycle/YYYY-MM-DD.ndjson), outside the state document, so it does not grow it.
 import { recordRev } from "./models.js";
+import { flagOn } from "./flags.js";
 
 // ---- canonical states ----
 const isPending = a => a.qc && a.qc.status === "pending";
 const isReturned = a => a.qc && a.qc.status === "returned";
+const isApproved = a => a.qc && a.qc.status === "approved";
 export function reviewState(a) {
   if (!a) return "removed";
   const stage = a.stage || "", status = a.status || "";
@@ -26,7 +28,36 @@ export function reviewState(a) {
   // A decision with no QC record and no stage: closed unless it is a potential ICSR still waiting for medical review.
   return a.disposition.value === "potential_icsr" ? "medical_review" : "closed";
 }
-const isApproved = a => a.qc && a.qc.status === "approved";
+
+// ---- one answer to "which step is this article in, and is it open work?" (flag one_lifecycle) ----
+// workStep is reviewState with two corrections, so no article drops out of a person's list when the counts move to it:
+//   - a potential ICSR that QC approved is with medical review until it is routed to closed (reviewState calls it closed);
+//   - an article set back to Pending or In review after its decision is in screening again.
+// It also runs in the page: WORK_STEP_SRC carries the source of these functions, so server and browser cannot disagree.
+export function workStep(a) {
+  const s = reviewState(a);
+  if (s !== "closed" || a.stage === "closed" || !a.disposition) return s;
+  if (a.status === "Pending" || a.status === "In review") return a.reviewer ? "screening" : "unallocated";
+  return a.disposition.value === "potential_icsr" ? "medical_review" : s;
+}
+// Work somebody can do now. "Full text needed" waits for a document: it is not open work and not closed, and is counted on its own.
+export const isOpenStep = s => s === "unallocated" || s === "screening" || s === "qc_returned" || s === "qc_pending" || s === "medical_review";
+// With the screener: not decided yet, or sent back by QC. The due date stored on an article is the screening due date, so only these can be late by it.
+export const isScreenStep = s => s === "unallocated" || s === "screening" || s === "qc_returned";
+export const isOpenWork = a => Boolean(a) && !a.archived && isOpenStep(workStep(a));
+export const needsScreening = a => Boolean(a) && !a.archived && isScreenStep(workStep(a));
+export const isWaiting = a => Boolean(a) && !a.archived && workStep(a) === "full_text_needed";
+export const isClosedWork = a => Boolean(a) && workStep(a) === "closed";
+export const screenDue = a => String(a?.timeline?.screening?.due || a?.dueAt || "").slice(0, 10);
+export const isLateScreening = (a, today) => needsScreening(a) && Boolean(screenDue(a)) && screenDue(a) < today;
+// The three workflow names used by the planner and routing.
+export const stageOfStep = s => s === "closed" || s === "removed" ? "closed" : s === "qc_pending" ? "qc" : s === "medical_review" ? "medical_review" : "screening";
+export const oneLifecycle = state => flagOn(state, "one_lifecycle");
+export const stepOf = state => oneLifecycle(state) ? workStep : reviewState;
+export const WORK_STEP_SRC = "(()=>{const isPending=" + isPending + ",isReturned=" + isReturned + ",isApproved=" + isApproved + ";" + reviewState + workStep +
+  "const isOpenStep=" + isOpenStep + ",isScreenStep=" + isScreenStep + ",isOpenWork=" + isOpenWork + ",needsScreening=" + needsScreening + ",isWaiting=" + isWaiting + ",isClosedWork=" + isClosedWork + ",screenDue=" + screenDue + ",isLateScreening=" + isLateScreening +
+  ";return {workStep,isOpenWork,needsScreening,isWaiting,isClosedWork,screenDue,isLateScreening};})()";
+
 export function caseState(c) {
   if (!c) return "removed";
   if (c.stage === "closed" || c.archived || /^Closed/.test(c.status || "") || c.status === "Sent to PV Nexus") return "closed";
@@ -98,8 +129,8 @@ export function decidedStatus(a) {
 // ---- change detection around one write ----
 // Cheap enough to run on every write: one pass over the review items and cases, keeping only id -> state.
 export function lifecycleSnapshot(state) {
-  const reviews = new Map(), cases = new Map();
-  for (const a of state?.assignments || []) if (a && a.id) reviews.set(a.id, reviewState(a));
+  const reviews = new Map(), cases = new Map(), step = stepOf(state);
+  for (const a of state?.assignments || []) if (a && a.id) reviews.set(a.id, step(a));
   for (const c of state?.cases || []) if (c && c.id) cases.set(c.id, caseState(c));
   return { reviews, cases };
 }
@@ -175,10 +206,10 @@ export async function readLifecycle(bucket, { days = 7, until = new Date(), enti
 
 // ---- the whole-state check behind /api/v3/lifecycle-check ----
 export function lifecycleReport(state, { sample = 200 } = {}) {
-  const counts = {}, issues = {}, examples = [];
+  const counts = {}, issues = {}, examples = [], step = stepOf(state);
   for (const a of state?.assignments || []) {
     if (a.archived) continue;
-    const s = reviewState(a); counts[s] = (counts[s] || 0) + 1;
+    const s = step(a); counts[s] = (counts[s] || 0) + 1;
     for (const rule of reviewIssues(a)) { issues[rule] = (issues[rule] || 0) + 1; if (examples.length < sample) examples.push({ id:a.id, pmid:a.pmid, client:a.portfolio || "", state:s, rule, status:a.status || "", stage:a.stage || "", qc:a.qc?.status || "" }); }
   }
   const caseCounts = {};
