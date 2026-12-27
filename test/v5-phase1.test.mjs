@@ -69,3 +69,40 @@ test("a look-back sweep that could not verify part of its search is not stamped 
   assert.equal(Object.keys(st.sweeps || {}).length, 0, "no molecule is marked swept: " + JSON.stringify(st.sweeps));
   assert.ok((st.lookbackLog || [])[0]?.molecules?.some(m => m.incomplete > 0 || m.error), JSON.stringify((st.lookbackLog || [])[0]).slice(0, 300));
 });
+
+test("Background tasks is one monitoring centre for managers: every timed service, dead letters, and a cadence setting that is audited", async () => {
+  const t = await setup(W1, {}, { settings:{ pullWeek:"off", qcPotentialIcsr:true }, runs:[{ id:"run-x", portfolio:"Antivirals", molecule:"aciclovir", from:"2026-11-01", to:"2026-11-07", time:"2026-11-08T00:00:00Z", status:"Imported", coverage:"failed", ids:["1"],
+    windows:[{ from:"2026-11-01", to:"2026-11-07", state:"failed", attempts:8, error:"PubMed answer incomplete.", lastAttemptAt:"2026-11-08T06:00:00Z" }] }] });
+  const r = await t.call(MANAGER, "/api/background-tasks", {});
+  assert.equal(r.status, 200, JSON.stringify(r.body).slice(0, 300));
+  const m = r.body.services, ids = m.services.map(x => x.id);
+  for (const id of ["pubmed-scheduler", "continuous-discovery", "missed-windows", "metadata", "fulltext", "pdf-extraction", "evidence", "synchrony", "intel-agents", "notifications", "backups", "audit-verify", "exports"]) assert.ok(ids.includes(id), "service " + id);
+  for (const x of m.services) for (const k of ["state", "lastHeartbeat", "lastSuccess", "nextRun", "queue", "stage", "retries", "failure", "durationMs"]) assert.ok(k in x, x.id + " has " + k);
+  assert.equal(m.deadLetterCount, 1); assert.equal(m.deadLetters[0].kind, "search window"); assert.equal(m.deadLetters[0].attempts, 8);
+  // The failed run with an id stored is not "done" in the recent list.
+  const recent = r.body.recent.find(x => x.id === "run-x"); assert.equal(recent.status, "failed");
+  // Screeners get no service detail.
+  const s = await t.call("asha@example.org", "/api/background-tasks", {}); assert.equal(s.body.services, undefined);
+  // Cadence: managers only, 5 to 1440 minutes, audited, used by continuous discovery.
+  assert.equal((await t.call("asha@example.org", "/api/surveillance-cadence", { minutes:30 })).status, 403);
+  assert.equal((await t.call(MANAGER, "/api/surveillance-cadence", { minutes:2 })).status, 400);
+  assert.equal((await t.call(MANAGER, "/api/surveillance-cadence", { minutes:30 })).status, 200);
+  const st = await t.state(); assert.equal(st.settings.surveillanceMinutes, 30);
+  const r2 = await t.call(MANAGER, "/api/background-tasks", {});
+  assert.equal(r2.body.continuous.everyMinutes, 30); assert.equal(r2.body.services.cadenceMinutes, 30);
+  const log = await t.call(MANAGER, "/api/audit", {});
+  assert.ok(JSON.stringify(log.body).includes("settings.surveillance_cadence"));
+});
+
+test("the monitoring centre renders every service row, the stopped-retrying list and the cadence form from the page script", async () => {
+  const { default:vm } = await import("node:vm"), { get } = await makeEnv();
+  const html = await (await get(MANAGER, "/")).text(), script = html.split("<script>")[1].split("</script>")[0];
+  const cut = (start, endRe) => { const i = script.indexOf(start); assert.ok(i >= 0, start); const j = script.slice(i).search(endRe); return script.slice(i, i + j); };
+  const src = [cut("const esc =", /const paths =/), cut("const istT=", /\n/), cut("const table=(", /\n(const|function|let) /), cut('const badge=(text,color="")', /\n/), cut("function bgServicesHtml(", /function bgHtml\(\)\{/)].join("\n");
+  const ctx = vm.createContext({ curTabs:["Batches"] });
+  vm.runInContext(src + "\nconst panel=(t,b,s)=>'<section><h2>'+t+'</h2>'+(s||'')+b+'</section>';", ctx);
+  const out = vm.runInContext(`bgServicesHtml({at:"2026-12-27T07:00:00Z",cadenceMinutes:20,services:[{id:"a",label:"PubMed scheduler",state:"failed",lastHeartbeat:"2026-12-27T06:00:00Z",lastSuccess:null,nextRun:"2026-12-28 09:50",queue:3,stage:"idle",retries:2,failure:"PubMed <b>answer</b> incomplete.",durationMs:65000,open:"Batches"},{id:"b",label:"Audit chain verification",state:"ok",open:"Audit"}],deadLetters:[{kind:"search window",what:"Acme · x",attempts:8,error:"boom",since:"2026-11-08T06:00:00Z",open:"Batches"}]})`, ctx);
+  assert.match(out, /PubMed scheduler/); assert.match(out, /Failing/); assert.match(out, /Stopped retrying \(1\)/); assert.match(out, /data-route="surveillance-cadence"/); assert.match(out, /value="20"/);
+  assert.match(out, /data-tab="Batches"/); assert.doesNotMatch(out, /data-tab="Audit"/, "no button to a tab the person does not have");
+  assert.doesNotMatch(out, /<b>answer<\/b>/, "failure text is escaped");
+});

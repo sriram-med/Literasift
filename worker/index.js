@@ -315,8 +315,10 @@ function dashboardFor(state, viewer, workflow, person, client = "") {
     for (const x of [c, m]) { x.open++; if (i.overdue) x.overdue++; if (i.priority.level === "high") x.high++; if ((i.flags || []).includes("serious")) x.serious++; if (i.due && (!x.nextDue || i.due < x.nextDue)) x.nextDue = i.due; }
     c.molecules.set(m.molecule, m); cardMap.set(key, c); }
   // The number of articles pulled for each client (all time, and in the last seven days), whatever is still open.
-  const pulled = new Map(); for (const a of state.assignments || []) { const k = clientIdFor(state, a) || "", c = pulled.get(k) || { articles:0, week:0 }; c.articles++; if (irdOf(state, a).slice(0, 10) >= weekAgo) c.week++; pulled.set(k, c); }
-  for (const c of state.clients || []) if ((!client || client === c.id) && !cardMap.has(c.id) && pulled.get(c.id)) cardMap.set(c.id, { id:c.id, client:c.name, open:0, overdue:0, high:0, serious:0, nextDue:"", molecules:new Map() });
+  // 5.0: only articles the viewer may open are counted, and only clients they may see get a card.
+  const vis = visibleClientIds(state, viewer), canSee = a => viewer?.role === "manager" || mayAccess(state, viewer, a);
+  const pulled = new Map(); for (const a of state.assignments || []) { if (!canSee(a)) continue; const k = clientIdFor(state, a) || "", c = pulled.get(k) || { articles:0, week:0 }; c.articles++; if (irdOf(state, a).slice(0, 10) >= weekAgo) c.week++; pulled.set(k, c); }
+  for (const c of state.clients || []) if ((!vis || vis.has(c.id)) && (!client || client === c.id) && !cardMap.has(c.id) && pulled.get(c.id)) cardMap.set(c.id, { id:c.id, client:c.name, open:0, overdue:0, high:0, serious:0, nextDue:"", molecules:new Map() });
   const clientCards = [...cardMap.values()].map(c => ({ ...c, articles:pulled.get(c.id)?.articles || 0, pulledWeek:pulled.get(c.id)?.week || 0, molecules:[...c.molecules.values()].sort((a, b) => b.overdue - a.overdue || b.open - a.open) })).sort((a, b) => b.overdue - a.overdue || b.open - a.open || b.articles - a.articles);
   const done = [];
   for (const a of state.assignments) { if (!mayAccess(state, viewer, a)) continue; const w = watchFor(state, a.portfolio, (a.molecules || [])[0] || "");
@@ -562,6 +564,32 @@ function caseVisible(state, viewer, c) {
   const r = rolesIn(state, viewer.email, c.portfolio);
   return r.has("manager") || r.has("medical_reviewer");
 }
+// 5.0 client isolation: the clients a person may see. Managers and client administrators see every client (null). Everyone else sees the clients of
+// the work and roles they hold: assignments and cases they may open, their client memberships and profile client, and molecules they own. A membership
+// in every client ("*") sees every client. The lists may be passed in when the caller already filtered them.
+function visibleClientIds(state, viewer, { assignments = null, cases = null } = {}) {
+  if (!viewer || viewer.role === "manager" || viewer.canManageClients === true) return null;
+  const ids = new Set(), pfs = new Set(), lc = x => String(x || "").toLowerCase();
+  for (const m of state.memberships || []) if (m.email === viewer.email) { if (m.portfolio === "*") return null; pfs.add(lc(m.portfolio)); }
+  if (viewer.portfolio) pfs.add(lc(viewer.portfolio));
+  for (const w of state.watches || []) if (w.client && (pfs.has(lc(w.portfolio)) || [w.owner, w.qcOwner, w.medicalOwner].includes(viewer.email))) ids.add(w.client);
+  for (const c of state.clients || []) if (pfs.has(lc(c.name))) ids.add(c.id);
+  for (const a of assignments || (state.assignments || []).filter(x => !x.archived && mayAccess(state, viewer, x))) { const c = clientIdFor(state, a); if (c) ids.add(c); }
+  const casePfs = new Set((cases || (state.cases || []).filter(c => caseVisible(state, viewer, c))).map(c => lc(c.portfolio)));
+  if (casePfs.size) { for (const w of state.watches || []) if (w.client && casePfs.has(lc(w.portfolio))) ids.add(w.client); for (const c of state.clients || []) if (casePfs.has(lc(c.name))) ids.add(c.id); }
+  return ids;
+}
+const clientsFor = (state, viewer, opts) => { const vis = visibleClientIds(state, viewer, opts); return (state.clients || []).filter(c => !vis || vis.has(c.id)); };
+// 5.0: who may receive work for a client. Managers anything; anyone else only with a role for that client (DE, QC, medical reviewer or client
+// manager), so allocation can never give a person another client's work. Flag allocation_client_check (on) applies it to every manual path;
+// off, the old "any active person" holds.
+function mayWorkOn(state, email, portfolio, step = "de") {
+  const p = (state.profiles || []).find(x => x.email === email && x.active); if (!p) return false;
+  if (p.role === "manager" || !flagOn(state, "allocation_client_check")) return true;
+  // Any role for this client (DE, QC, medical reviewer or client manager): the step's own role rules stay with each route, as before.
+  return rolesIn(state, email, portfolio).size > 0;
+}
+const noRoleError = (state, email, portfolio, step) => (state.profiles.find(p => p.email === email)?.name || email) + " has no role for " + ((state.clients || []).find(c => c.id === (state.watches.find(w => samePf(w, portfolio) && w.client) || {}).client)?.name || portfolio) + ". Add the role in Team first.";
 const isPortfolioManager = (state, viewer, portfolio) => viewer?.role === "manager" || rolesIn(state, viewer?.email, portfolio).has("manager");
 // Synchrony cases are edited only by the person they are routed to (and managers). Seeing a case is not editing it: a screener who has no case routed to them sees nothing and edits nothing.
 const canEditCase = (state, viewer, c) => Boolean(viewer && c && (viewer.role === "manager" || c.assignee === viewer.email || isPortfolioManager(state, viewer, c.portfolio)));
@@ -952,11 +980,72 @@ async function completeRun(env, runId, { total = null, rounds = 6 } = {}) {
 // last three days of articles added to PubMed, and articles not held yet are imported at once. Nothing is recorded as a pull run, so discovery never
 // counts as coverage: the scheduled pull still searches its whole window and reconciles it independently (articles already held are not duplicated).
 const CONTINUOUS_EVERY_MS = 15 * 60000;
+// 5.0: the continuous-discovery cadence is a setting (minutes, 5 to 1440, default 15). The host checks every few minutes, so less than 5 has no effect.
+const surveillanceMinutes = state => Math.min(1440, Math.max(5, Math.round(Number(state?.settings?.surveillanceMinutes) || 15)));
+const continuousEveryMs = state => surveillanceMinutes(state) * 60000;
 function continuousDue(state, now = Date.now()) {
   if (!flagOn(state, "continuous_surveillance") || state.settings?.autoPull === false) return [];
   const last = state.continuous || {}, paused = w => (state.clients || []).find(c => c.id === w.client)?.autoPull === false;
-  return state.watches.filter(w => w.molecule && w.auto !== false && !paused(w) && now - Date.parse(last[watchKey(w)]?.at || 0) >= CONTINUOUS_EVERY_MS)
+  return state.watches.filter(w => w.molecule && w.auto !== false && !paused(w) && now - Date.parse(last[watchKey(w)]?.at || 0) >= continuousEveryMs(state))
     .sort((a, b) => String(last[watchKey(a)]?.at || "").localeCompare(String(last[watchKey(b)]?.at || "")));
+}
+// 5.0 Background Tasks as the one monitoring centre (spec 16): every timed service with the same fields (state, last heartbeat, last success, next run,
+// queue size, stage, retries, failure, duration), plus dead letters: work that stopped retrying by itself and waits for a person. Counts and dates
+// only; each remediation names the tab where the existing action lives, so no button here does anything the person cannot see.
+async function monitoringCentre(env, state, { now = Date.now() } = {}) {
+  const leases = new Map((await LEASES.listLeases(env.BUCKET, { now }).catch(() => [])).map(l => [l.name, l]));
+  const readKey = async k => { try { const o = await env.BUCKET.get(k); return o ? JSON.parse(await o.text()) : null; } catch { return null; } };
+  const L = name => leases.get(name) || {}, h = state.scheduler || {}, through = pullThrough(state), iso = ms => Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+  const svc = (id, label, x) => ({ id, label, state:"ok", lastHeartbeat:null, lastSuccess:null, nextRun:null, queue:null, stage:"", retries:null, failure:"", durationMs:null, open:"", ...x });
+  const stateOf = ({ failure, failuresInRow = 0, queue = 0, stale = false, off = false }) => off ? "off" : failure && failuresInRow > 1 ? "failed" : failure || stale ? "warning" : "ok";
+  const out = [];
+  // PubMed scheduler and client schedules.
+  const nexts = (state.clients || []).filter(c => c.autoPull !== false).map(c => scheduleSlots(groupSchedule(state, c.id)).next).filter(Boolean).sort();
+  const runsOpen = (state.runs || []).flatMap(r => (r.windows || []).filter(w => w.state === "pending" || windowRetryable(w, { ignoreBackoff:true })).map(w => ({ r, w })));
+  const beatAge = h.lastBeatAt ? (now - Date.parse(h.lastBeatAt)) / 60000 : null, sched = L("pubmed-scheduler");
+  out.push(svc("pubmed-scheduler", "PubMed scheduler", { lastHeartbeat:h.lastBeatAt || sched.lastStartedAt || null, lastSuccess:sched.lastSuccessAt || h.lastFinishedAt || null, nextRun:nexts[0] || null,
+    queue:runsOpen.length, stage:schedLive(h) || scheduledBg.running ? "pulling" : "idle", retries:h.consecutiveFailures || 0, failure:h.lastError || sched.lastError || "", durationMs:sched.lastDurationMs ?? null, open:"Background tasks",
+    state:state.settings?.autoPull === false ? "off" : stateOf({ failure:h.lastError, failuresInRow:h.consecutiveFailures || 0, stale:beatAge === null || beatAge > Number(state.settings?.schedulerStaleMinutes ?? 180) }) }));
+  const cont = (state.continuousLog || [])[0] || null, cL = L("continuous-discovery");
+  out.push(svc("continuous-discovery", "Continuous discovery (every " + surveillanceMinutes(state) + " min)", { lastHeartbeat:cont?.at || cL.lastStartedAt || null, lastSuccess:cL.lastSuccessAt || null, queue:continuousDue(state, now).length,
+    failure:cont?.errors ? cont.errors + " molecule" + (cont.errors === 1 ? "" : "s") + " failed in the last pass" : cL.lastError || "", durationMs:cL.lastDurationMs ?? null, state:!flagOn(state, "continuous_surveillance") ? "off" : stateOf({ failure:cont?.errors ? "errors" : cL.lastError, failuresInRow:cL.failuresInRow || 0 }) }));
+  // Missed search windows: days the schedule should have pulled and has not, and windows that stopped retrying (dead letters below).
+  let missing = 0, exhausted = 0; for (const w of state.watches || []) if (w.molecule) for (const m of missedWindows(state, w, through, fieldFor(state, w))) { if (m.state === "missing") missing++; if (m.exhausted) exhausted++; }
+  out.push(svc("missed-windows", "Missed search windows", { queue:missing, retries:exhausted, failure:exhausted ? exhausted + " window" + (exhausted === 1 ? "" : "s") + " stopped retrying" : "", state:exhausted ? "failed" : missing ? "warning" : "ok", open:"Batches" }));
+  // Evidence: citation XML (metadata), full text, PDF text, snapshots; worked by its own queue, never inside discovery.
+  const held = [...new Set((state.assignments || []).map(a => a.pmid))].map(id => state.articles?.[id]).filter(a => a && a.source !== "Social media"), ev = held.map(a => [a, evidenceStatus(a)]);
+  const n = f => ev.filter(([a, st]) => f(a, st)).length, q = state.evidenceQueue || {}, eL = L("evidence"), passAge = q.lastPassAt ? (now - Date.parse(q.lastPassAt)) / 60000 : null;
+  const waiting = n((a, st) => !isFinalEvidence(st)), metaFailed = n((a, st) => st.citation === "failed"), metaPending = n((a, st) => st.citation === "pending");
+  out.push(svc("metadata", "Citation metadata (EFetch XML)", { queue:metaPending + metaFailed, retries:metaFailed, failure:metaFailed ? metaFailed + " citations failed" : "", state:metaFailed ? "warning" : "ok", open:"Batches" }));
+  const ftFailed = n((a, st) => st.fulltext === "failed"), ftPending = n((a, st) => st.fulltext === "pending");
+  out.push(svc("fulltext", "Full-text retrieval", { lastHeartbeat:q.lastPassAt || eL.lastStartedAt || null, lastSuccess:eL.lastSuccessAt || null, queue:ftPending + ftFailed, retries:ftFailed, failure:ftFailed ? ftFailed + " full texts failed" : eL.lastError || "", durationMs:eL.lastDurationMs ?? null,
+    state:stateOf({ failure:ftFailed ? "failed" : eL.lastError, failuresInRow:eL.failuresInRow || 0, stale:waiting > 0 && (passAge === null || passAge > 30) }), open:"Batches" }));
+  const pdfNoText = n(a => /\.pdf$/i.test(String(a.fullTextKey || "")) && !a.fullTextTextKey);
+  out.push(svc("pdf-extraction", "PDF text extraction", { queue:pdfNoText, failure:pdfNoText ? pdfNoText + " stored PDFs have no extracted text" : "", state:pdfNoText ? "warning" : "ok", open:"Batches" }));
+  const shotFailed = n((a, st) => ["failed", "blocked"].includes(st.screenshot));
+  out.push(svc("evidence", "Evidence processing (snapshots, parsed text)", { lastHeartbeat:q.lastPassAt || null, queue:waiting, retries:shotFailed, failure:shotFailed ? shotFailed + " snapshots failed or blocked" : "", state:shotFailed ? "warning" : stateOf({ stale:waiting > 0 && (passAge === null || passAge > 30) }), open:"Batches" }));
+  const syn = L("synchrony");
+  out.push(svc("synchrony", "Synchrony automation", { lastHeartbeat:syn.lastStartedAt || null, lastSuccess:syn.lastSuccessAt || null, failure:syn.lastError || "", retries:syn.failuresInRow || 0, durationMs:syn.lastDurationMs ?? null, state:stateOf({ failure:syn.lastError, failuresInRow:syn.failuresInRow || 0 }), open:"Synchrony" }));
+  const ag = L("intel-agents"), jobs = await intelListJobs(env.BUCKET).catch(() => []), jobsOpen = jobs.filter(j => ["queued", "running"].includes(j.state)).length, jobsFailed = jobs.filter(j => j.state === "failed").length;
+  out.push(svc("intel-agents", "Intelligence agents (4.0)", { lastHeartbeat:ag.lastStartedAt || null, lastSuccess:ag.lastSuccessAt || null, queue:jobsOpen, retries:jobsFailed, failure:ag.lastError || (jobsFailed ? jobsFailed + " agent jobs failed" : ""), durationMs:ag.lastDurationMs ?? null,
+    state:!flagOn(state, "intel_agents") ? "off" : stateOf({ failure:ag.lastError || (jobsFailed ? "failed" : ""), failuresInRow:ag.failuresInRow || 0 }), open:"Operations" }));
+  const notes = state.notifications || [];
+  out.push(svc("notifications", "Notifications", { queue:notes.filter(x => !x.read).length, stage:typeof env.SEND_MAIL === "function" && env.NOTIFY_EMAIL !== "off" ? "in-app and email" : "in-app only", state:"ok", open:"" }));
+  const bk = await readKey("system/backup-status.json"), bL = L("backup"), bAge = bk?.last?.at ? (now - Date.parse(bk.last.at)) / 3600000 : null;
+  out.push(svc("backups", "Database backups", { lastHeartbeat:bk?.updatedAt || null, lastSuccess:bk?.last?.ok ? bk.last.at : null, failure:bk?.last && !bk.last.ok ? bk.last.reason || "backup failed" : bk?.test && bk.test.ok === false ? "last backup test failed: " + (bk.test.reason || "") : bk?.note || "",
+    durationMs:bL.lastDurationMs ?? null, state:!bk ? "warning" : bk.last && !bk.last.ok ? "failed" : (bk.test && bk.test.ok === false) || (bAge !== null && bAge > 30) ? "warning" : bk.note && !bk.last ? "warning" : "ok", open:"Settings" }));
+  const av = await readKey("audit2/verification.json");
+  out.push(svc("audit-verify", "Audit chain verification", { lastHeartbeat:av?.at || null, lastSuccess:av?.ok ? av.at : null, failure:av && !av.ok ? av.reason || "verification failed" : "", state:!av ? "warning" : av.ok ? "ok" : "failed", open:"Audit" }));
+  const ll = state.lineListingSnapshot || null;
+  out.push(svc("exports", "Scheduled exports (daily line listing)", { lastSuccess:ll?.at || (ll?.date ? ll.date + "T00:00:00.000Z" : null), state:"ok", open:"Line Listing" }));
+  // Dead letters: windows that stopped retrying, pull jobs that failed in the last 7 days, full texts that failed.
+  const dead = [];
+  for (const r of state.runs || []) for (const w of r.windows || []) if (["failed", "partial"].includes(w.state) && (w.attempts || 0) >= MAX_WINDOW_ATTEMPTS)
+    dead.push({ kind:"search window", job:"pubmed-scheduler", what:(r.portfolio || "") + (r.molecule ? " · " + r.molecule : "") + " " + w.from + " to " + w.to, runId:r.id, attempts:w.attempts || 0, error:String(w.error || w.state).slice(0, 200), since:w.lastAttemptAt || r.time || "", open:"Batches" });
+  for (const j of state.pullJobs || []) if (j.state === "failed" && now - Date.parse(j.finishedAt || j.startedAt || 0) < 7 * 864e5)
+    dead.push({ kind:"pull job", job:"pubmed-scheduler", what:String(j.label || j.route || j.id), runId:"", attempts:null, error:String(j.error || "").slice(0, 200), since:j.finishedAt || j.startedAt || "", open:"Background tasks" });
+  if (ftFailed) dead.push({ kind:"full texts", job:"fulltext", what:ftFailed + " articles", runId:"", attempts:null, error:"Retry needed", since:"", open:"Batches" });
+  return { at:iso(now), services:out, deadLetters:dead.slice(0, 200), deadLetterCount:dead.length, leases:[...leases.values()], cadenceMinutes:surveillanceMinutes(state) };
 }
 async function continuousPass(env, { limit = 10 } = {}) {
   const { state } = await load(env), due = continuousDue(state).slice(0, limit), cfg = withSettings(env, state), today = day(), out = [];
@@ -976,7 +1065,7 @@ async function continuousPass(env, { limit = 10 } = {}) {
   }
   if (out.length) await write(env, data => {
     // A pass that left PMIDs to import (or a part it could not verify) is not stamped as done, so the molecule is due again at once.
-    data.continuous ||= {}; for (const x of out) data.continuous[x.k] = { at:x.remaining || x.incomplete ? new Date(Date.parse(x.at) - CONTINUOUS_EVERY_MS).toISOString() : x.at, found:x.found, added:x.added, ...(x.remaining ? { remaining:x.remaining } : {}), ...(x.incomplete ? { incomplete:x.incomplete } : {}), ...(x.error ? { error:x.error } : {}) };
+    data.continuous ||= {}; for (const x of out) data.continuous[x.k] = { at:x.remaining || x.incomplete ? new Date(Date.parse(x.at) - continuousEveryMs(data)).toISOString() : x.at, found:x.found, added:x.added, ...(x.remaining ? { remaining:x.remaining } : {}), ...(x.incomplete ? { incomplete:x.incomplete } : {}), ...(x.error ? { error:x.error } : {}) };
     const keep = new Set(data.watches.map(watchKey)); for (const k of Object.keys(data.continuous)) if (!keep.has(k)) delete data.continuous[k];
     data.continuousLog = [{ at:new Date().toISOString(), checked:out.length, added:out.reduce((n, x) => n + x.added, 0), errors:out.filter(x => x.error).length, molecules:out.filter(x => x.added).map(x => ({ client:x.w.portfolio, molecule:x.w.molecule, added:x.added })).slice(0, 20) }, ...(data.continuousLog || [])].slice(0, 50);
   });
@@ -4777,7 +4866,8 @@ function runSearch(state, viewer, body, kb, { all = false } = {}) {
     const ids = isManager ? Object.keys(state.articles) : [...new Set(myItems.map(a => a.pmid))];
     // Each citation carries its assignments' fields (molecule, client, route, indication and US label check, onset, events, workflow) so they can be shown, searched and filtered.
     const byPmid = new Map(); for (const x of myItems) { if (!byPmid.has(x.pmid)) byPmid.set(x.pmid, []); byPmid.get(x.pmid).push(x); }
-    const casePmids = new Set((state.cases || []).map(c => c.pmid)), found = [];
+    // 5.0: "has a case" is told only about cases the viewer may see.
+    const casePmids = new Set((state.cases || []).filter(c => isManager || caseVisible(state, viewer, c)).map(c => c.pmid)), found = [];
     for (const id of ids) { const a = state.articles[id]; if (!a) continue; const items = byPmid.get(id) || [];
       if (f.portfolio && !items.some(x => x.portfolio === f.portfolio)) continue;
       const row = citationRow(state, { ...a, id }, items, { hasCase:casePmids.has(id) }), fields = citationSearchFields(row, a);
@@ -8745,7 +8835,7 @@ async function apiCore(request, env, path) {
     const visibleCases = (state.cases || []).filter(c => caseVisible(state, viewer, c));
     const byPmid = new Map(); for (const x of state.assignments) { if (!byPmid.has(x.pmid)) byPmid.set(x.pmid, []); byPmid.get(x.pmid).push(x); }
     const assignments = state.assignments.filter(a => !a.archived && mayAccess(state, viewer, a)).map(a => ({ ...((byPmid.get(a.pmid) || []).length > 1 ? { others:sameArticleElsewhere(state, a, byPmid) } : {}), ...a, ird:irdOf(state, a), wdLeft:a.dueAt ? workingDaysBetween(day(), a.dueAt, timelines(state)) : null, ...(a.synchrony ? { synchrony:{ status:a.synchrony.status, mode:a.synchrony.mode, at:a.synchrony.at, issues:a.synchrony.issues, patients:a.synchrony.patients, created:a.synchrony.created, ai:a.synchrony.ai, shadowCount:a.synchrony.shadowCount, error:a.synchrony.error } } : {}), ...screenFieldsFor(state.articles[a.pmid], a.molecules, !a.disposition), client:clientIdFor(state, a), ...((a.molecules || []).length > 1 ? { countedUnder:primaryMolecule(a.molecules), overlap:overlapOf(state, clientIdFor(state, a)) } : {}) }));
-    const full = { viewer, clients:(state.clients || []).map(c => ({ ...c, portal:c.portal ? { createdAt:c.portal.createdAt, expires:c.portal.expires, views:c.portal.views || 0, lastView:c.portal.lastView || "" } : undefined, molecules:state.watches.filter(w => w.client === c.id).map(w => ({ portfolio:w.portfolio, molecule:w.molecule || "", ...(w.overlap ? { overlap:w.overlap } : {}) })) })), library:manager ? libraryLayout(state) : (() => { const ok = new Set(state.assignments.filter(a => mayAccess(state, viewer, a)).map(a => a.pmid)); return libraryLayout(state).filter(e => ok.has(e.pmid)); })(),
+    const full = { viewer, clients:clientsFor(state, viewer, { assignments, cases:visibleCases }).map(c => ({ ...c, portal:c.portal ? { createdAt:c.portal.createdAt, expires:c.portal.expires, views:c.portal.views || 0, lastView:c.portal.lastView || "" } : undefined, molecules:state.watches.filter(w => w.client === c.id).map(w => ({ portfolio:w.portfolio, molecule:w.molecule || "", ...(w.overlap ? { overlap:w.overlap } : {}) })) })), library:manager ? libraryLayout(state) : (() => { const ok = new Set(state.assignments.filter(a => mayAccess(state, viewer, a)).map(a => a.pmid)); return libraryLayout(state).filter(e => ok.has(e.pmid)); })(),
       cases:await Promise.all(visibleCases.map(async c => { const a = localAssessment(c.data); return { ...c, evidenceReviewPending:caseEvidenceDelta(state, c).changes.length>0, canEdit:canEditCase(state, viewer, c), signature_intact:await signatureIntact("case", c, state.articles[c.pmid]), assessment:{ valid:a.validity.valid_icsr, missing:a.validity.missing, score:a.qc.score, ready:a.qc.ready_for_medical_review } }; })),
       routing, archivedArticles, missedAlerts, missedCheck:state.missedCheck || null, dictionaries:manager ? (state.dictionaries || {}) : {}, memberships:manager ? (state.memberships || []) : [], meddraInfo:state.meddra || null, stages:STAGE_LABEL, caseMeta:Object.fromEntries(visibleCases.map(c => [c.id, { timeline:caseTimeline(state, c), clinical:clinicalSummary(c), triage:triageFor(state, c), ird:caseIrd(state, c), stageDue:caseStageDue(state, c), wdLeft:(() => { const d = caseStageDue(state, c); return d ? workingDaysBetween(day(), d, timelines(state)) : null; })(), client:watchFor(state, c.portfolio, c.molecule || "")?.client || "" }])), assignmentStages:Object.fromEntries(state.assignments.filter(a => mayAccess(state, viewer, a)).map(a => [a.id, stageOf(a)])), caseFolders:state.caseFolders || [], standardTags:STANDARD_TAGS, archiveReasons:ARCHIVE_REASONS, deletedCases:manager ? (state.deletedCases || []).slice(-200) : [], viewerRoles:[...new Set([...(state.memberships || []).filter(m => m.email === viewer?.email).map(m => m.role), ...(state.profiles.find(p => p.email === viewer?.email && p.role === "reviewer" && !p.roles && legacyScreens(state, p)) ? ["screener"] : [])])],
       notify:(() => { const mine = (state.notifications || []).filter(n => n.to === email); return { unread:mine.filter(n => !n.read).length, items:mine.slice(-20).reverse() }; })(), monitoring:monitoringCounts(state, viewer), caseQc:{ codes:CASE_QC_CODES, checklist:DEFAULT_QC_CHECKLIST, mrChecklist:DEFAULT_MR_CHECKLIST },
@@ -8879,7 +8969,7 @@ async function apiCore(request, env, path) {
   if (path === "/api/planner" && viewer) {
     // The calendar and "do next" list: the viewer's own work, or anyone's for a manager.
     const mgr = viewer.role === "manager", who = mgr ? String(body.person ?? email) : email, all = workItems(state, viewer), items = all.filter(i => (!who || who === "*" || i.owner === who) && (!body.workflow || i.workflow === body.workflow) && (!body.client || i.client === body.client || (body.client === "none" && !i.client)));
-    return json({ items:items.slice(0, 600), timelines:timelines(state), people:mgr ? state.profiles.filter(p => p.active).map(p => ({ email:p.email, name:p.name || p.email, role:p.role })) : [], clients:(state.clients || []).map(c => ({ id:c.id, name:c.name })), today:day(), manager:mgr });
+    return json({ items:items.slice(0, 600), timelines:timelines(state), people:mgr ? state.profiles.filter(p => p.active).map(p => ({ email:p.email, name:p.name || p.email, role:p.role })) : [], clients:clientsFor(state, viewer).map(c => ({ id:c.id, name:c.name })), today:day(), manager:mgr });
   }
   if (path === "/api/molecule-add" && viewer) {
     // Adds one or several molecules to a client: each becomes a watch with a query built from its names, pulled automatically from then on.
@@ -9103,6 +9193,8 @@ async function apiCore(request, env, path) {
       for (const g of groups) for (const id of g.ids.map(String)) {
         const a = data.assignments.find(x => x.id === id); if (!a) { skipped.push({ id, why:"not found" }); continue; }
         const notes = [];
+        if (g.de && a.reviewer !== g.de && !mayWorkOn(data, g.de, a.portfolio, "de")) { skipped.push({ id, pmid:a.pmid, why:"the DE has no role for this client" }); continue; }
+        if (g.qc && !mayWorkOn(data, g.qc, a.portfolio, "qc")) { skipped.push({ id, pmid:a.pmid, why:"the QC has no role for this client" }); continue; }
         if (g.de && a.reviewer !== g.de) { if (a.disposition && a.status !== "QC returned") { skipped.push({ id, pmid:a.pmid, why:"already screened" }); } else { a.reviewer = g.de; a.allocatedAt = at; notes.push("DE " + g.de); } }
         if (g.qc) { if (g.qc === a.reviewer) skipped.push({ id, pmid:a.pmid, why:"the QC is this article's DE" }); else { a.qcPlanned = g.qc; if (a.qc?.status === "pending") a.qc.reviewer = g.qc; notes.push("QC " + g.qc); } }
         if (notes.length) { (a.history ||= []).push({ status:a.status, note:"Allocated by manager: " + notes.join(", ") + (g.label ? " (" + g.label + ")" : ""), by:email, at }); moved++; }
@@ -9548,10 +9640,13 @@ async function apiCore(request, env, path) {
       return json({ ...impact, article:{ pmid, title:art.title || "", retraction:art.retractionStatus || "", retractionAck:art.retractionAck || null, evidence:evidenceRef(art) } });
     }
     // Client policy and label history (manager edits; anyone who sees a client may read its resolution).
-    if (path === "/api/label-history") return json({ rows:P1.labelHistory(state.rsi || [], String(body.product || "")), types:P1.ASSESSMENT_TYPES, policies:manager ? (state.clientPolicies || []) : undefined,
+    // 5.0: a reference that belongs to one client is shown only to people who may see that client; references for every client ("") to everyone.
+    const refVis = ["/api/label-history", "/api/reference-resolve"].includes(path) ? visibleClientIds(state, viewer) : null, refOk = x => !refVis || !x.client || refVis.has(x.client);
+    if (path === "/api/reference-resolve" && body.client && refVis && !refVis.has(String(body.client))) return json({ error:"You do not work on that client." }, 403);
+    if (path === "/api/label-history") return json({ rows:P1.labelHistory((state.rsi || []).filter(refOk), String(body.product || "")), types:P1.ASSESSMENT_TYPES, policies:manager ? (state.clientPolicies || []) : undefined,
       clients:manager ? (state.clients || []).map(c => ({ id:c.id, name:c.name })) : undefined });
     if (path === "/api/reference-resolve") {
-      const r = P1.resolveReference({ rsi:state.rsi || [], policies:state.clientPolicies || [] }, { client:String(body.client || ""), product:String(body.product || ""), market:String(body.market || ""), assessmentType:P1.ASSESSMENT_TYPES[body.assessmentType] ? body.assessmentType : "listedness", date:/^\d{4}-\d{2}-\d{2}$/.test(body.date || "") ? body.date : day() });
+      const r = P1.resolveReference({ rsi:(state.rsi || []).filter(refOk), policies:state.clientPolicies || [] }, { client:String(body.client || ""), product:String(body.product || ""), market:String(body.market || ""), assessmentType:P1.ASSESSMENT_TYPES[body.assessmentType] ? body.assessmentType : "listedness", date:/^\d{4}-\d{2}-\d{2}$/.test(body.date || "") ? body.date : day() });
       return json({ status:r.status, reasons:r.reasons, reference:r.rsi ? { id:r.rsi.id, product:r.rsi.product, market:r.rsi.market, version:r.rsi.version, effectiveDate:r.rsi.effectiveDate || "" } : null,
         candidates:r.candidates.map(x => ({ id:x.id, market:x.market, version:x.version })), policy:r.policy ? { version:r.policy.version, effectiveFrom:r.policy.effectiveFrom } : null });
     }
@@ -10264,6 +10359,7 @@ async function apiCore(request, env, path) {
       const rl = rolesIn(state, to, x.portfolio), de = owningDe(state, f.kind, x);
       if (f.role === "qc" && !(rl.has("qc") || rl.has("manager"))) { skipped.push({ ...f, why:"the person is not a QC for this client" }); continue; }
       if (f.role === "medical" && !(rl.has("medical_reviewer") || rl.has("manager"))) { skipped.push({ ...f, why:"the person is not a medical reviewer for this client" }); continue; }
+      if (f.role === "de" && !mayWorkOn(state, to, x.portfolio, "de")) { skipped.push({ ...f, why:"the person has no role for this client" }); continue; }
       if (f.role === "qc" && to === de) { skipped.push({ ...f, why:"the QC cannot be the DE" }); continue; }
       if (f.role === "de" && (f.kind === "assignment" ? x.qc?.reviewer === to : x.assignee === to && (x.stage === "qc"))) { skipped.push({ ...f, why:"the DE cannot be the QC of the same item" }); continue; }
       todo.push(f);
@@ -10292,7 +10388,7 @@ async function apiCore(request, env, path) {
   if (path === "/api/dashboard" && viewer) {
     const wf = ["screening", "qc", "medical"].includes(body.workflow) ? body.workflow : "screening", mgr = viewer.role === "manager";
     const docRows = docRequestRows(state, viewer, { workflow:wf });
-    return json({ ...dashboardFor(state, viewer, wf, mgr ? String(body.person || "") : email, String(body.client || "")), docReq:{ fulltext:docRows.filter(r => r.kind === "fulltext").length, translation:docRows.filter(r => r.kind === "translation").length }, clients:(state.clients || []).map(c => ({ id:c.id, name:c.name })) });
+    return json({ ...dashboardFor(state, viewer, wf, mgr ? String(body.person || "") : email, String(body.client || "")), docReq:{ fulltext:docRows.filter(r => r.kind === "fulltext").length, translation:docRows.filter(r => r.kind === "translation").length }, clients:clientsFor(state, viewer).map(c => ({ id:c.id, name:c.name })) });
   }
   if (["/api/timeline-set", "/api/timelines-save", "/api/watch-config"].includes(path) && viewer) {
     if (viewer.role !== "manager") return json({ error:"Manager access required." }, 403);
@@ -11789,6 +11885,7 @@ async function apiCore(request, env, path) {
         const to = String(body.to || "").trim().toLowerCase();
         if (reason.length < 5) return json({ error:"Give a reason of at least 5 characters for the reassignment." }, 400);
         if (!state.profiles.some(p => p.email === to && p.active)) return json({ error:"Choose an active team member." }, 400);
+        { const bad = wanted.find(a => !mayWorkOn(state, to, a.portfolio, "de")); if (bad) return json({ error:noRoleError(state, to, bad.portfolio, "de") }, 400); }
         const moved = [];
         await write(env, data => { for (const a of wanted) { const item = data.assignments.find(x => x.id === a.id); if (item.reviewer === to) continue; (item.history ||= []).push({ status:item.status, note:"Reassigned from " + (item.reviewer || "nobody") + " to " + to + ": " + reason.slice(0, 200), by:email, at }); item.reviewer = to; moved.push(item.pmid); } });
         await audit(env, { by:email, action:"review.reassigned", entityType:"Assignment", entityId:moved.length + " assignment" + (moved.length === 1 ? "" : "s"), detail:{ to, reason:reason.slice(0, 300), pmids:moved.slice(0, 100).join(", ") } });
@@ -12024,7 +12121,7 @@ async function apiCore(request, env, path) {
   if (["/api/narrative-generate", "/api/narrative-save", "/api/e2b-validate", "/api/case-review", "/api/case-approve", "/api/rsi-save", "/api/rsi-list", "/api/listedness-suggest", "/api/listedness-decide", "/api/causality-assess", "/api/bert-causality", "/api/phi-scan"].includes(path) && viewer) {
     const at = new Date().toISOString();
     if (path === "/api/rsi-save" || path === "/api/rsi-list") {
-      if (path === "/api/rsi-list") return json({ rsi:(state.rsi || []).map(({ id, product, market, version, effectiveDate, source, hash, at, by, client, assessmentType, status }) => ({ id, product, market, version, effectiveDate, source, hash, at, by, client:client || "", assessmentType:assessmentType || "listedness", status:status || "approved" })) });
+      if (path === "/api/rsi-list") { const rv = visibleClientIds(state, viewer); return json({ rsi:(state.rsi || []).filter(x => !rv || !x.client || rv.has(x.client)).map(({ id, product, market, version, effectiveDate, source, hash, at, by, client, assessmentType, status }) => ({ id, product, market, version, effectiveDate, source, hash, at, by, client:client || "", assessmentType:assessmentType || "listedness", status:status || "approved" })) }); }
       if (!manager) return json({ error:"Manager access required." }, 403);
       const product = String(body.product || "").trim().slice(0, 100), market = String(body.market || "").trim().slice(0, 80), version = String(body.version || "").trim().slice(0, 60), text = String(body.text || ""), source = String(body.source || "").trim().slice(0, 200);
       if (!product || !version || text.length < 100 || text.length > 2_000_000) return json({ error:"Give the product, the version, and the authorised text of the reference safety information (at least 100 characters)." }, 400);
@@ -12323,6 +12420,16 @@ async function apiCore(request, env, path) {
     }
     return json({ ok:true, deleted:doomed.length, kept:blocked });
   }
+  // 5.0: how often continuous discovery runs (minutes). Client schedules are not changed by it. Managers only; recorded in the audit.
+  if (path === "/api/surveillance-cadence" && viewer) {
+    if (!manager) return json({ error:"Manager access required." }, 403);
+    const minutes = Math.round(Number(body.minutes));
+    if (!Number.isFinite(minutes) || minutes < 5 || minutes > 1440) return json({ error:"Choose between 5 and 1440 minutes." }, 400);
+    const before = surveillanceMinutes(state);
+    await write(env, data => { (data.settings ||= {}).surveillanceMinutes = minutes; });
+    await audit(env, { by:email, action:"settings.surveillance_cadence", target:"continuous discovery", detail:{ before, after:minutes } });
+    return json({ ok:true, minutes, continuousOn:flagOn(state, "continuous_surveillance") });
+  }
   if (path === "/api/background-tasks" && viewer) {
     // Background tasks: per client, everything since its last watchlist pull time: how many articles were pulled, which molecules are done,
     // which are still pending or failed, what is running now, and the recent pull log. Screeners see the clients they work on.
@@ -12339,7 +12446,7 @@ async function apiCore(request, env, path) {
         const held = state.assignments.filter(a => samePf(w, a.portfolio) && (a.molecules || []).includes(w.molecule));
         const pulledIds = uniq(after.flatMap(r => r.ids || [])), newIds = held.filter(a => Date.parse(state.articles?.[a.pmid]?.pullAt || a.createdAt || 0) >= since);
         const missing = missedWindows(state, w, through, fieldFor(state, w)).filter(m => m.state === "missing" || m.state === "failed" || m.state === "partial");
-        const failed = after.filter(r => r.status === "Failed" || r.coverage === "failed" || r.coverage === "partial"), ok = after.filter(r => r.status === "Imported" && r.coverage !== "partial");
+        const failed = after.filter(r => r.status === "Failed" || r.coverage === "failed" || r.coverage === "partial"), ok = after.filter(runCompleted);
         const running = live.get(w.portfolio + "|" + w.molecule);
         const state0 = running ? "running" : w.auto === false || !cOn ? "off" : missing.some(m => m.exhausted) || (failed.length && !ok.length) ? "failed" : missing.length ? "pending" : ok.length || after.length ? "done" : "pending";
         const last = runs.map(r => r.time).filter(Boolean).sort().pop() || "";
@@ -12354,9 +12461,9 @@ async function apiCore(request, env, path) {
     }).filter(Boolean);
     const watchClient = new Map(state.watches.map(w => [w.portfolio + "|" + (w.molecule || ""), w.client || ""]));
     const recent = (state.runs || []).filter(r => !mine || mine.has(r.portfolio)).slice(0, 400).sort((a, b) => String(b.time).localeCompare(String(a.time))).slice(0, 60).map(r => { const cid = watchClient.get(r.portfolio + "|" + (r.molecule || "")) || "";
-      return { id:r.id, time:r.time || "", client:((state.clients || []).find(c => c.id === cid) || {}).name || "No client", molecule:r.molecule || r.portfolio, mode:r.mode === "monitor" || !r.mode ? "automatic" : "manual", from:r.from, to:r.to, articles:(r.ids || []).length, status:r.coverage === "running" ? (busy ? "running" : "stopped") : r.status === "Failed" ? "failed" : r.coverage === "partial" ? "partial" : "done", error:String(r.error || "").slice(0, 160) }; });
+      return { id:r.id, time:r.time || "", client:((state.clients || []).find(c => c.id === cid) || {}).name || "No client", molecule:r.molecule || r.portfolio, mode:r.mode === "monitor" || !r.mode ? "automatic" : "manual", from:r.from, to:r.to, articles:(r.ids || []).length, status:r.coverage === "running" ? (busy ? "running" : "stopped") : r.status === "Failed" || r.coverage === "failed" ? "failed" : !runCompleted(r) ? "partial" : "done", outcome:r.outcome || "", ledger:r.ledger || null, error:String(r.error || "").slice(0, 160) }; });
     const sumOf = k => clients.reduce((n, c) => n + c[k], 0);
-    return json({ at:new Date().toISOString(), continuous:{ on:flagOn(state, "continuous_surveillance"), everyMinutes:15, last:(state.continuousLog || [])[0] || null, due:continuousDue(state).length, addedToday:(state.continuousLog || []).filter(x => String(x.at).slice(0, 10) === day()).reduce((n, x) => n + (x.added || 0), 0) }, scheduler:{ lastBeatAt:h.lastBeatAt || null, lastFinishedAt:h.lastFinishedAt || null, running:schedLive(h) || scheduledBg.running, lastError:h.lastError || "", autoPull:state.settings?.autoPull !== false, lastCheckAt:probeLog.at || null, checkDue:probeLog.due.length, weekMode:weekMode(state), pulls:(h.pulls || []).slice(0, 12) }, through,
+    return json({ at:new Date().toISOString(), ...(viewer.role === "manager" ? { services:await monitoringCentre(env, state) } : {}), continuous:{ on:flagOn(state, "continuous_surveillance"), everyMinutes:surveillanceMinutes(state), last:(state.continuousLog || [])[0] || null, due:continuousDue(state).length, addedToday:(state.continuousLog || []).filter(x => String(x.at).slice(0, 10) === day()).reduce((n, x) => n + (x.added || 0), 0) }, scheduler:{ lastBeatAt:h.lastBeatAt || null, lastFinishedAt:h.lastFinishedAt || null, running:schedLive(h) || scheduledBg.running, lastError:h.lastError || "", autoPull:state.settings?.autoPull !== false, lastCheckAt:probeLog.at || null, checkDue:probeLog.due.length, weekMode:weekMode(state), pulls:(h.pulls || []).slice(0, 12) }, through,
       totals:{ clients:clients.length, molecules:sumOf("molecules"), done:sumOf("done"), pending:sumOf("pending"), running:sumOf("running"), failed:sumOf("failed"), off:sumOf("off"), pulled:sumOf("pulled"), added:sumOf("added") }, clients, recent });
   }
   if ((path === "/api/scheduler-status" || path === "/api/missed-retry") && viewer) {
@@ -12483,6 +12590,7 @@ async function apiCore(request, env, path) {
     if (!manager) return json({ error:"Manager access required." }, 403);
     const target = String(body.assignee || "").trim().toLowerCase(), at = new Date().toISOString();
     if (path === "/api/case-assign" && target && !state.profiles.some(p => p.email === target && p.active)) return json({ error:"Choose an active team member." }, 400);
+    if (path === "/api/case-assign" && target) { const bad = (state.cases || []).find(c => (Array.isArray(body.ids) ? body.ids.map(String) : []).includes(c.id) && !mayWorkOn(state, target, c.portfolio, (c.stage || "medical_review") === "qc" ? "qc" : (c.stage || "medical_review") === "screening" ? "de" : "medical")); if (bad) return json({ error:noRoleError(state, target, bad.portfolio, (bad.stage || "medical_review") === "qc" ? "qc" : (bad.stage || "medical_review") === "screening" ? "de" : "medical") }, 400); }
     const ids = new Set((Array.isArray(body.ids) ? body.ids : []).map(String)), moved = [];
     await write(env, data => {
       for (const c of data.cases || []) {
@@ -13122,6 +13230,7 @@ async function apiCore(request, env, path) {
     const ranges = (Array.isArray(body.ranges) ? body.ranges : []).map(r => ({ from:Number(r.from), to:Number(r.to), owner:String(r.owner || "").trim().toLowerCase() }));
     if (!ranges.length || ranges.length > 20 || ranges.some(r => !Number.isInteger(r.from) || !Number.isInteger(r.to) || r.from < 1 || r.to < r.from || r.to > 100000)) return json({error:"Enter ranges like 1 to 20, with a person for each."},400);
     if (ranges.some(r => !state.profiles.some(p => p.email === r.owner && p.active))) return json({error:"Choose an active team member for every range."},400);
+    { const bad = ranges.find(r => !mayWorkOn(state, r.owner, portfolio, "de")); if (bad) return json({ error:noRoleError(state, bad.owner, portfolio, "de") }, 400); }
     const sorted = [...ranges].sort((a, b) => a.from - b.from);
     if (sorted.some((r, i) => i && r.from <= sorted[i - 1].to)) return json({error:"Ranges must not overlap."},400);
     const result = await write(env, data => {
@@ -13224,6 +13333,7 @@ async function apiCore(request, env, path) {
     const owner = String(body.owner || "").trim().toLowerCase();
     if (!state.watches.some(w => samePf(w, portfolio) && (w.molecule || "") === molecule)) return json({error:"Choose a saved watchlist."},400);
     if (owner && !state.profiles.some(p => p.email === owner && p.active)) return json({error:"Choose an active team member."},400);
+    if (owner && !mayWorkOn(state, owner, portfolio, "de")) return json({ error:noRoleError(state, owner, portfolio, "de") }, 400);
     const moved = await write(env, data => {
       const watch = data.watches.find(w => samePf(w, portfolio) && (w.molecule || "") === molecule);
       if (owner) watch.owner = owner; else delete watch.owner;
@@ -16185,12 +16295,22 @@ function bgStart(body,done){api("scheduled",{...body,background:true}).then(r=>{
     wlPullsSoon();if($("bgbox"))setTimeout(bgLoad,900);
   }).catch(e=>message(e.message,true)).finally(()=>{if(done)done();});}
 const BG_LABEL={done:"Done",pending:"Pending",failed:"Failed",running:"Pulling now",off:"Automatic pull off"};
-function bgHtml(){const d=bgState.data;if(!d)return '<div class="skel"></div>';if(d.error)return '<div class="empty" style="color:var(--red)">'+esc(d.error)+'</div>';
+// 5.0: the monitoring centre at the top of Background tasks (managers): every timed service on one table, the dead letters, and the cadence setting.
+function bgServicesHtml(m){if(!m||!m.services)return "";const nf=v=>v==null?"":Number(v).toLocaleString("en-IN"),when=x=>x?esc(istT(x)):'<span class="sub">never</span>',dur=v=>v==null?"":v<1000?v+" ms":v<120000?Math.round(v/1000)+" s":Math.round(v/60000)+" min";
+  const col={ok:"green",warning:"amber",failed:"red",off:""},lab={ok:"OK",warning:"Needs a look",failed:"Failing",off:"Off"},go=t=>t&&(curTabs||[]).includes(t)?'<button type="button" class="btn outline sm" data-tab="'+esc(t)+'">Open '+esc(t)+'</button>':"";
+  const bad=m.services.filter(x=>x.state==="failed").length,warn=m.services.filter(x=>x.state==="warning").length;
+  const rows=m.services.map(x=>['<b>'+esc(x.label)+'</b>'+(x.stage?'<div class="sub">'+esc(x.stage)+'</div>':""),badge(lab[x.state]||x.state,col[x.state]||""),when(x.lastHeartbeat),when(x.lastSuccess),x.nextRun?esc(String(x.nextRun).includes("T")?istT(x.nextRun):x.nextRun):"",nf(x.queue),nf(x.retries),x.failure?'<span style="color:var(--red)">'+esc(x.failure)+'</span>':"",dur(x.durationMs),go(x.open)]);
+  const dl=(m.deadLetters||[]);
+  const dead=dl.length?table(["Kind","What","Tries","Last error","Since",""],dl.slice(0,50).map(x=>[esc(x.kind),esc(x.what),x.attempts==null?"":String(x.attempts),'<span class="sub">'+esc(x.error)+'</span>',x.since?esc(istT(x.since)):"",go(x.open)]),"")+(dl.length>50?'<p class="sub">Showing 50 of '+dl.length+'.</p>':""):'<div class="sub">Nothing has stopped retrying.</div>';
+  const cad='<form class="row" data-route="surveillance-cadence" style="gap:8px;align-items:center;margin-top:8px"><label class="sub">Continuous discovery every <input name="minutes" type="number" min="5" max="1440" value="'+esc(String(m.cadenceMinutes||15))+'" style="width:5em"> minutes</label><button class="btn outline sm">Save</button><span class="sub">Client pull times are not changed by this. It applies when continuous surveillance is switched on in Settings.</span></form>';
+  return panel("Monitoring centre",'<div class="sub" style="margin-bottom:6px">'+m.services.length+' services · '+(bad?'<b style="color:var(--red)">'+bad+' failing</b>':"none failing")+(warn?' · '+warn+' need a look':"")+' · checked '+esc(istT(m.at))+'</div>'+table(["Service","State","Last heartbeat","Last success","Next run","Queue","Retries","Failure","Last run took",""],rows,"")+'<h3 class="mqh" style="margin:10px 0 2px">Stopped retrying ('+dl.length+')</h3>'+dead+cad,"Every timed job of the server in one place. A count waits in the queue; retries are work that failed and is tried again.");}
+function bgHtml(){const core=bgHtmlCore(),d=bgState.data;return (d&&!d.error&&d.services?bgServicesHtml(d.services):"")+core;}
+function bgHtmlCore(){const d=bgState.data;if(!d)return '<div class="skel"></div>';if(d.error)return '<div class="empty" style="color:var(--red)">'+esc(d.error)+'</div>';
   const nf=v=>Number(v||0).toLocaleString("en-IN"),t=d.totals,when=x=>x?istT(x):"never",slot=x=>{if(!x)return "not yet";const p=x.split(" ");return esc(istT(p[0]+"T"+p[1]+":00+05:30"));};
   const tile=(k,label,n,sub)=>'<div class="bg-tile '+k+'"><span class="sub">'+label+'</span><b>'+nf(n)+'</b>'+(sub?'<span class="sub">'+sub+'</span>':"")+'</div>';
   const tiles='<div class="bg-tiles">'+tile("","Articles pulled",t.pulled,"since each client pull time")+tile("","New in the Library",t.added,"not held before")+tile("","Molecules done",t.done,"of "+nf(t.molecules))+tile(t.pending?"warn":"","Pending",t.pending,"days not pulled yet")+tile(t.running?"run":"","Pulling now",t.running,"")+tile(t.failed?"bad":"","Failed",t.failed,t.failed?"need a retry":"")+'</div>';
   const sch=d.scheduler,schLine='<div class="sub" style="margin:-4px 0 12px">Automatic pull '+(sch.autoPull?"on":"<b>off</b>")+' · scheduler last checked <b>'+esc(when(sch.lastBeatAt))+'</b>'+(sch.running?" · running now":"")+(sch.lastError?' · <span style="color:var(--red)">'+esc(sch.lastError)+'</span>':"")+(sch.lastCheckAt?' · last looked for due pulls <b>'+esc(when(sch.lastCheckAt))+'</b>'+(sch.checkDue?" ("+sch.checkDue+" client"+(sch.checkDue===1?"":"s")+" due)":" (nothing due)"):"")+' · pulls cover days up to <b>'+esc(d.through)+'</b>. Refreshes by itself.'+(sch.weekMode?'<br>Weekly mode: each client is pulled on Monday at its pull time, for the finished Monday to Sunday week only. A week that is already pulled is not pulled again.':"")+'</div>'
-    +(d.continuous&&d.continuous.on?'<div class="sub" style="margin:4px 0">Continuous surveillance on: every molecule is searched every 15 minutes for articles added to PubMed in the last three days. '+(d.continuous.last?'Last pass '+esc(when(d.continuous.last.at))+', '+d.continuous.last.checked+' molecule'+(d.continuous.last.checked===1?"":"s")+' checked, '+d.continuous.last.added+' new'+(d.continuous.last.errors?', '+d.continuous.last.errors+' with errors':'')+'. ':'No pass yet. ')+d.continuous.addedToday+' new today.</div>':'')
+    +(d.continuous&&d.continuous.on?'<div class="sub" style="margin:4px 0">Continuous surveillance on: every molecule is searched every '+esc(String(d.continuous.everyMinutes||15))+' minutes for articles added to PubMed in the last three days. '+(d.continuous.last?'Last pass '+esc(when(d.continuous.last.at))+', '+d.continuous.last.checked+' molecule'+(d.continuous.last.checked===1?"":"s")+' checked, '+d.continuous.last.added+' new'+(d.continuous.last.errors?', '+d.continuous.last.errors+' with errors':'')+'. ':'No pass yet. ')+d.continuous.addedToday+' new today.</div>':'')
     +((sch.pulls||[]).length?'<h3 class="mqh" style="margin:6px 0 2px">Scheduled pull runs</h3><div class="bg-runs">'+sch.pulls.map(p=>'<div class="bg-run"><span>'+esc(when(p.at))+'</span><span class="bg-st '+(p.failed?"failed":p.windows?"done":"off")+'">'+esc(p.kind==="manual"?"Pull now":"Automatic")+'</span><span>'+esc((p.clients||[]).join(", ")||"all clients")+'</span><span><b>'+nf(p.molecules)+'</b> molecule'+(p.molecules===1?"":"s")+' · <b>'+nf(p.articles)+'</b> articles'+(p.failed?' · <span style="color:var(--red)">'+nf(p.failed)+' failed</span>':"")+(p.remaining?" · "+nf(p.remaining)+" still waiting":"")+'</span>'+(p.note?'<span class="sub">'+esc(p.note)+'</span>':"")+'</div>').join("")+'</div>':"");
   const live=wlPullsHtml(wlPulls.data);
   const chip=(k,l,n)=>'<button type="button" class="fchip'+(bgState.f===k?" on":"")+'" data-bgf="'+k+'">'+l+' <b>'+n+'</b></button>';
