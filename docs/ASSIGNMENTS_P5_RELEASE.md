@@ -3,7 +3,7 @@
 ## Only MAH countries (flag `mah_filter`, on)
 
 - A client can list the countries where it holds marketing authorisations (Clients, open the client, "MAH countries"). Managers edit it; changes are in the audit log. `CARICOM` adds its 15 members.
-- A client named Laurus starts with the owner's list: 29 countries and the CARICOM members. It comes from the code and is written to the data only when a manager saves a list. Saving an empty list removes the restriction.
+- A client named Laurus starts with the owner's list: 29 countries and the CARICOM members. It comes from the code and is written to the data only when a manager saves a list. Saving an empty list removes the restriction. If the client is renamed so that "Laurus" is no longer in its name, save the list first.
 - "Only MAH countries" on All Assignments and My Queue shows only articles tied to those countries. One-by-one screening follows it. Clients without a list are not affected.
 - An article is inside when any author's affiliation, the patient's country, the title or the abstract names a listed country. It is outside only when complete affiliations were read and all point elsewhere. Otherwise its country is "not known": counted, and shown on request.
 - It is a view. It does not change PubMed searches, assignments, decisions, exports or counts.

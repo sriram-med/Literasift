@@ -70,7 +70,7 @@ export function screeningClient() {
     const box = document.querySelector('[data-mahlist="' + CSS.escape(t.dataset.mahsave) + '"]'); t.disabled = true;
     api("client-auto", { client:t.dataset.mahsave, mahCountries:box.value }).then(() => refresh()).then(() => message("MAH countries saved.")).catch(x => { t.disabled = false; message(x.message, true); });
   });
-  const again = () => { if (tab === "My Queue" && byId("mqbox")) loadMyQueue(); else render(); };
+  const again = () => { if (tab === "My Queue" && byId("mqbox")) { const b = byId("mwstart"); if (b) b.textContent = "Start screening · " + fcItems().length; loadMyQueue(); } else render(); };
 
   // ---- The pace, under My Queue.
   const pace = { r:null, err:"" }, secs = s => s == null ? "–" : s < 90 ? s + " s" : (s / 60).toFixed(1) + " min";
