@@ -10,6 +10,7 @@ import { controller as ncbiController, buildRequest as buildNcbiRequest, parseRe
 import { labelIndicationCheck, bestStatus, IND_STATUS } from "./modules/indication.js";
 import { citationRow, citationSearchFields, citationMatches, citationFacets, citationTable, CITATION_PREFIXES } from "./modules/citation-fields.js";
 import { lifecycleSnapshot, diffLifecycle, queueLifecycleEvents, CLOSING_STATUSES, decidedStatus, workStep, stepOf, oneLifecycle, stageOfStep, isOpenStep, isOpenWork, needsScreening, isLateScreening, isClosedWork, WORK_STEP_SRC } from "./modules/lifecycle.js";
+import { FULLTEXT_DAYS, tracksWait, retrieverFor, waitStart, heldBecause, returnToScreening, isWaiting } from "./modules/fulltext-wait.js";
 import { recordRev } from "./modules/models.js";
 import { v3Api } from "./modules/v3-api.js";
 import { intelApi, makeExecutor } from "./modules/intel/intel-api.js";
@@ -33,6 +34,7 @@ import * as P3 from "./modules/p3.js";
 import { P3_SCRIPT } from "./modules/p3-client.js";
 import { P4_SCRIPT, P4_CSS } from "./modules/p4-client.js";
 import { MOBILE_SCRIPT, MOBILE_CSS } from "./modules/mobile-client.js";
+import { FULLTEXT_SCRIPT, FULLTEXT_CSS } from "./modules/fulltext-client.js";
 import * as OPS from "./modules/ops.js";
 import * as LEASES from "./modules/leases.js";
 const { liveVersions } = CO;
@@ -206,7 +208,7 @@ async function pubmed(env, operation, params) {
 // the days for one molecule, or the date of a single item. Weekends and listed holidays do not count. ----
 // Every person can hold this many open articles unless a manager sets another limit.
 const DEFAULT_CAPACITY = 100;
-const TL_DEFAULT = { screenDays:2, qcDays:2, medicalDays:3, holidays:[], weekend:[0, 6] };
+const TL_DEFAULT = { screenDays:2, qcDays:2, medicalDays:3, fullTextDays:FULLTEXT_DAYS, holidays:[], weekend:[0, 6] };
 const timelines = state => { const t = state.settings?.timelines || {}; return { ...TL_DEFAULT, ...t, holidays:Array.isArray(t.holidays) ? t.holidays : [], weekend:Array.isArray(t.weekend) ? t.weekend : TL_DEFAULT.weekend }; };
 const isWorkDay = (iso, tl) => !tl.weekend.includes(new Date(iso + "T00:00:00Z").getUTCDay()) && !tl.holidays.includes(iso);
 function addWorkingDays(iso, n, tl) { let d = String(iso).slice(0, 10), left = Math.max(0, Math.round(Number(n) || 0)); while (left > 0) { d = new Date(Date.parse(d) + 86400000).toISOString().slice(0, 10); if (isWorkDay(d, tl)) left--; } return d; }
@@ -223,6 +225,34 @@ const watchFor = (state, portfolio, molecule) => state.watches.find(w => w.portf
 const daysFor = (state, watch, which) => { const v = watch?.sla?.[which + "Days"]; return Number.isFinite(Number(v)) && v !== "" && v !== null && v !== undefined ? Number(v) : timelines(state)[which + "Days"]; };
 const irdOf = (state, a) => String(a.ird || state.articles?.[a.pmid]?.pullAt || a.createdAt || (state.runs || []).find(r => (r.ids || []).includes(a.pmid))?.time || new Date().toISOString()).slice(0, 10);
 const screenDueFor = (state, item, from) => { const w = watchFor(state, item.portfolio, (item.molecules || [])[0] || ""); return addWorkingDays(from || item.ird || day(), daysFor(state, w, "screen"), timelines(state)); };
+// Phase 3 (flag fulltext_wait): who holds an article that waits for its full text, since when and until when. null when it is not waiting or the flag is off.
+function waitOf(state, a) {
+  if (!tracksWait(state) || !isWaiting(a)) return null;
+  const start = waitStart(a, irdOf(state, a)), watch = watchFor(state, a.portfolio, (a.molecules || [])[0] || ""), override = a.timeline?.fulltext || null;
+  return { owner:retrieverFor(state, clientIdFor(state, a)) || a.reviewer || "", start, due:override?.due || addWorkingDays(start, daysFor(state, watch, "fullText"), timelines(state)), override };
+}
+// Returns waiting articles whose full text is now stored to their screeners, inside a write. `ids`: only these PMIDs (all when null); `uploaded`: a person
+// has just supplied the text. Signed decisions and decisions with an adjudicator are left alone. Answers with what moved, for the audit trail.
+function fullTextArrived(d, ids, { by = "system", uploaded = false } = {}) {
+  const out = []; if (!tracksWait(d)) return out;
+  const only = ids ? new Set(ids.map(String)) : null, at = new Date().toISOString();
+  for (const a of d.assignments || []) {
+    if ((only && !only.has(String(a.pmid))) || !isWaiting(a)) continue;
+    const art = d.articles?.[a.pmid];
+    if (heldBecause(a, art, { signed:Boolean(activeSignature(a)), disputed:disputedScreening(d, a), uploaded })) continue;
+    returnToScreening(a, art, { at, by, dueAt:screenDueFor(d, a, day()) });
+    if (!a.reviewer) allocate(d, a);
+    for (const q of d.docRequests || []) if (q.assignmentId === a.id && q.kind === "fulltext" && q.status === "open") Object.assign(q, { status:"done", doneBy:by, doneAt:at, doneNote:"Full text stored" });
+    if (a.reviewer && a.reviewer !== by) pushNote(d, a.reviewer, { kind:"work", title:"Full text arrived", text:String(art.title || "PMID " + a.pmid).slice(0, 110) + " is back in your screening queue", tab:"My Queue" });
+    out.push({ id:a.id, pmid:a.pmid, portfolio:a.portfolio, reviewer:a.reviewer || "" });
+  }
+  return out;
+}
+const waitField = (state, a) => { const w = waitOf(state, a); return w ? { ftw:{ owner:w.owner, start:w.start, due:w.due, left:workingDaysBetween(day(), w.due, timelines(state)) } } : {}; };
+// An adjudicated "Full text needed" has done its job once the text arrived afterwards: the screener then decides freely.
+const answeredByText = (decided, a) => decided.value === "full_text_needed" && String(a.fullTextArrived?.at || "") > String(decided.at || "");
+const disputedScreening = (state, a) => flagOn(state, "adjudication") && Boolean(P1.openDispute(state.adjudications, "screening", a.id, "validity"));
+async function auditReturned(env, moved, by) { if (moved?.length) await audit(env, { by, action:"fulltext.returned", entityType:"Assignment", entityId:moved.length + " article" + (moved.length === 1 ? "" : "s"), detail:{ pmids:moved.map(x => x.pmid).slice(0, 200).join(", "), to:"screening" } }); }
 const PRIORITY_RANK = { high:3, normal:2, low:1 };
 function priorityOf(state, it, watch) {
   const reasons = []; let score = PRIORITY_RANK[watch?.priority] || 2; if (watch?.priority === "high") reasons.push("High-priority molecule"); else if (watch?.priority === "low") reasons.push("Low-priority molecule");
@@ -246,13 +276,13 @@ function workItems(state, viewer) {
   for (const a of state.assignments || []) {
     if (a.archived) continue;
     if (!mayAccess(state, viewer, a)) continue;
-    const step = one ? workStep(a) : "", st = one ? stageOfStep(step) : stageOf(a), wf = WORKFLOW_OF[st]; if (!wf || (one ? !isOpenStep(step) : st === "screening" && ["Complete", "Full text needed"].includes(a.status))) continue;
+    const step = one ? workStep(a) : "", wait = waitOf(state, a), st = one ? stageOfStep(step) : stageOf(a), wf = WORKFLOW_OF[st]; if (!wf || (one ? !wait && !isOpenStep(step) : st === "screening" && ["Complete", "Full text needed"].includes(a.status))) continue;
     const watch = watchFor(state, a.portfolio, (a.molecules || [])[0] || ""), ird = irdOf(state, a), art = state.articles[a.pmid] || {};
-    const start = wf === "screening" ? ird : wf === "qc" ? String(a.qc?.requestedAt || a.disposition?.at || ird).slice(0, 10) : String(a.qc?.decidedAt || a.disposition?.at || ird).slice(0, 10);
-    const days = daysFor(state, watch, wf === "screening" ? "screen" : wf === "qc" ? "qc" : "medical"), override = a.timeline?.[wf] || null;
-    const due = wf === "screening" ? (a.dueAt || addWorkingDays(start, days, tl)) : addWorkingDays(start, days, tl);
-    const flags = [art.caseFacts?.minimum?.verdict === "Valid ICSR candidate" ? "icsr" : "", a.qc?.status === "returned" || a.returnedAt ? "returned" : ""].filter(Boolean);
-    out.push(finish({ kind:"article", id:a.id, pmid:a.pmid, ref:"PMID " + a.pmid, title:art.title || "PMID " + a.pmid, workflow:wf, owner:(wf === "screening" ? a.reviewer : wf === "qc" ? a.qc?.reviewer : a.medicalReviewer) || "", client:clientIdFor(state, a), molecule:(a.molecules || []).length > 1 && overlapOf(state, clientIdFor(state, a)) === "once" ? primaryMolecule(a.molecules) : (a.molecules || [])[0] || "", also:(a.molecules || []).length > 1 ? a.molecules.filter(m => m !== ((a.molecules || []).length > 1 && overlapOf(state, clientIdFor(state, a)) === "once" ? primaryMolecule(a.molecules) : a.molecules[0])) : [], portfolio:a.portfolio, ird, start, due, status:a.status, flags, override }, watch));
+    const start = wait ? wait.start : wf === "screening" ? ird : wf === "qc" ? String(a.qc?.requestedAt || a.disposition?.at || ird).slice(0, 10) : String(a.qc?.decidedAt || a.disposition?.at || ird).slice(0, 10);
+    const days = daysFor(state, watch, wf === "screening" ? "screen" : wf === "qc" ? "qc" : "medical"), override = wait ? wait.override : a.timeline?.[wf] || null;
+    const due = wait ? wait.due : wf === "screening" ? (a.dueAt || addWorkingDays(start, days, tl)) : addWorkingDays(start, days, tl);
+    const flags = [art.caseFacts?.minimum?.verdict === "Valid ICSR candidate" ? "icsr" : "", a.qc?.status === "returned" || a.returnedAt ? "returned" : "", wait ? "fulltext" : "", a.fullTextArrived && !a.disposition && !wait ? "arrived" : ""].filter(Boolean);
+    out.push(finish({ kind:"article", id:a.id, pmid:a.pmid, ref:"PMID " + a.pmid, title:art.title || "PMID " + a.pmid, workflow:wf, owner:(wait ? wait.owner : wf === "screening" ? a.reviewer : wf === "qc" ? a.qc?.reviewer : a.medicalReviewer) || "", client:clientIdFor(state, a), molecule:(a.molecules || []).length > 1 && overlapOf(state, clientIdFor(state, a)) === "once" ? primaryMolecule(a.molecules) : (a.molecules || [])[0] || "", also:(a.molecules || []).length > 1 ? a.molecules.filter(m => m !== ((a.molecules || []).length > 1 && overlapOf(state, clientIdFor(state, a)) === "once" ? primaryMolecule(a.molecules) : a.molecules[0])) : [], portfolio:a.portfolio, ird, start, due, status:a.status, flags, override }, watch));
   }
   for (const c of state.cases || []) {
     if (c.archived || c.locked || ["Sent to PV Nexus", "Closed: not a valid ICSR"].includes(c.status) || !caseVisible(state, viewer, c)) continue;
@@ -266,7 +296,7 @@ function workItems(state, viewer) {
 }
 // The items behind a number on a workflow dashboard: the same open work the dashboard counts, narrowed by what was clicked
 // (a number, a client, a molecule, a person or a day). Read-only; at most 300 items, most urgent first.
-const DB_METRICS = { open:"Open", overdue:"Overdue", dueToday:"Due today", thisWeek:"Next 5 days", high:"High priority", unassigned:"Unassigned", serious:"Serious", icsr:"Likely case reports", returned:"Sent back by QC" };
+const DB_METRICS = { open:"Open", overdue:"Overdue", dueToday:"Due today", thisWeek:"Next 5 days", high:"High priority", unassigned:"Unassigned", serious:"Serious", icsr:"Likely case reports", returned:"Sent back by QC", fulltext:"Waiting for full text" };
 function dashboardItems(state, viewer, opts = {}) {
   const wf = ["screening", "qc", "medical"].includes(opts.workflow) ? opts.workflow : "screening", metric = opts.metric in DB_METRICS ? opts.metric : "open";
   const person = String(opts.person || ""), client = String(opts.client || ""), molecule = String(opts.molecule || ""), owner = opts.owner === undefined || opts.owner === null ? null : String(opts.owner), due = /^\d{4}-\d{2}-\d{2}$/.test(String(opts.due || "")) ? String(opts.due) : "";
@@ -274,7 +304,7 @@ function dashboardItems(state, viewer, opts = {}) {
   const keep = i => i.workflow === wf && (!person || i.owner === person) && (!client || (client === "none" ? !i.client : i.client === client)) && (!molecule || (i.molecule || i.portfolio) === molecule)
     && (owner === null || i.owner === owner) && (!due || (due === day() ? i.due <= due : i.due === due))
     && (metric === "open" || metric === "overdue" && i.overdue || metric === "dueToday" && !i.overdue && i.daysLeft <= 0 || metric === "thisWeek" && !i.overdue && i.daysLeft > 0 && i.daysLeft <= 5
-      || metric === "high" && i.priority.level === "high" || metric === "unassigned" && !i.owner || ["serious", "icsr", "returned"].includes(metric) && (i.flags || []).includes(metric))
+      || metric === "high" && i.priority.level === "high" || metric === "unassigned" && !i.owner || ["serious", "icsr", "returned", "fulltext"].includes(metric) && (i.flags || []).includes(metric))
     && (!text || [i.ref, i.title, i.molecule, i.clientName, i.pmid].some(v => String(v || "").toLowerCase().includes(text)));
   const items = workItems(state, viewer).filter(keep);
   return { workflow:wf, metric, metricLabel:DB_METRICS[metric], total:items.length, items:items.slice(0, 300) };
@@ -308,7 +338,7 @@ function docRequestRows(state, viewer, { workflow = "", kind = "", status = "ope
 function dashboardFor(state, viewer, workflow, person, client = "") {
   const tl = timelines(state), today = day(), weekAgo = new Date(Date.now() - 7 * 864e5 + 19800000).toISOString().slice(0, 10), all = workItems(state, viewer), mine = all.filter(i => i.workflow === workflow && (!person || i.owner === person) && (!client || (client === "none" ? !i.client : i.client === client)));
   const profiles = state.profiles.filter(p => p.active), nameOf = e => profiles.find(p => p.email === e)?.name || e || "Unassigned";
-  const kpi = { open:mine.length, overdue:mine.filter(i => i.overdue).length, dueToday:mine.filter(i => !i.overdue && i.daysLeft <= 0).length, thisWeek:mine.filter(i => !i.overdue && i.daysLeft > 0 && i.daysLeft <= 5).length, high:mine.filter(i => i.priority.level === "high").length, unassigned:mine.filter(i => !i.owner).length };
+  const kpi = { open:mine.length, overdue:mine.filter(i => i.overdue).length, dueToday:mine.filter(i => !i.overdue && i.daysLeft <= 0).length, thisWeek:mine.filter(i => !i.overdue && i.daysLeft > 0 && i.daysLeft <= 5).length, high:mine.filter(i => i.priority.level === "high").length, unassigned:mine.filter(i => !i.owner).length, ...(tracksWait(state) ? { fulltext:mine.filter(i => i.flags?.includes("fulltext")).length } : {}) };
   const days = []; for (let i = 0, d = today; days.length < 10 && i < 30; i++, d = new Date(Date.parse(d) + 86400000).toISOString().slice(0, 10)) if (isWorkDay(d, tl)) days.push({ date:d, count:mine.filter(x => x.due === d).length, late:i === 0 ? mine.filter(x => x.overdue).length : 0 });
   const byClient = {}; for (const i of mine) { const c = (byClient[i.clientName || "No client"] ||= {}), m = (c[i.molecule || i.portfolio] ||= { open:0, overdue:0 }); m.open++; if (i.overdue) m.overdue++; }
   // One card per client, each listing its molecules with open, late, high-priority and serious counts and the nearest deadline.
@@ -405,8 +435,8 @@ function allocate(state, item) {
   if (!state.profiles.some(p => p.active && p.role === "reviewer" && (p.roles ? p.roles.includes("screener") : legacyScreens(state, p)))) candidates = state.profiles.filter(p => p.role === "manager" && p.active).map(p => ({ ...p, capacity:Infinity }));
   // Availability (away dates), workload against capacity, and overdue work decide who gets the next item; every item gets a due date.
   const today = day(), away = p => p.awayFrom && p.awayFrom <= today && (!p.awayUntil || p.awayUntil >= today);
-  const isOpen = screeningOpen(state);
-  const open = p => state.assignments.filter(a => a.reviewer === p.email && isOpen(a)).length, overdue = p => state.assignments.filter(a => a.reviewer === p.email && isOpen(a) && a.dueAt && a.dueAt < today).length;
+  const isOpen = screeningOpen(state), waits = tracksWait(state) ? state.assignments.filter(isWaiting).map(a => waitOf(state, a)) : [];
+  const open = p => state.assignments.filter(a => a.reviewer === p.email && isOpen(a)).length + waits.filter(w => w.owner === p.email).length, overdue = p => state.assignments.filter(a => a.reviewer === p.email && isOpen(a) && a.dueAt && a.dueAt < today).length + waits.filter(w => w.owner === p.email && w.due < today).length;
   const reviewer = candidates.filter(p => !away(p)).map(p => ({ ...p, capacity:Number(p.capacity) > 0 ? p.capacity : DEFAULT_CAPACITY, open:open(p), late:overdue(p) }))
     .filter(p => p.open < p.capacity).sort((a, b) => a.late - b.late || a.open / a.capacity - b.open / b.capacity || a.email.localeCompare(b.email))[0];
   item.ird ||= receiptIrd(state, item.portfolio, (item.molecules || [])[0] || "", "") || today; item.dueAt ||= screenDueFor(state, item);
@@ -558,8 +588,10 @@ function mayAccess(state, viewer, a) {
   if (!viewer || !a) return false;
   if (viewer.role === "manager") return true;
   const r = rolesIn(state, viewer.email, a.portfolio);
-  return r.has("manager") || a.reviewer === viewer.email || a.qc?.reviewer === viewer.email || a.medicalReviewer === viewer.email || (r.has("qc") && Boolean(a.qc)) || (r.has("medical_reviewer") && a.disposition?.value === "potential_icsr");
+  return r.has("manager") || a.reviewer === viewer.email || a.qc?.reviewer === viewer.email || a.medicalReviewer === viewer.email || (r.has("qc") && Boolean(a.qc)) || (r.has("medical_reviewer") && a.disposition?.value === "potential_icsr") || retrieves(state, viewer.email, a);
 }
+// The client's retrieval person may open an article while it waits for its full text, and no longer.
+const retrieves = (state, email, a) => tracksWait(state) && (state.clients || []).some(c => c.retrievalPerson === email) && isWaiting(a) && retrieverFor(state, clientIdFor(state, a)) === email;
 function caseVisible(state, viewer, c) {
   if (!viewer || !c) return false;
   if (viewer.role === "manager" || c.assignee === viewer.email) return true;
@@ -2335,10 +2367,10 @@ async function extractClinical(env, article, state, correction = null) {
 }
 // Central monitoring counts for the dashboard, scoped to what the viewer may see.
 function monitoringCounts(state, viewer) {
-  const today = day(), scope = state.assignments.filter(a => mayAccess(state, viewer, a)), one = oneLifecycle(state), open = screeningOpen(state);
+  const today = day(), scope = state.assignments.filter(a => mayAccess(state, viewer, a)), one = oneLifecycle(state), open = screeningOpen(state), waits = scope.map(a => waitOf(state, a)).filter(Boolean);
   const runs = viewer?.role === "manager" ? state.runs : state.runs.filter(r => scope.some(a => a.portfolio === r.portfolio));
   return { importGaps:runs.filter(r => (r.gaps || []).length).length, pendingEvidence:uniq(scope.map(a => a.pmid)).filter(id => state.articles[id] && !isFinalEvidence(evidenceStatus(state.articles[id]))).length,
-    pendingEvidenceIds:uniq(scope.map(a => a.pmid)).filter(id => state.articles[id] && !isFinalEvidence(evidenceStatus(state.articles[id]))).slice(0, 500), unassigned:scope.filter(a => !a.reviewer && (!one || open(a))).length, overdue:scope.filter(a => one ? isLateScreening(a, today) : open(a) && a.dueAt && a.dueAt < today).length, qcReturned:scope.filter(a => a.qc?.status === "returned").length, qcPending:scope.filter(a => a.qc?.status === "pending").length };
+    pendingEvidenceIds:uniq(scope.map(a => a.pmid)).filter(id => state.articles[id] && !isFinalEvidence(evidenceStatus(state.articles[id]))).slice(0, 500), unassigned:scope.filter(a => !a.reviewer && (!one || open(a))).length + waits.filter(w => !w.owner).length, overdue:scope.filter(a => one ? isLateScreening(a, today) : open(a) && a.dueAt && a.dueAt < today).length + waits.filter(w => w.due < today).length, qcReturned:scope.filter(a => a.qc?.status === "returned").length, qcPending:scope.filter(a => a.qc?.status === "pending").length };
 }
 // ---- ICH E2D(R1) minimum criteria and one draft per supported patient. The four criteria are assessed for each patient on its own evidence, as supported, uncertain or missing.
 // ---- Investigations (laboratory, radiological and other tests) read from the text. Only what the article states is returned: a test with a result. ----
@@ -2838,7 +2870,7 @@ const decisionGroup = v => v === "excluded" ? "rejected" : v === "potential_icsr
 function allocationLoad(before, after, groups) {
   const count = st => { const one = oneLifecycle(st), m = new Map(), bump = (e, k) => { if (!e) return; const x = m.get(e) || { de:0, qc:0 }; x[k]++; m.set(e, x); };
     for (const a of st.assignments || []) { if (a.archived || (one ? isClosedWork(a) : a.status === "Complete")) continue;
-      if (one ? needsScreening(a) : !a.disposition || a.status === "QC returned") bump(a.reviewer, "de");
+      if (one ? needsScreening(a) : !a.disposition || a.status === "QC returned") bump(a.reviewer, "de"); else { const w = waitOf(st, a); if (w) bump(w.owner, "de"); }
       if (a.qc?.status === "pending") bump(a.qc.reviewer, "qc"); else if (a.qcPlanned && a.qc?.status !== "approved" && !(one && workStep(a) === "medical_review")) bump(a.qcPlanned, "qc"); }
     return m; };
   const b = count(before), f = count(after), named = new Set(groups.flatMap(g => [g.de, g.qc]).filter(Boolean));
@@ -2852,8 +2884,9 @@ function teamLoad(state, from, to) {
   const load = {}, P = e => (load[e] ||= { email:e, name:pname(e), deOpen:0, deDone:0, qcPlanned:0, qcWaiting:0, qcDone:0, byClient:{} }), C = (e, c) => (P(e).byClient[c] ||= { de:0, qc:0 });
   for (const a of state.assignments || []) {
     const ird = irdOf(state, a); if ((from && ird < from) || (to && ird > to)) continue;
-    const c = cname(clientIdFor(state, a)), screened = Boolean(a.disposition) && a.status !== "QC returned";
-    if (a.reviewer) { const x = P(a.reviewer); if (screened) x.deDone++; else x.deOpen++; C(a.reviewer, c).de++; }
+    const c = cname(clientIdFor(state, a)), screened = Boolean(a.disposition) && a.status !== "QC returned", wait = waitOf(state, a);
+    if (wait) { if (wait.owner) { P(wait.owner).deOpen++; C(wait.owner, c).de++; } }
+    else if (a.reviewer) { const x = P(a.reviewer); if (screened) x.deDone++; else x.deOpen++; C(a.reviewer, c).de++; }
     const q = a.qc?.reviewer || a.qcPlanned;
     if (q) { const x = P(q); if (a.qc?.status === "pending") x.qcWaiting++; else if (a.qc?.status === "approved" || a.qc?.status === "returned") x.qcDone++; else x.qcPlanned++; C(q, c).qc++; }
   }
@@ -6591,14 +6624,14 @@ function pushNote(d, to, note, at) { if (!to) return; const list = (d.notificati
 function pendingFor(state) {
   const m = new Map(), add = (email, key, kind) => { if (email) (m.get(email) || m.set(email, []).get(email)).push({ key, kind }); };
   const one = oneLifecycle(state), stage = stageFn(state);
-  for (const a of state.assignments || []) { if (a.archived || (one && !isOpenWork(a))) continue; const st = stage(a);
+  for (const a of state.assignments || []) { if (a.archived) continue; const w = waitOf(state, a); if (w) { if (w.owner !== a.disposition?.by) add(w.owner, "a:" + a.id + ":ft:" + (a.disposition?.at || ""), "fulltext"); continue; } if (one && !isOpenWork(a)) continue; const st = stage(a);
     if (st === "screening") { if (one ? workStep(a) === "qc_returned" : a.status === "QC returned") add(a.reviewer, "a:" + a.id + ":ret:" + (a.qc?.rounds || 0), "returned"); else if (one || (!a.disposition && a.status !== "Complete")) add(a.reviewer, "a:" + a.id + ":scr", "screen"); }
     else if (st === "qc") add(a.qc?.reviewer, "a:" + a.id + ":qc:" + (a.qc?.rounds || 0), "qc");
     else if (st === "medical_review") add(a.medicalReviewer, "a:" + a.id + ":mr", "medical"); }
   for (const c of state.cases || []) { if (caseClosed(c)) continue; const st = c.stage || "medical_review"; add(c.assignee, "c:" + c.id + ":" + st + ":" + (c.assignedAt || ""), st === "screening" && c.qc?.status === "returned" ? "case_returned" : "case_" + st); }
   return m;
 }
-const NOTE_WORDS = { screen:["article", "to screen"], returned:["article", "sent back to you by QC"], qc:["article", "waiting for your QC"], medical:["article", "waiting for medical review"], case_screening:["case", "to complete"], case_returned:["case", "returned by QC"], case_qc:["case", "waiting for your QC"], case_medical_review:["case", "waiting for medical review"] };
+const NOTE_WORDS = { fulltext:["article", "waiting for you to find the full text"], screen:["article", "to screen"], returned:["article", "sent back to you by QC"], qc:["article", "waiting for your QC"], medical:["article", "waiting for medical review"], case_screening:["case", "to complete"], case_returned:["case", "returned by QC"], case_qc:["case", "waiting for your QC"], case_medical_review:["case", "waiting for medical review"] };
 // ---- P2 (pilot): operational readiness. Which pull, evidence, review or delivery step is blocked, and who owns it. Read-only; built from the
 // stored records (missed windows, pull jobs, review exceptions, full-text retries, rejected hand-offs, open coverage exceptions). An empty owner
 // means a manager must act (nobody holds it).
@@ -6621,7 +6654,7 @@ function opsBlockers(state, viewer, { now = Date.now() } = {}) {
     add({ id:"job:" + j.id, step:"pull", kind:"job_failed", label:"Pull job failed", detail:String(j.error || "").slice(0, 200), owner:j.by || "", client:"", molecule:"", since:j.startedAt || "", ageDays:ageOf(j.startedAt), open:{ tab:"Background tasks" } });
   // Review and evidence: the 3.0 exception rules, one row per item, with the item's own owner.
   const visible = (state.assignments || []).filter(a => !a.archived && mayAccess(state, viewer, a));
-  for (const r of OPS.exceptionsOf(state, visible, { now }).items) {
+  for (const r of OPS.exceptionsOf(state, visible, { now, waitOf:a => waitOf(state, a) }).items) {
     const step = r.kinds.includes("full_text_waiting") ? "evidence" : "review";
     add({ id:"item:" + r.id, step, kind:r.kinds[0], label:r.kinds.map(k => (OPS.EXCEPTION_KINDS.find(x => x[0] === k) || [k, k])[1]).join(" · "), detail:r.title, owner:r.owner || "", client:r.client, molecule:"", since:r.since || "", ageDays:r.ageDays, open:{ tab:"My Queue", item:r.id } });
   }
@@ -7282,7 +7315,7 @@ async function collectEvidence(baseEnv, ids, opts = {}) {
     }
   }
   // Articles somebody still has to screen, QC or review come first, so the queue in front of people is filled before the backlog.
-  const openWork = new Set(state.assignments.filter(oneLifecycle(state) ? isOpenWork : x => !["Complete", "Full text needed"].includes(x.status) || (x.qc && x.qc.status === "pending")).map(x => x.pmid));
+  const openWork = new Set(state.assignments.filter(oneLifecycle(state) ? x => isOpenWork(x) || (tracksWait(state) && isWaiting(x)) : x => !["Complete", "Full text needed"].includes(x.status) || (x.qc && x.qc.status === "pending")).map(x => x.pmid));
   const pending = articles.filter(a=>needsFullText(a) || needsScreen(a) || needsRetraction(a) || needsOa(a) || needsEnrich(a) || needsEntities(a) || needsLinks(a) || needsPdfText(a) || needsSmpc(a))
     .sort((a,b)=>(openWork.has(b.id)-openWork.has(a.id)) || String(a.evidenceAttempt || "").localeCompare(String(b.evidenceAttempt || ""))).slice(0, ids ? 300 : opts.batch ? opts.batch : Math.max(4, Math.min(40, Number(env.EVIDENCE_BATCH || 12))));
   const processOne = async article => {
@@ -7360,10 +7393,13 @@ async function collectEvidence(baseEnv, ids, opts = {}) {
     delete status._text;
     Object.assign(status, applyDetection({ ...article, ...status }, moleculesOf(article.id), ime, promotions, capturedText));
     const evidencePatch = status.evidencePatch; delete status.evidencePatch;
-    await evidenceWriteLock(() => write(env, data => { const target = data.articles[article.id]; if (!target) return; Object.assign(target, status); if (evidencePatch) target.evidence = { ...(target.evidence || {}), ...evidencePatch }; }));
+    const moved = await evidenceWriteLock(() => write(env, data => { const target = data.articles[article.id]; if (!target) return []; Object.assign(target, status); if (evidencePatch) target.evidence = { ...(target.evidence || {}), ...evidencePatch }; return fullTextArrived(data, [article.id]); }));
+    await auditReturned(env, moved, "system");
   };
   { const queue = pending.slice(), lanes = Math.max(1, Math.min(6, Number(env.EVIDENCE_LANES || 2)));
     await Promise.all(Array.from({ length:Math.min(lanes, queue.length) }, async () => { while (queue.length) { const next = queue.shift(); try { await processOne(next); } catch { /* the article stays queued for the next pass */ } } })); }
+  // Texts that arrived while the flag was off, or by a path other than the ones above, are picked up here.
+  if (!ids && tracksWait(state) && state.assignments.some(a => isWaiting(a) && !heldBecause(a, state.articles[a.pmid], { signed:Boolean(activeSignature(a)), disputed:disputedScreening(state, a) }))) await auditReturned(env, await evidenceWriteLock(() => write(env, data => fullTextArrived(data, null))), "system");
   if (state.assignments.some(a => !a.reviewer)) await write(env, data => data.assignments.filter(a => !a.reviewer).forEach(a => allocate(data, a)));
   if (state.settings?.autoIcsr !== false) {
     const splits = await patientSplits(env, state, intakeCandidates(state, a => syncModeFor(state, a.portfolio)!=="active").slice(0, 50));
@@ -7938,7 +7974,7 @@ async function runAiArticleScreen(env) {
 }
 function canAutoScreen(state, a, source) {
   return Boolean(source?.fullTextKey && (source.fullTextTextKey || source.evidence?.parsed?.key) &&
-    ["Pending", "Assigned"].includes(a.status) && !a.disposition && !a.qc && !a.returnedAt &&
+    ["Pending", "Assigned"].includes(a.status) && !a.disposition && !a.qc && !a.returnedAt && !a.fullTextArrived &&
     state.settings?.autoIcsr !== false && state.settings?.syncAutoScreen !== false &&
     syncModeFor(state,a.portfolio) === "active" && !(source.pubTypes || []).some(t => /retract/i.test(t)));
 }
@@ -8467,9 +8503,10 @@ async function attachFullText(env, state, id, article, body, email, docx = null)
     let evidencePatch = null;
     try { const built = await buildFullTextEvidence(env, id, { ...article, ...status }, Boolean(text)); if (built) { evidencePatch = built.patch; if (built.text) text = built.text; } } catch { /* best effort */ }
     Object.assign(status, applyDetection({ ...article, ...status }, molecules, ime, state.settings?.imePromotions || [], text));
-    await write(env, data => { Object.assign(data.articles[id], status); if (evidencePatch) data.articles[id].evidence = { ...(data.articles[id].evidence || {}), ...evidencePatch }; });
+    const moved = await write(env, data => { Object.assign(data.articles[id], status); if (evidencePatch) data.articles[id].evidence = { ...(data.articles[id].evidence || {}), ...evidencePatch }; return fullTextArrived(data, [id], { by:email, uploaded:true }); });
+    await auditReturned(env, moved, email);
     await audit(env, { by:email, action:"upload.fulltext", target:"PMID " + id, detail:{ type:ext, bytes:bytes.length, text_read:Boolean(text) } });
-    return { ok:true, textRead:Boolean(text), events:(status.events || []).length };
+    return { ok:true, textRead:Boolean(text), events:(status.events || []).length, ...(moved.length ? { returned:moved.length } : {}) };
   }
 // A second reader for QC: the case as entered against the same patient's own passages. Every issue must cite a sentence, and a suggested value must appear in it.
 async function aiReviewCase(env, state, c, by, opts = {}) {
@@ -8752,7 +8789,7 @@ function intelDeps(env, state) {
     documentXml:async pmid => { const a = state.articles[pmid]; if (!a?.fullTextKey || !/\.xml$/i.test(a.fullTextKey)) return null; const o = await env.BUCKET.get(a.fullTextKey); return o ? await o.text() : null; },
     extract:async pmid => { const a = state.articles[pmid]; if (!a) return null; return extractionCurrent(a.extraction, a) ? a.extraction : await extractClinical(withSettings(env, state), a, state); },
     lifecycleEvents:days => intelReadLifecycle(env.BUCKET, { days }),
-    defaultCapacity:DEFAULT_CAPACITY,
+    defaultCapacity:DEFAULT_CAPACITY, waitOf,
     dictionaryGroups:portfolios => portfolios.flatMap(pf => (state.dictionaries?.[pf]?.products || []).map(dictNames)).filter(g => g.length > 1).slice(0, 2000),
     // 4.0 RC. Cases as counting items for the signal views: one per case, its client, suspect and interacting products, events (PT when
     // coded), seriousness and listedness as recorded, special situations, receipt date, and the first case of its duplicate or follow-up
@@ -8890,7 +8927,7 @@ async function apiCore(request, env, path) {
   const manager = viewer?.role === "manager";
   if (!viewer && !service) return json({ error:"Your account needs a Literature Bench profile." }, 403);
   if (path.startsWith("/api/v4/") && (viewer || (service && path === "/api/v4/tick"))) return v4Route(request, env, path, { state, viewer, email, manager, service:Boolean(service) });
-  if (path.startsWith("/api/v3/") && viewer) return v3Api(request, path, { state, viewer, email, manager, mayAccess, caseVisible, rolesIn, flagOn, json, bucket:env.BUCKET, defaultCapacity:DEFAULT_CAPACITY });
+  if (path.startsWith("/api/v3/") && viewer) return v3Api(request, path, { state, viewer, email, manager, mayAccess, waitOf, caseVisible, rolesIn, flagOn, json, bucket:env.BUCKET, defaultCapacity:DEFAULT_CAPACITY });
   if (request.method === "GET" && path === "/api/state") {
     const nameOf = e => e && activeEmail(state, e) ? { email:e, name:state.profiles.find(p => p.email === e)?.name || e } : null;
     const routing = { qc:nameOf(teamOfDe(state, email)?.qc), medical:nameOf(teamOfQc(state, email)?.mr) };
@@ -8898,7 +8935,7 @@ async function apiCore(request, env, path) {
     const missedAlerts = (state.missedAlerts || []).filter(x => manager || state.watches.some(w => w.client === x.client && myPf.includes(w.portfolio))).map(x => ({ ...x, clientName:(state.clients || []).find(c => c.id === x.client)?.name || "" }));
     const visibleCases = (state.cases || []).filter(c => caseVisible(state, viewer, c));
     const byPmid = new Map(); for (const x of state.assignments) { if (!byPmid.has(x.pmid)) byPmid.set(x.pmid, []); byPmid.get(x.pmid).push(x); }
-    const assignments = state.assignments.filter(a => !a.archived && mayAccess(state, viewer, a)).map(a => ({ ...((byPmid.get(a.pmid) || []).length > 1 ? { others:sameArticleElsewhere(state, a, byPmid) } : {}), ...a, ird:irdOf(state, a), wdLeft:a.dueAt ? workingDaysBetween(day(), a.dueAt, timelines(state)) : null, ...(a.synchrony ? { synchrony:{ status:a.synchrony.status, mode:a.synchrony.mode, at:a.synchrony.at, issues:a.synchrony.issues, patients:a.synchrony.patients, created:a.synchrony.created, ai:a.synchrony.ai, shadowCount:a.synchrony.shadowCount, error:a.synchrony.error } } : {}), ...screenFieldsFor(state.articles[a.pmid], a.molecules, !a.disposition), client:clientIdFor(state, a), ...((a.molecules || []).length > 1 ? { countedUnder:primaryMolecule(a.molecules), overlap:overlapOf(state, clientIdFor(state, a)) } : {}) }));
+    const assignments = state.assignments.filter(a => !a.archived && mayAccess(state, viewer, a)).map(a => ({ ...((byPmid.get(a.pmid) || []).length > 1 ? { others:sameArticleElsewhere(state, a, byPmid) } : {}), ...a, ird:irdOf(state, a), wdLeft:a.dueAt ? workingDaysBetween(day(), a.dueAt, timelines(state)) : null, ...waitField(state, a), ...(a.synchrony ? { synchrony:{ status:a.synchrony.status, mode:a.synchrony.mode, at:a.synchrony.at, issues:a.synchrony.issues, patients:a.synchrony.patients, created:a.synchrony.created, ai:a.synchrony.ai, shadowCount:a.synchrony.shadowCount, error:a.synchrony.error } } : {}), ...screenFieldsFor(state.articles[a.pmid], a.molecules, !a.disposition), client:clientIdFor(state, a), ...((a.molecules || []).length > 1 ? { countedUnder:primaryMolecule(a.molecules), overlap:overlapOf(state, clientIdFor(state, a)) } : {}) }));
     const full = { viewer, clients:clientsFor(state, viewer, { assignments, cases:visibleCases }).map(c => ({ ...c, portal:c.portal ? { createdAt:c.portal.createdAt, expires:c.portal.expires, views:c.portal.views || 0, lastView:c.portal.lastView || "" } : undefined, molecules:state.watches.filter(w => w.client === c.id).map(w => ({ portfolio:w.portfolio, molecule:w.molecule || "", ...(w.overlap ? { overlap:w.overlap } : {}) })) })), library:manager ? libraryLayout(state) : (() => { const ok = new Set(state.assignments.filter(a => mayAccess(state, viewer, a)).map(a => a.pmid)); return libraryLayout(state).filter(e => ok.has(e.pmid)); })(),
       cases:await Promise.all(visibleCases.map(async c => { const a = localAssessment(c.data); return { ...c, evidenceReviewPending:caseEvidenceDelta(state, c).changes.length>0, canEdit:canEditCase(state, viewer, c), signature_intact:await signatureIntact("case", c, state.articles[c.pmid]), assessment:{ valid:a.validity.valid_icsr, missing:a.validity.missing, score:a.qc.score, ready:a.qc.ready_for_medical_review } }; })),
       routing, archivedArticles, missedAlerts, missedCheck:state.missedCheck || null, dictionaries:manager ? (state.dictionaries || {}) : {}, memberships:manager ? (state.memberships || []) : [], meddraInfo:state.meddra || null, stages:STAGE_LABEL, caseMeta:Object.fromEntries(visibleCases.map(c => [c.id, { timeline:caseTimeline(state, c), clinical:clinicalSummary(c), triage:triageFor(state, c), ird:caseIrd(state, c), stageDue:caseStageDue(state, c), wdLeft:(() => { const d = caseStageDue(state, c); return d ? workingDaysBetween(day(), d, timelines(state)) : null; })(), client:watchFor(state, c.portfolio, c.molecule || "")?.client || "" }])), assignmentStages:Object.fromEntries(state.assignments.filter(a => mayAccess(state, viewer, a)).map(a => [a.id, stageOf(a)])), caseFolders:state.caseFolders || [], standardTags:STANDARD_TAGS, archiveReasons:ARCHIVE_REASONS, deletedCases:manager ? (state.deletedCases || []).slice(-200) : [], viewerRoles:[...new Set([...(state.memberships || []).filter(m => m.email === viewer?.email).map(m => m.role), ...(state.profiles.find(p => p.email === viewer?.email && p.role === "reviewer" && !p.roles && legacyScreens(state, p)) ? ["screener"] : [])])],
@@ -8927,7 +8964,7 @@ async function apiCore(request, env, path) {
     const reply = obj => new Response(JSON.stringify(obj), { headers:{ "Content-Type":"application/json", "Cache-Control":"private, no-cache", ...(tag ? { ETag:etag } : {}) } });
     const today = day(), cname = new Map((state.clients || []).map(c => [c.id, c.name])), clientName = id => cname.get(id) || "No client";
     const pname = new Map((state.profiles || []).map(p => [p.email, p.name || p.email])), personName = e => pname.get(e) || e;
-    const index = P2.queueIndex(state, tag, { clientOf:a => clientIdFor(state, a) });
+    const index = P2.queueIndex(state, tag, { clientOf:a => clientIdFor(state, a), waitOf:a => waitOf(state, a) });
     const accessMemo = new Map(), may = a => { if (manager) return true; const k = a.id; if (!accessMemo.has(k)) accessMemo.set(k, mayAccess(state, viewer, a)); return accessMemo.get(k); };
     if (path === "/api/p2/shell") {
       // What the light page needs to draw itself: who is signed in, the flags, the clients and people the filters offer. No articles.
@@ -8978,7 +9015,7 @@ async function apiCore(request, env, path) {
           if (!ids.has(a.pmid) || a.archived || (!manager && a.reviewer !== email)) continue;
           if (a.disposition || a.qc?.status === "pending" || CLOSING_STATUSES.includes(a.status) || activeSignature(a) || (flagOn(data, "adjudication") && (P1.openDispute(data.adjudications, "screening", a.id, "validity") || P1.adjudicatedValue(data.adjudications, "screening", a.id, "validity")))) { skipped++; continue; }
           (a.history ||= []).push({ status:a.status, note:"Disposition: full_text_needed - " + note, by:email, at });
-          a.disposition = { value:"full_text_needed", reason:"", note, by:email, at, evidence:evidenceRef(data.articles[a.pmid]) };
+          a.disposition = { value:"full_text_needed", reason:"", note, by:email, at, evidence:evidenceRef(data.articles[a.pmid]), ...(data.articles[a.pmid]?.fullTextKey ? { textStored:true } : {}) };
           a.status = decidedStatus(a); delete a.stage; delete a.routedToMedical;
           addDocRequest(data, a, "fulltext", email, note, true); pmids.push(a.pmid);
         }
@@ -9978,15 +10015,30 @@ async function apiCore(request, env, path) {
     if (made) await audit(env, { by:email, action:"docrequest.create", target:"PMID " + item.pmid, detail:{ kind, workflow:made.workflow, ird:made.ird } });
     return json({ ok:true, existing:!made });
   }
+  if (path === "/api/fulltext-wait" && viewer) {
+    // The retrieval view: every article the viewer may open that waits for its full text, oldest wait first.
+    if (!tracksWait(state)) return json({ error:"Switch on “Full text needed is tracked” in Settings first." }, 409);
+    const names = new Map(state.profiles.map(p => [p.email, p.name || p.email])), clients = new Map((state.clients || []).map(c => [c.id, c.name])), today = day(), rows = [];
+    for (const a of state.assignments || []) {
+      const w = waitOf(state, a); if (!w || !mayAccess(state, viewer, a)) continue;
+      const art = state.articles[a.pmid] || {}, client = clientIdFor(state, a) || "", held = heldBecause(a, art, { signed:Boolean(activeSignature(a)), disputed:disputedScreening(state, a) });
+      rows.push({ id:a.id, pmid:a.pmid, title:art.title || "PMID " + a.pmid, journal:art.journal || "", date:art.date || "", doi:art.doi || "", url:art.url || "", oaStatus:art.oaStatus || "", fullTextStatus:art.fullTextStatus || "", client, clientName:clients.get(client) || "", molecules:a.molecules || [],
+        owner:w.owner, ownerName:names.get(w.owner) || w.owner, screenerName:names.get(a.reviewer) || a.reviewer || "", start:w.start, ageDays:Math.max(0, Math.round((Date.parse(today) - Date.parse(w.start)) / 864e5)), due:w.due, daysLeft:workingDaysBetween(today, w.due, timelines(state)), overdue:w.due < today,
+        note:String(a.disposition?.note || "").slice(0, 300), ...(held && held !== "no_text" ? { held } : {}) });
+    }
+    rows.sort((x, y) => x.start.localeCompare(y.start) || x.due.localeCompare(y.due) || (x.id < y.id ? -1 : 1));
+    return json({ rows, total:rows.length, overdue:rows.filter(x => x.overdue).length, today, days:timelines(state).fullTextDays });
+  }
   if (path === "/api/article-evidence" && viewer) {
     // One article, on demand, from the screening card: fetch its full text and snapshot now instead of waiting for the background queue.
     const id = String(body.pmid || ""), article = state.articles?.[id]; if (!article) return json({ error:"Article not found." }, 404);
     const ok = viewer.role === "manager" || state.assignments.some(a => a.pmid === id && (mayAccess(state, viewer, a) || rolesIn(state, email, a.portfolio).has("qc") || rolesIn(state, email, a.portfolio).has("medical_reviewer")));
     if (!ok) return json({ error:"Not permitted." }, 403);
     await write(env, data => { const x = data.articles[id]; if (x) { delete x.evidenceAttempt; if (x.fullTextStatus === "Retry needed") x.fullTextStatus = undefined; if (!x.fullTextKey && /^(No PMC record|No eligible PMC file|No open-access copy|Not in Unpaywall)/.test(x.fullTextStatus || "")) { x.fullTextStatus = undefined; delete x.oaCheckedAt; } } });
+    const waiting = tracksWait(state) ? state.assignments.filter(a => a.pmid === id && isWaiting(a)).map(a => a.id) : [];
     await collectEvidence(env, [id]);
-    const fresh = (await load(env)).state.articles[id] || {};
-    return json({ pmid:id, fullText:Boolean(fresh.fullTextKey), fullTextStatus:fresh.fullTextStatus || "", fullTextOrigin:fresh.fullTextOrigin || "", screenshot:Boolean(fresh.screenshotKey), screenshotStatus:fresh.screenshotStatus || "", snapshot:Boolean(fresh.evidence && fresh.evidence.snapshot) });
+    const after = (await load(env)).state, fresh = after.articles[id] || {}, returned = after.assignments.filter(a => waiting.includes(a.id) && !isWaiting(a)).length;
+    return json({ ...(returned ? { returned } : {}), pmid:id, fullText:Boolean(fresh.fullTextKey), fullTextStatus:fresh.fullTextStatus || "", fullTextOrigin:fresh.fullTextOrigin || "", screenshot:Boolean(fresh.screenshotKey), screenshotStatus:fresh.screenshotStatus || "", snapshot:Boolean(fresh.evidence && fresh.evidence.snapshot) });
   }
   if (path === "/api/article-text" && viewer) {
     // The readable text of an article for the screening, QC, medical review and case screens: the stored full text, section by section, when there is one; otherwise the abstract.
@@ -10460,8 +10512,8 @@ async function apiCore(request, env, path) {
     const at = new Date().toISOString();
     if (path === "/api/timelines-save") {
       const n = (x, d) => { const v = Math.round(Number(x)); return Number.isFinite(v) && v >= 0 && v <= 60 ? v : d; }, hol = uniq(String(body.holidays || "").split(/[\s,;]+/).filter(x => /^\d{4}-\d{2}-\d{2}$/.test(x))).slice(0, 200), wk = Array.isArray(body.weekend) ? body.weekend.map(Number).filter(x => x >= 0 && x <= 6) : TL_DEFAULT.weekend;
-      await write(env, d => { d.settings = d.settings || {}; d.settings.timelines = { screenDays:n(body.screenDays, 2), qcDays:n(body.qcDays, 2), medicalDays:n(body.medicalDays, 3), holidays:hol.sort(), weekend:wk }; });
-      await audit(env, { by:email, action:"timelines.saved", entityType:"Settings", entityId:"timelines", detail:{ screen:body.screenDays, qc:body.qcDays, medical:body.medicalDays, holidays:hol.length } });
+      await write(env, d => { d.settings = d.settings || {}; d.settings.timelines = { screenDays:n(body.screenDays, 2), qcDays:n(body.qcDays, 2), medicalDays:n(body.medicalDays, 3), fullTextDays:n("fullTextDays" in body ? body.fullTextDays : timelines(d).fullTextDays, FULLTEXT_DAYS), holidays:hol.sort(), weekend:wk }; });
+      await audit(env, { by:email, action:"timelines.saved", entityType:"Settings", entityId:"timelines", detail:{ screen:body.screenDays, qc:body.qcDays, medical:body.medicalDays, ...("fullTextDays" in body ? { fullText:body.fullTextDays } : {}), holidays:hol.length } });
       return json({ ok:true, timelines:timelines((await load(env)).state) });
     }
     if (path === "/api/watch-config") {
@@ -10470,16 +10522,16 @@ async function apiCore(request, env, path) {
         const ok = (e, role) => !e || d.profiles.some(p => p.email === e && p.active);
         for (const [k, f] of [["owner", "screener"], ["qcOwner", "qc"], ["medicalOwner", "medical"]]) if (f in body) { if (!ok(body[f])) return "person"; w[k] = String(body[f] || ""); }
         if ("priority" in body) w.priority = ["high", "normal", "low"].includes(body.priority) ? body.priority : "normal";
-        if ("screenDays" in body || "qcDays" in body || "medicalDays" in body) { w.sla = { ...(w.sla || {}) }; for (const k of ["screenDays", "qcDays", "medicalDays"]) if (k in body) { const v = body[k] === "" || body[k] === null ? "" : Math.round(Number(body[k])); if (v === "" ) delete w.sla[k]; else if (Number.isFinite(v) && v >= 0 && v <= 60) w.sla[k] = v; } }
+        if (["screenDays", "qcDays", "medicalDays", "fullTextDays"].some(k => k in body)) { w.sla = { ...(w.sla || {}) }; for (const k of ["screenDays", "qcDays", "medicalDays", "fullTextDays"]) if (k in body) { const v = body[k] === "" || body[k] === null ? "" : Math.round(Number(body[k])); if (v === "" ) delete w.sla[k]; else if (Number.isFinite(v) && v >= 0 && v <= 60) w.sla[k] = v; } }
         return true; });
       if (out === null) return json({ error:"Watchlist not found." }, 404); if (out === "person") return json({ error:"Choose an active person." }, 400);
-      await audit(env, { by:email, action:"watch.configured", entityType:"Watchlist", entityId:portfolio + (molecule ? " · " + molecule : ""), detail:Object.fromEntries(["screener", "qc", "medical", "priority", "screenDays", "qcDays", "medicalDays"].filter(k => k in body).map(k => [k, body[k]])) });
+      await audit(env, { by:email, action:"watch.configured", entityType:"Watchlist", entityId:portfolio + (molecule ? " · " + molecule : ""), detail:Object.fromEntries(["screener", "qc", "medical", "priority", "screenDays", "qcDays", "medicalDays", "fullTextDays"].filter(k => k in body).map(k => [k, body[k]])) });
       return json({ ok:true });
     }
     // one item's date
     const due = String(body.due || ""), wf = ["screening", "qc", "medical"].includes(body.workflow) ? body.workflow : ""; if (!/^\d{4}-\d{2}-\d{2}$/.test(due) || !wf) return json({ error:"Give a date and a workflow." }, 400);
     const note = String(body.reason || "").trim().slice(0, 200);
-    const out = await write(env, d => { const rec = body.kind === "case" ? d.cases.find(x => x.id === body.id) : d.assignments.find(x => x.id === body.id); if (!rec) return null; (rec.timeline ||= {})[wf] = { due, by:email, at, reason:note }; if (body.kind !== "case" && wf === "screening") rec.dueAt = due; (rec.history ||= []).push({ at, by:email, action:"Due date for " + WORKFLOW_LABEL[wf] + " set to " + due + (note ? ": " + note : "") }); return true; });
+    const out = await write(env, d => { const rec = body.kind === "case" ? d.cases.find(x => x.id === body.id) : d.assignments.find(x => x.id === body.id); if (!rec) return null; const wait = body.kind !== "case" && wf === "screening" && Boolean(waitOf(d, rec)); (rec.timeline ||= {})[wait ? "fulltext" : wf] = { due, by:email, at, reason:note }; if (body.kind !== "case" && wf === "screening" && !wait) rec.dueAt = due; (rec.history ||= []).push({ at, by:email, action:"Due date for " + (wait ? "the full text" : WORKFLOW_LABEL[wf]) + " set to " + due + (note ? ": " + note : "") }); return true; });
     if (!out) return json({ error:"Item not found." }, 404);
     await audit(env, { by:email, action:"timeline.set", entityType:body.kind === "case" ? "Case" : "Assignment", entityId:String(body.id), detail:{ workflow:wf, due, reason:note } });
     return json({ ok:true });
@@ -11271,7 +11323,7 @@ async function apiCore(request, env, path) {
     if (viewer.role !== "manager") return json({ error:"Manager access required." }, 403);
     const target = String(body.email || "").trim().toLowerCase(), at = new Date().toISOString(); if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(target)) return json({ error:"Enter a valid email address." }, 400);
     const release = (d, em) => { // the person's open work goes back to routing
-      for (const a of d.assignments) { if (a.reviewer === em && screeningOpen(d)(a) && (oneLifecycle(d) || !a.disposition)) { a.reviewer = ""; allocate(d, a); }
+      for (const a of d.assignments) { if (a.reviewer === em && (screeningOpen(d)(a) || (tracksWait(d) && isWaiting(a))) && (oneLifecycle(d) || !a.disposition)) { a.reviewer = ""; allocate(d, a); }
         if (a.qc?.reviewer === em && a.qc.status === "pending") { const q = pickArticleQc(d, { ...a, reviewer:"" }); if (q && q !== em) a.qc.reviewer = q; }
         if (a.medicalReviewer === em && stageFn(d)(a) === "medical_review") a.medicalReviewer = pickMedical(d, a.portfolio, em, (a.molecules || [])[0] || "") || undefined; }
       for (const c of d.cases || []) if (c.assignee === em && !c.locked && !c.archived && !caseClosed(c)) { const st = stageOf(c), next = pickRole(d, c.portfolio, st === "qc" ? "qc" : st === "medical_review" ? "medical_reviewer" : "screener", em, c.molecule || ""); if (next && next !== em) { c.assignee = next; c.assignedAt = at; (c.history ||= []).push({ at, by:email, action:"Reassigned to " + next + " because " + em + " is no longer available" }); } }
@@ -11472,7 +11524,7 @@ async function apiCore(request, env, path) {
     // A list elsewhere in the app (the queue, Screened) asks for the charts of exactly the items it shows, and for all matching ids back.
     // P2: the fast queue sends its filter instead of thousands of ids; the server applies the same authorized queue filter (fast_queue flag).
     const viaQueue = typeof body.queue === "string" && flagOn(state, "fast_queue") && body.source !== "cases"
-      ? new Set(P2.queueItems(P2.queueIndex(state, stateObject?.etag || "", { clientOf:a => clientIdFor(state, a) }), P2.parseQueueQuery(new URLSearchParams(body.queue.slice(0, 2000))), { may:a => mayAccess(state, viewer, a), me:email, today:day() }).map(x => x.a.id)) : null;
+      ? new Set(P2.queueItems(P2.queueIndex(state, stateObject?.etag || "", { clientOf:a => clientIdFor(state, a), waitOf:a => waitOf(state, a) }), P2.parseQueueQuery(new URLSearchParams(body.queue.slice(0, 2000))), { may:a => mayAccess(state, viewer, a), me:email, today:day() }).map(x => x.a.id)) : null;
     const only = viaQueue || (Array.isArray(body.ids) ? new Set(body.ids.slice(0, 20000).map(String)) : null);
     const scoped = only ? items.filter(it => only.has(it.id)) : items;
     const out = insightsOf(scoped, f, { rows:viaQueue ? 0 : only ? scoped.length : 300 });
@@ -12047,7 +12099,7 @@ async function apiCore(request, env, path) {
       if (flagOn(state, "adjudication")) {
         const open = P1.openDispute(state.adjudications, "screening", item.id, "validity"), decided = P1.adjudicatedValue(state.adjudications, "screening", item.id, "validity");
         if (open) return json({ error:"This screening decision is with an adjudicator (" + open.id + "). It cannot change until the dispute is decided or withdrawn.", adjudication:open.id }, 409);
-        if (decided && decided.value !== value) return json({ error:"The adjudicator decided " + (P1.VALUE_LABEL[decided.value] || decided.value) + " (" + decided.id + "). Record that decision, or raise a new dispute.", adjudication:decided.id }, 409);
+        if (decided && decided.value !== value && !answeredByText(decided, item)) return json({ error:"The adjudicator decided " + (P1.VALUE_LABEL[decided.value] || decided.value) + " (" + decided.id + "). Record that decision, or raise a new dispute.", adjudication:decided.id }, 409);
       }
       const clientExtra = ((state.clients || []).find(c => c.id === clientIdFor(state, item))?.extraReasons) || [];
       if (value === "excluded" && ((!EXCLUSION_REASONS.includes(reason) && !clientExtra.includes(reason)) || (reason.startsWith("Other") && note.length < 3))) return json({ error:"Choose a reason for the exclusion" + (reason.startsWith("Other") ? " and explain it in the note." : "."), reasons:EXCLUSION_REASONS }, 400);
@@ -12062,7 +12114,8 @@ async function apiCore(request, env, path) {
       await write(env, data => { const a = data.assignments.find(x => x.id === item.id);
         if (guard !== null && (a.disposition?.at || "") !== guard) { raced = true; return; }
         (a.history ||= []).push({ status:a.status, note:"Disposition: " + value + (reason ? " (" + reason + ")" : "") + (note ? " - " + note : ""), by:email, at });
-        a.disposition = { value, reason, note, by:email, at, evidence:evidenceRef(data.articles[a.pmid]) };
+        a.disposition = { value, reason, note, by:email, at, evidence:evidenceRef(data.articles[a.pmid]), ...(value === "full_text_needed" && data.articles[a.pmid]?.fullTextKey ? { textStored:true } : {}) };
+        if (value === "full_text_needed" && a.timeline?.fulltext) delete a.timeline.fulltext;
         a.status = value === "full_text_needed" ? "Full text needed" : needsQc ? "Awaiting QC" : "Complete";
         if (value === "full_text_needed") addDocRequest(data, a, "fulltext", email, note);
         a.qc = needsQc ? { status:"pending", reviewer:qcReviewer, requestedAt:at, rounds:(a.qc?.rounds || 0) + (a.qc?.status === "returned" ? 1 : 0), reason:value === "potential_icsr" ? "all potential ICSRs are checked" : allRejected ? "every rejection is re-checked by QC" : sampledReason(qp) } : undefined;
@@ -12083,7 +12136,7 @@ async function apiCore(request, env, path) {
       if (flagOn(state, "adjudication")) {
         const open = P1.openDispute(state.adjudications, "screening", item.id, "validity"), decided = P1.adjudicatedValue(state.adjudications, "screening", item.id, "validity");
         if (open) return json({ error:"This screening decision is with an adjudicator (" + open.id + ").", adjudication:open.id }, 409);
-        if (decision === "approve" && decided && item.disposition?.value !== decided.value) return json({ error:"The adjudicator decided " + (P1.VALUE_LABEL[decided.value] || decided.value) + " (" + decided.id + "); the screener's decision does not match it yet.", adjudication:decided.id }, 409);
+        if (decision === "approve" && decided && item.disposition?.value !== decided.value && !answeredByText(decided, item)) return json({ error:"The adjudicator decided " + (P1.VALUE_LABEL[decided.value] || decided.value) + " (" + decided.id + "); the screener's decision does not match it yet.", adjudication:decided.id }, 409);
       }
       await write(env, data => { const a = data.assignments.find(x => x.id === item.id); (a.history ||= []).push({ status:a.status, note:"QC " + (decision === "approve" ? "approved" : "returned") + (note ? ": " + note : ""), by:email, at });
         a.qc = { ...a.qc, status:decision === "approve" ? "approved" : "returned", decidedBy:email, decidedAt:at, note, ...(decision === "return" && code ? { code } : { code:undefined }), reviewer:a.qc.reviewer || email, evidence:evidenceRef(data.articles[a.pmid]) }; a.status = decision === "approve" ? "Complete" : "QC returned"; delete a.stage;
@@ -13171,6 +13224,10 @@ async function apiCore(request, env, path) {
     if ("every" in body && !["daily", "weekly"].includes(body.every)) return json({ error:"Choose daily or weekly." }, 400);
     if ("time" in body && !/^([01]\d|2[0-3]):[0-5]\d$/.test(String(body.time))) return json({ error:"Enter the time as HH:MM." }, 400);
     if ("irdRule" in body) await write(env, data => { const c = data.clients.find(x => x.id === body.client); if (body.irdRule === "pulled") c.irdRule = "pulled"; else delete c.irdRule; });
+    if ("retrievalPerson" in body) { const p = String(body.retrievalPerson || "").trim().toLowerCase();
+      if (p && !state.profiles.some(x => x.email === p && x.active)) return json({ error:"Choose an active person." }, 400);
+      await write(env, data => { const c = data.clients.find(x => x.id === body.client); if (p) c.retrievalPerson = p; else delete c.retrievalPerson; });
+      await audit(env, { by:email, action:"client.retrieval_person", target:(state.clients.find(c => c.id === body.client) || {}).name || body.client, detail:{ person:p || "the screener" } }); }
     if ("overlap" in body) { if (!["each", "once", "default"].includes(body.overlap)) return json({ error:"Choose how overlapping searches count: each, once or default." }, 400);
       await write(env, data => { const c = data.clients.find(x => x.id === body.client); if (body.overlap === "default") delete c.overlap; else c.overlap = body.overlap; });
       await audit(env, { by:email, action:"client.overlap", target:(state.clients.find(c => c.id === body.client) || {}).name || body.client, detail:{ overlap:body.overlap } }); }
@@ -14146,6 +14203,7 @@ const paths = {
   Closeout:'<path d="M4 4h16v16H4z"/><path d="M8 12l3 3 5-6"/>',
   "Review board":'<path d="M12 3v18"/><path d="M5 7h14"/><path d="M5 7l-3 7h6z"/><path d="M19 7l-3 7h6z"/>',
   "Labels & policy":'<path d="M4 4h10l6 6v10H4z"/><path d="M14 4v6h6"/><path d="M8 14h8M8 17h5"/>',
+  "Full Text":'<path d="M6 3h8l4 4v14H6zM14 3v4h4M9 13l3 3 3-3M12 9v7"/>',
   Signals:'<path d="M3 12h4l3-8 4 16 3-8h4"/>',
   Operations:'<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/>',
   Library:'<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
@@ -14169,7 +14227,7 @@ const paths = {
   alert:'<path d="M12 9v4M12 17h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/>'
 };
 const ic = name => '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+paths[name]+'</svg>';
-const subtitles = {Insights:"Time to onset, temporal relationship, route of administration and product combinations across articles and cases. Click any bar or cell to filter the list.","This Week":"The week on one screen: what was pulled, screened, rejected and found, what waits for QC, what is overdue, per client and per team.",Allocation:"A fresh list every week. Set up teams (a DE and their QC), share the week between them in one step, or give a client to one team.",Screened:"Rejected and safety present articles by client, with the DE comment and the QC re-check. Download them as a Word file.",Dashboard:"Your workload by workflow: what is open, late and coming up, and for which clients and molecules.",Planner:"A calendar of what to screen, check or review, and when each is due. Dates run from the IRD.","My Desk":"Your work in three steps: data entry, QC, medical review. Each has its own list and its own actions.","Line Listing":"Every case in one table, built automatically from the cases and kept up to date. Download it any time.",Clients:"Add clients, assign molecules to them, and see each client's workload.",Discover:"Search PubMed, Europe PMC, Crossref and DOAJ together, with open-access links from Unpaywall.",Search:"Find any citation or case, with seriousness, listedness, tag and folder filters.",Archive:"Archived cases: restore, search and (managers) delete.",Admin:"People, allocation and routing for the whole team.",Overview:"Screening progress across clients.","My Queue":"Citations assigned to you.","All Assignments":"Every citation across the team.","Search & Pull":"Pull by client or by molecule from PubMed and PubMed Central, with or without dates.",Batches:"Imports and evidence processing.",Watchlists:"Molecules and PubMed queries that feed the screening queue.","Background tasks":"Every pull since each client\'s watchlist pull time: articles pulled, molecules done, pending and failed, and what is running now.",Team:"People, their roles and clients, availability and sign-in access.",Settings:"Integrations and open-access checks.",Account:"Your sign-in and password.",Library:"A folder per molecule, with a subfolder for each pull's date range.",Audit:"Who did what and when. Tamper-evident and read-only.","Review board":"Disputes between two reviewers, settled by a third. Both positions with their evidence; the decision, its rationale and who made it are kept on the record.",Signals:"Drug and event pairs under medical review: references, evidence for and against, alternative explanations, owner, due date, decision and follow-ups. Counts are context, not incidence.",Operations:"Which pull, evidence, review or delivery step is blocked and who owns it, your alert choices, and the latest restore rehearsal.","Labels & policy":"Reference documents by product, market, client and assessment type, each approved before use, and each client's policy for which reference applies.",Closeout:"Close a client week: which windows are certified as exact PMID sets, the exceptions still open, search changes waiting for approval, and the frozen client pack.",Synchrony:"The ICSR workbench: track, assign, code, sign and export case safety reports from LiteraSift articles."};
+const subtitles = {"Full Text":"Articles that cannot be decided until the full text is found, by client, longest wait first.",Insights:"Time to onset, temporal relationship, route of administration and product combinations across articles and cases. Click any bar or cell to filter the list.","This Week":"The week on one screen: what was pulled, screened, rejected and found, what waits for QC, what is overdue, per client and per team.",Allocation:"A fresh list every week. Set up teams (a DE and their QC), share the week between them in one step, or give a client to one team.",Screened:"Rejected and safety present articles by client, with the DE comment and the QC re-check. Download them as a Word file.",Dashboard:"Your workload by workflow: what is open, late and coming up, and for which clients and molecules.",Planner:"A calendar of what to screen, check or review, and when each is due. Dates run from the IRD.","My Desk":"Your work in three steps: data entry, QC, medical review. Each has its own list and its own actions.","Line Listing":"Every case in one table, built automatically from the cases and kept up to date. Download it any time.",Clients:"Add clients, assign molecules to them, and see each client's workload.",Discover:"Search PubMed, Europe PMC, Crossref and DOAJ together, with open-access links from Unpaywall.",Search:"Find any citation or case, with seriousness, listedness, tag and folder filters.",Archive:"Archived cases: restore, search and (managers) delete.",Admin:"People, allocation and routing for the whole team.",Overview:"Screening progress across clients.","My Queue":"Citations assigned to you.","All Assignments":"Every citation across the team.","Search & Pull":"Pull by client or by molecule from PubMed and PubMed Central, with or without dates.",Batches:"Imports and evidence processing.",Watchlists:"Molecules and PubMed queries that feed the screening queue.","Background tasks":"Every pull since each client\'s watchlist pull time: articles pulled, molecules done, pending and failed, and what is running now.",Team:"People, their roles and clients, availability and sign-in access.",Settings:"Integrations and open-access checks.",Account:"Your sign-in and password.",Library:"A folder per molecule, with a subfolder for each pull's date range.",Audit:"Who did what and when. Tamper-evident and read-only.","Review board":"Disputes between two reviewers, settled by a third. Both positions with their evidence; the decision, its rationale and who made it are kept on the record.",Signals:"Drug and event pairs under medical review: references, evidence for and against, alternative explanations, owner, due date, decision and follow-ups. Counts are context, not incidence.",Operations:"Which pull, evidence, review or delivery step is blocked and who owns it, your alert choices, and the latest restore rehearsal.","Labels & policy":"Reference documents by product, market, client and assessment type, each approved before use, and each client's policy for which reference applies.",Closeout:"Close a client week: which windows are certified as exact PMID sets, the exceptions still open, search changes waiting for approval, and the frozen client pack.",Synchrony:"The ICSR workbench: track, assign, code, sign and export case safety reports from LiteraSift articles."};
 async function exportPdf(pmids,title,subtitle){
   pmids=[...new Set(pmids)];
   if(!pmids.length)throw new Error("Nothing to export.");
@@ -14408,7 +14466,7 @@ function queueCard(i,today){
   const asg0=i.kind==="article"&&mqState.wf==="screening"?(data.assignments||[]).find(x=>x.id===i.id):null,sgHtml=(asg0&&asg0.tag?" "+tagHtml(asg0.tag,asg0.suggest):"")+(asg0&&asg0.suggest?" "+sgBadge(asg0.suggest):"")+(asg0&&asg0.manual?" "+mrBadge(asg0.manual):"")+(asg0&&asg0.others?" "+othersHtml(asg0.others):"");
   const fullArticle=i.workflow==="screening"||i.workflow==="qc"?fullArticleActions(data.articles?.[i.pmid],i.pmid):"";
   const pick=mqPickOn&&i.kind==="article"?'<input type="checkbox" class="mqpick" data-mqpick="'+esc(i.id)+'"'+(mqSel.has(i.id)?" checked":"")+' aria-label="Select">':"";
-  return '<article class="acard mq'+(i.overdue?" r-red":i.daysLeft!==null&&i.daysLeft<=NEAR_DAYS?" r-amber":"")+(pick?" haspick":"")+'">'+pick+'<div class="ac-main"><div class="ac-meta" style="margin:0 0 6px">'+prioBadge(i.priority)+' <span class="agechip" title="Weeks since the IRD">In queue week '+(Math.floor(ageDays/7)+1)+'</span>'+sgHtml+' '+(i.also&&i.also.length?'<span class="badge blue" title="Also found by these searches. Screened once.">also '+esc(i.also.join(", "))+'</span> ':"")+(i.flags||[]).map(f=>'<span class="badge '+(f==="serious"||f==="returned"?"red":"blue")+'">'+({icsr:"Likely ICSR",serious:"Serious",returned:"Returned"})[f]+'</span>').join(" ")+'</div><div class="ac-title" style="-webkit-line-clamp:2">'+esc(i.title)+'</div><div class="ac-meta">'+esc(i.ref)+(i.clientName?' · '+esc(i.clientName):"")+(i.molecule?' · '+esc(i.molecule):"")+'</div>'+irdLine(i.ird,i.due,i.daysLeft,WF_NAME[i.workflow]+" due")+(i.override?'<div class="sub">Date set by a manager'+(i.override.reason?': '+esc(i.override.reason):"")+'</div>':"")+'</div><div class="ac-side"><div class="sub">'+dueText(i)+'</div>'+fullArticle+act+'</div></article>';
+  return '<article class="acard mq'+(i.overdue?" r-red":i.daysLeft!==null&&i.daysLeft<=NEAR_DAYS?" r-amber":"")+(pick?" haspick":"")+'">'+pick+'<div class="ac-main"><div class="ac-meta" style="margin:0 0 6px">'+prioBadge(i.priority)+' <span class="agechip" title="Weeks since the IRD">In queue week '+(Math.floor(ageDays/7)+1)+'</span>'+sgHtml+' '+(i.also&&i.also.length?'<span class="badge blue" title="Also found by these searches. Screened once.">also '+esc(i.also.join(", "))+'</span> ':"")+(i.flags||[]).map(f=>'<span class="badge '+(f==="serious"||f==="returned"?"red":f==="fulltext"?"amber":f==="arrived"?"green":"blue")+'">'+({icsr:"Likely ICSR",serious:"Serious",returned:"Returned",fulltext:"Waiting for full text",arrived:"Full text arrived"})[f]+'</span>').join(" ")+'</div><div class="ac-title" style="-webkit-line-clamp:2">'+esc(i.title)+'</div><div class="ac-meta">'+esc(i.ref)+(i.clientName?' · '+esc(i.clientName):"")+(i.molecule?' · '+esc(i.molecule):"")+'</div>'+irdLine(i.ird,i.due,i.daysLeft,(i.flags||[]).includes("fulltext")?"Full text due":WF_NAME[i.workflow]+" due")+(i.override?'<div class="sub">Date set by a manager'+(i.override.reason?': '+esc(i.override.reason):"")+'</div>':"")+'</div><div class="ac-side"><div class="sub">'+dueText(i)+'</div>'+fullArticle+act+'</div></article>';
 }
 // Suggested decision: a short label for a card or the focus view.
 // The same article for other clients: their decisions, so this one stays consistent.
@@ -14507,6 +14565,7 @@ function fcDraw(){const d=$("fcdlg");if(!d)return;const L=fcState.list,a=L[fcSta
     (!sg&&a.manual?'<div class="fcsg" style="display:grid;gap:4px">'+mrBadge(a.manual)+'<span class="sub">'+esc(a.manual.why)+'</span>'+(a.manual.sentence?'<span class="sub">“'+esc(a.manual.sentence)+'”</span>':'')+'</div>':"")+
     (art.smpc&&art.smpc.checks&&art.smpc.checks.length?'<div class="fcsg" style="display:grid"><span style=\"font-weight:700;color:var(--fg)\">Label check (SmPC)</span>'+art.smpc.checks.slice(0,5).map(c=>'<span class="sub"><b>'+esc(c.term)+'</b>: '+esc(c.listedness==='listed'?'listed':c.listedness==='similar'?'similar wording':'not found')+(c.section?' · '+esc(c.section):'')+'</span>').join('')+'<span class="sub">'+esc(art.smpc.note||'')+'</span></div>':'')+
     (a.others&&a.others.length?'<div class="fcsg" style="background:color-mix(in srgb,var(--blue) 10%,var(--card))"><b>Same article for other clients:</b> '+a.others.map(x=>esc(x.client)+": <b>"+esc(x.decision)+"</b>"+(x.reason?" ("+esc(x.reason.split(" (")[0])+")":"")).join(" · ")+'</div>':"")+
+    (a.fullTextArrived&&!a.disposition?'<div class="fcsg" style="display:grid"><b>Full text arrived</b><span class="sub">Stored '+esc(istD(a.fullTextArrived.at))+(a.fullTextArrived.origin?' · '+esc(a.fullTextArrived.origin):"")+(a.fullTextArrived.note?'. Earlier note: '+esc(a.fullTextArrived.note):"")+'</span></div>':"")+
     fcDecisionHtml(a,art,sg,reason)+'<div class="sub">Ask for a document</div><div class="fcdoc"><button type="button" class="btn outline sm" data-docnew="fulltext" data-aid="'+esc(a.id)+'">Request full text</button><button type="button" class="btn outline sm" data-docnew="translation" data-aid="'+esc(a.id)+'">Request translation</button></div>'+
     '<div class="fcnav sub"><button type="button" class="linkbtn" data-fcmove="-1">&larr; Previous <kbd>K</kbd></button><button type="button" class="linkbtn" data-fcmove="1">Next <kbd>J</kbd> &rarr;</button></div><div class="sub">O open PubMed · Esc close</div></aside></div>';
 }
@@ -14547,7 +14606,7 @@ function fcClick(ev){const t=ev.target.closest("[data-fcact],[data-fcmove],[data
   if(t.dataset.fccrit){const a=fcState.list[fcState.i];if(!a||!fcState.crit||!fcState.crit[a.id])return;fcState.crit[a.id][t.dataset.fccrit]=t.checked;fcRedraw("[data-fccrit="+t.dataset.fccrit+"]");return;}
   if(t.dataset.fcclose){$("fcdlg").close();return;}
   if(t.dataset.fcjump!==undefined){const hs=document.querySelectorAll("#fcabs .ftsh"),h=hs[Number(t.dataset.fcjump)];if(h)h.scrollIntoView({block:"start",behavior:"smooth"});return;}
-  if(t.dataset.fcfetch){const at=(fcState.list[fcState.i]||{}).pmid;if(!at||fcState.fetching)return;fcState.fetching=true;fcDraw();api("article-evidence",{pmid:at}).then(r=>{const x=(data.articles||{})[at];if(x){if(r.fullText)x.fullTextKey=x.fullTextKey||"stored";x.fullTextStatus=r.fullTextStatus;x.fullTextOrigin=r.fullTextOrigin;if(r.screenshot)x.screenshotKey=x.screenshotKey||"stored";}delete ftCache[at];fcState.ev={pmid:at,note:r.fullText?"Full text captured.":(r.fullTextStatus||"No open full text was found.")};}).catch(e=>{fcState.ev={pmid:at,note:e.message||"Could not fetch."};}).finally(()=>{fcState.fetching=false;ftLoad([at]).then(()=>fcDraw());});return;}
+  if(t.dataset.fcfetch){const at=(fcState.list[fcState.i]||{}).pmid;if(!at||fcState.fetching)return;fcState.fetching=true;fcDraw();api("article-evidence",{pmid:at}).then(r=>{const x=(data.articles||{})[at];if(x){if(r.fullText)x.fullTextKey=x.fullTextKey||"stored";x.fullTextStatus=r.fullTextStatus;x.fullTextOrigin=r.fullTextOrigin;if(r.screenshot)x.screenshotKey=x.screenshotKey||"stored";}delete ftCache[at];if(r.returned)refresh();fcState.ev={pmid:at,note:r.fullText?"Full text captured.":(r.fullTextStatus||"No open full text was found.")};}).catch(e=>{fcState.ev={pmid:at,note:e.message||"Could not fetch."};}).finally(()=>{fcState.fetching=false;ftLoad([at]).then(()=>fcDraw());});return;}
   if(t.dataset.fcmove){fcState.i=Math.max(0,Math.min(fcState.list.length-1,fcState.i+Number(t.dataset.fcmove)));fcDraw();return;}
   const v=t.dataset.fcact,a=fcState.list[fcState.i];if(v==="accept"){if(a&&a.suggest)fcDecide(a.suggest.value,true);return;}fcDecide(v);}
 // Selecting many articles in My Queue: the DE rejects them with one reason and comment; QC agrees or sends them back together.
@@ -15636,7 +15695,7 @@ async function loadPlanner(){
     box.innerHTML=filt+ctl+lateHtml+(plState.view==="list"?listHtml:cal+selHtml+nextHtml)+'<p class="sub" style="margin-top:14px">Timelines run from the IRD (the day LiteraSift received the item): '+tl.screenDays+' working days to screen and route to QC, '+tl.qcDays+' for QC, '+tl.medicalDays+' for medical review. Weekends'+(tl.holidays.length?" and "+tl.holidays.length+" listed holiday"+(tl.holidays.length===1?"":"s"):"")+' do not count.'+(mgr?" You can change the days per molecule on the Clients page and a single item's date here.":"")+'</p>';
   }catch(e){box.innerHTML='<div class="sub">'+esc(e.message)+'</div>';}
 }
-function wfAllowed(){const m=data.viewer.role==="manager",roles=data.viewerRoles||[];return [["screening",m||roles.includes("screener")||!roles.length],["qc",m||roles.includes("qc")],["medical",m||roles.includes("medical_reviewer")]].filter(x=>x[1]).map(x=>x[0]);}
+function wfAllowed(){const m=data.viewer.role==="manager",roles=data.viewerRoles||[];return [["screening",m||roles.includes("screener")||!roles.length||(data.assignments||[]).some(a=>a.ftw&&a.ftw.owner===data.viewer.email)],["qc",m||roles.includes("qc")],["medical",m||roles.includes("medical_reviewer")]].filter(x=>x[1]).map(x=>x[0]);}
 const LIS_NAME={listed:"Listed",unlisted:"Unlisted",unknown:"Not assessed"}, LIS_COL={listed:"#2e8b57",unlisted:"#d98b1b",unknown:"#8a949c"};
 // Serious and non-serious cases flowing into listed, unlisted and not-assessed, drawn as bands whose width is the number of cases.
 function casesFlowSvg(m){
@@ -15760,7 +15819,7 @@ async function loadDashboard(){
     const tabs='<div class="steptiles">'+allowed.map(w=>'<button type="button" class="steptile'+(w===dbState.wf?" on":"")+'" data-dbwf="'+w+'"><span class="st-n">'+({screening:"1",qc:"2",medical:"3"})[w]+'</span><span class="st-t"><b>'+WF_NAME[w]+'</b><span class="sub">'+({screening:"Screen and route to QC",qc:"Check and route on",medical:"Review, sign, release"})[w]+'</span></span></button>').join("")+'</div>';
     const who=mgr?'<label class="fl" style="max-width:260px;margin:6px 0 12px"><span class="sub">Show</span><select id="dbperson"><option value="">Everyone</option>'+r.people.filter(p=>p.email).map(p=>'<option value="'+esc(p.email)+'"'+(dbState.person===p.email?" selected":"")+'>'+esc(p.name)+'</option>').join("")+'</select></label>':"";
     const dtile=(l,n,kind)=>'<button type="button" class="qstat click" data-docreq="'+kind+'" title="Show who asked, the IRD and why"><span class="sub">'+l+'</span><b'+(n?' style="color:var(--amber)"':'')+'>'+n+'</b></button>';
-    const strip='<div class="qstrip">'+tile("Open",k.open,"","open")+tile("Overdue",k.overdue,"red","overdue")+tile("Due today",k.dueToday,"amber","dueToday")+tile("Next 5 days",k.thisWeek,"","thisWeek")+tile("High priority",k.high,"red","high")+tile("Done in 7 days",r.completed7d,"green")+(r.onTimeRate!==null?tile("On time",r.onTimeRate+"%",r.onTimeRate>=90?"green":"amber"):"")+'</div>';
+    const strip='<div class="qstrip">'+tile("Open",k.open,"","open")+tile("Overdue",k.overdue,"red","overdue")+tile("Due today",k.dueToday,"amber","dueToday")+tile("Next 5 days",k.thisWeek,"","thisWeek")+tile("High priority",k.high,"red","high")+(k.fulltext!==undefined&&r.workflow==="screening"?tile("Waiting for full text",k.fulltext,"amber","fulltext"):"")+tile("Done in 7 days",r.completed7d,"green")+(r.onTimeRate!==null?tile("On time",r.onTimeRate+"%",r.onTimeRate>=90?"green":"amber"):"")+'</div>';
     const bars=workloadInfographic(r.days);
     const cl=Object.entries(r.byClient).map(([c,ms])=>{const tot=Object.values(ms).reduce((n,m)=>n+m.open,0);return '<div class="row" style="align-items:flex-start"><span><b>'+esc(c)+'</b><div class="sub">'+Object.entries(ms).map(([m,v])=>esc(m)+' '+v.open+(v.overdue?' <span style="color:var(--red)">('+v.overdue+' late)</span>':"")).join(" · ")+'</span></span><b style="margin-left:auto;padding-left:14px">'+tot+'</b></div>';}).join("");
     const maxOpen=Math.max(1,...(r.clientCards||[]).map(c=>c.open)),card=c=>'<div class="ccard'+(c.overdue?" late":"")+'"><div class="cc-top"><button type="button" class="linkbtn" data-dbcl="'+esc(c.id||"none")+'" data-dbname="'+esc(c.client)+'" title="Show the open items for this client"><b>'+esc(c.client)+'</b></button><span class="sub">'+(c.nextDue?"next due "+esc(c.nextDue):"")+'</span></div><div class="cc-bar"><i style="width:'+Math.round(c.open/maxOpen*100)+'%"></i></div><div class="cc-nums"><span><b>'+c.open+'</b> open</span><span'+(c.overdue?' style="color:var(--red)"':"")+'><b>'+c.overdue+'</b> overdue</span><span><b>'+c.high+'</b> high</span><span><b>'+c.serious+'</b> serious</span></div><div class="cc-nums"><span><b>'+(c.articles||0)+'</b> articles pulled</span><span><b>'+(c.pulledWeek||0)+'</b> in the last 7 days</span></div>'+c.molecules.map(m=>'<div class="cc-row click" role="button" tabindex="0" data-dbmol="'+esc(m.molecule)+'" data-dbmolcl="'+esc(c.id||"none")+'" data-dbname="'+esc(c.client)+'" title="Show the open items for this molecule"><span>'+esc(m.molecule)+'</span><span class="sub">'+m.open+(m.overdue?' · <b style="color:var(--red)">'+m.overdue+' late</b>':"")+(m.serious?' · '+m.serious+' serious':"")+(m.nextDue?' · due '+esc(m.nextDue):"")+'</span></div>').join("")+'</div>';
@@ -17392,17 +17451,17 @@ function queueRows(items){
     const rev=a.reviewer?((people.find(x=>x.email===a.reviewer)||{}).name||a.reviewer):"", late=isLateItem(a);
     const clientName=clientNames.get(a.client);
     const first=(item.authors||[])[0]?item.authors[0]+((item.authors||[]).length>1?" et al.":""):"";
-    const ev=eventChips(item), key=[(isLikely(a)?tbadge("Likely case","green","A single patient with an event and a drug, from a case report"):""),(a.level?'<span class="badge '+(levelColor[a.level]||"")+'" title="'+esc((a.why||[]).join(" · "))+'">'+esc(a.level)+" "+(a.score??"")+'</span>':""),(a.disposition?'<span class="badge">'+esc(DISPO_LABEL[a.disposition.value]||a.disposition.value)+'</span>':""),alsoTag(a)].join("");
+    const ev=eventChips(item), key=[(isLikely(a)?tbadge("Likely case","green","A single patient with an event and a drug, from a case report"):""),(a.level?'<span class="badge '+(levelColor[a.level]||"")+'" title="'+esc((a.why||[]).join(" · "))+'">'+esc(a.level)+" "+(a.score??"")+'</span>':""),(a.disposition?'<span class="badge">'+esc(DISPO_LABEL[a.disposition.value]||a.disposition.value)+'</span>':""),alsoTag(a),arrivedTag(a)].join("");
     return '<article class="acard r-'+(RAIL[a.status]||"")+'"><div class="ac-main">'+
       '<a class="ac-title" target="_blank" rel="noopener" href="'+esc(item.url)+'">'+esc(item.title||"PMID "+a.pmid)+'</a>'+
-      '<div class="ac-meta"><span class="badge '+(clientName?"blue":"")+'">'+(clientName?"Client: "+esc(clientName):"No client assigned")+'</span> · '+(libNumbers&&libNumbers[a.pmid]?'<b>No. '+esc(libNumbers[a.pmid])+'</b> · ':"")+[esc(item.journal||""),esc(item.date||""),esc(first),"PMID "+esc(a.pmid)].filter(Boolean).join(" · ")+'</div>'+irdLine(a.ird,a.dueAt,a.wdLeft,"Screen by")+
+      '<div class="ac-meta"><span class="badge '+(clientName?"blue":"")+'">'+(clientName?"Client: "+esc(clientName):"No client assigned")+'</span> · '+(libNumbers&&libNumbers[a.pmid]?'<b>No. '+esc(libNumbers[a.pmid])+'</b> · ':"")+[esc(item.journal||""),esc(item.date||""),esc(first),"PMID "+esc(a.pmid)].filter(Boolean).join(" · ")+'</div>'+(a.ftw?irdLine(a.ird,a.ftw.due,a.ftw.left,"Full text by"):irdLine(a.ird,a.dueAt,a.wdLeft,"Screen by"))+
       clinLine(a)+'<div class="ac-chips">'+(qDense?"":fullArticleActions(item,a.pmid))+key+(a.molecules||[]).map(m=>'<span class="badge mol">'+esc(m)+'</span>').join("")+'</div>'+
       '<details class="ac-more"><summary>Details</summary><div class="chips" style="margin:8px 0">'+evidenceChips({...item,id:a.pmid})+'</div>'+(ev?'<div class="chips" style="margin-bottom:8px"><span class="sub">Events:</span>'+ev+'</div>':"")+
         ((item.abstract||item.hasAbstract||item.fullTextKey)?'<div class="abstract" data-absid="'+esc(a.id)+'">'+((absMissing([a.pmid]).length||ftMissing([a.pmid]).length)?"":(ftHtml(a.pmid,a.molecules,(item.entities||{}).diseases,6000)||mark(absOf(item,a.pmid).slice(0,2500),a.molecules,(item.entities||{}).diseases)))+'</div>':"")+
         (((item.entities||{}).diseases||[]).length?'<div class="sub" style="margin-top:6px">Conditions mentioned: '+esc(item.entities.diseases.slice(0,5).join(", "))+'</div>':"")+'</details></div>'+
       '<div class="ac-side">'+badge(a.status,statusColor[a.status]||(a.status==="QC returned"?"red":a.status==="Awaiting QC"?"blue":""))+
       '<div class="ac-who">'+(rev?'<span class="av" aria-hidden="true">'+esc(rev.slice(0,1).toUpperCase())+'</span><span>'+esc(rev)+'</span>':badge("Unassigned","amber"))+'</div>'+
-      (a.dueAt?'<div class="sub"'+(late?' style="color:var(--red);font-weight:600"':"")+'>'+(late?"Overdue · ":"Due ")+esc(a.dueAt)+'</div>':"")+
+      ((a.ftw?a.ftw.due:a.dueAt)?'<div class="sub"'+(late?' style="color:var(--red);font-weight:600"':"")+'>'+(late?"Overdue · ":"Due ")+esc(a.ftw?a.ftw.due:a.dueAt)+'</div>':"")+
       (data.viewer.role==="manager"?'<button type="button" class="btn outline sm" data-chpf="assignment|'+esc(a.id)+'|" title="Move to another client">Client</button>':"")+'<button class="btn sm" data-review="'+esc(a.id)+'">Review</button></div></article>';
   }).join("");
   return '<div class="acards'+(qDense?" compact":"")+'">'+cards+'</div>';
@@ -17468,7 +17527,7 @@ function queueStrip(items){
   return infographic("Assignment workload",[
     ["Open",c(isOpenItem),"blue"],["Due today",c(a=>oneLc()?LC.needsScreening(a)&&LC.screenDue(a)===t:isOpenItem(a)&&a.dueAt===t),"amber"],
     ["Overdue",c(isLateItem),"red"],["QC returned",c(a=>a.qc&&a.qc.status==="returned"),"red"],
-    ["Complete",c(isDoneItem),"green"]].concat(oneLc()?[["Waiting for full text",c(isWaitingItem),"amber"]]:[]),"Counts cover all assignments in this view before list filters."+(oneLc()?" Overdue means late for screening; open includes QC and medical review.":""));
+    ["Complete",c(isDoneItem),"green"]].concat(oneLc()?[["Waiting for full text",c(isWaitingItem),"amber"]]:[]),"Counts cover all assignments in this view before list filters."+(oneLc()?(ftwOn()?" Overdue means late for screening or for the full text; open includes QC, medical review and articles waiting for full text.":" Overdue means late for screening; open includes QC and medical review."):""));
 }
 // Clinical summary of the assignments in view: each tile is a filter on the list below (the same filters as the selects above).
 function qClinStrip(items){
@@ -17527,11 +17586,14 @@ const specialOk=a=>!filt.special||({nodecision:noDecision(a),unassigned:isUnassi
 const DISPO_LABEL={potential_icsr:"Potential ICSR",full_text_needed:"Full text needed",aggregate_safety:"Aggregate safety relevance",excluded:"Excluded"};
 // The step an article is in, from the same source as the server (modules/lifecycle.js). Flag one_lifecycle; off keeps the old status checks.
 const LC=${WORK_STEP_SRC}, oneLc=()=>flagOnC("one_lifecycle");
-const todayStr=()=>istToday(), isOpenItem=a=>oneLc()?LC.isOpenWork(a):!["Complete","Full text needed"].includes(a.status);
-const isLateItem=a=>oneLc()?LC.isLateScreening(a,todayStr()):isOpenItem(a)&&a.dueAt&&a.dueAt<todayStr();
+const todayStr=()=>istToday(), isOpenItem=a=>oneLc()?LC.isOpenWork(a)||Boolean(a.ftw):!["Complete","Full text needed"].includes(a.status);
+const isLateItem=a=>a.ftw?a.ftw.due<todayStr():oneLc()?LC.isLateScreening(a,todayStr()):isOpenItem(a)&&a.dueAt&&a.dueAt<todayStr();
 const isDoneItem=a=>oneLc()?LC.isClosedWork(a):a.status==="Complete";
+// Full text needed as a tracked wait (flag fulltext_wait): the server adds ftw {owner,start,due,left} to each waiting article.
+const ftwOn=()=>flagOnC("fulltext_wait")&&oneLc(), myOpenCount=()=>(data.assignments||[]).filter(a=>a.ftw?a.ftw.owner===data.viewer.email:a.reviewer===data.viewer.email&&toScreen(a)).length;
+const arrivedTag=a=>a.fullTextArrived&&!a.disposition&&toScreen(a)?'<span class="badge green" title="'+esc("Stored "+istD(a.fullTextArrived.at)+(a.fullTextArrived.origin?", "+a.fullTextArrived.origin:"")+(a.fullTextArrived.note?". Earlier note: "+a.fullTextArrived.note:""))+'">Full text arrived</span>':"";
 const isWaitingItem=a=>oneLc()&&LC.isWaiting(a);
-const isUnassignedItem=a=>!a.reviewer&&(!oneLc()||LC.needsScreening(a));
+const isUnassignedItem=a=>a.ftw?!a.ftw.owner:!a.reviewer&&(!oneLc()||LC.needsScreening(a));
 const toScreen=a=>oneLc()?LC.needsScreening(a):a.status!=="Complete";
 const undecided=a=>!a.disposition&&(oneLc()?LC.needsScreening(a):a.status!=="Complete"&&a.status!=="Full text needed");
 // Screened: the screener has recorded a decision and it was not sent back (waiting for full text is not screened yet).
@@ -17765,7 +17827,7 @@ function molTable(list,removable,selectable){
 }
 function timelinesPanel(){
   const t=(data.config&&data.config.timelines)||{screenDays:2,qcDays:2,medicalDays:3,holidays:[],weekend:[0,6]};
-  return panel("Timelines",'<form class="grid" data-route="timelines-save"><label>Screen and route to QC<input type="number" name="screenDays" min="0" max="60" value="'+t.screenDays+'"></label><label>QC<input type="number" name="qcDays" min="0" max="60" value="'+t.qcDays+'"></label><label>Medical review<input type="number" name="medicalDays" min="0" max="60" value="'+t.medicalDays+'"></label><label class="wide">Holidays (dates, YYYY-MM-DD, separated by spaces)<textarea name="holidays" rows="2">'+esc((t.holidays||[]).join(" "))+'</textarea></label><div><button class="btn">Save timelines</button></div></form>',"Working days counted from the IRD, the day LiteraSift received an item. Weekends and listed holidays do not count. A molecule below can have its own days, and one item can be given a new date on the Planner.");
+  return panel("Timelines",'<form class="grid" data-route="timelines-save"><label>Screen and route to QC<input type="number" name="screenDays" min="0" max="60" value="'+t.screenDays+'"></label><label>QC<input type="number" name="qcDays" min="0" max="60" value="'+t.qcDays+'"></label><label>Medical review<input type="number" name="medicalDays" min="0" max="60" value="'+t.medicalDays+'"></label>'+(ftwOn()?'<label>Find the full text<input type="number" name="fullTextDays" min="0" max="60" value="'+(t.fullTextDays??5)+'"></label>':"")+'<label class="wide">Holidays (dates, YYYY-MM-DD, separated by spaces)<textarea name="holidays" rows="2">'+esc((t.holidays||[]).join(" "))+'</textarea></label><div><button class="btn">Save timelines</button></div></form>',"Working days counted from the IRD, the day LiteraSift received an item. Weekends and listed holidays do not count. A molecule below can have its own days, and one item can be given a new date on the Planner.");
 }
 function drugFinderHtml(){return '<div class="wide drugfind"><span class="sub">Find the drug by</span><span class="seg" role="group" aria-label="Search by">'+[["inn","INN"],["generic","Generic name"],["brand","Brand name"]].map(k=>'<button type="button" class="segb'+(drugKind===k[0]?" on":"")+'" data-drugkind="'+k[0]+'">'+k[1]+'</button>').join("")+'</span><div class="drugrow"><input id="dname" autocomplete="off" placeholder="'+({inn:"e.g. aciclovir",generic:"e.g. acyclovir sodium",brand:"e.g. Zovirax"})[drugKind]+'"><button type="button" class="btn" data-drugresolve="1">Look up</button></div><div id="drugcard"></div></div>';}
 let btState={client:""}, cpState={client:"",sel:null,last:null,out:""};
@@ -18206,7 +18268,7 @@ const roleChip=c=>{const m=c.r==="portfolio"?["Client manager","blue"]:ROLE_META
 function teamHtml(){
   const hosted=data.config.accounts,accts=(data.accounts||{}).users||{},today=todayStr(),away=p=>p.awayFrom&&p.awayFrom<=today&&(!p.awayUntil||p.awayUntil>=today);
   const all=data.profiles||[],has=(p,r)=>personRoles(p).some(c=>c.r===r),count=r=>all.filter(p=>p.active&&has(p,r)).length;
-  const load=p=>{const own=(data.assignments||[]).filter(a=>a.reviewer===p.email&&(oneLc()?LC.needsScreening(a):isOpenItem(a)&&!a.disposition)),qc=(data.assignments||[]).filter(a=>a.qc&&a.qc.reviewer===p.email&&a.qc.status==="pending"),cs=(data.cases||[]).filter(c=>c.assignee===p.email&&!c.archived&&c.status!=="Sent to PV Nexus"&&c.status!=="Closed: not a valid ICSR"),late=own.filter(isLateItem).length;return {open:own.length+qc.length+cs.length,late};};
+  const load=p=>{const own=(data.assignments||[]).filter(a=>a.ftw?a.ftw.owner===p.email:a.reviewer===p.email&&(oneLc()?LC.needsScreening(a):isOpenItem(a)&&!a.disposition)),qc=(data.assignments||[]).filter(a=>a.qc&&a.qc.reviewer===p.email&&a.qc.status==="pending"),cs=(data.cases||[]).filter(c=>c.assignee===p.email&&!c.archived&&c.status!=="Sent to PV Nexus"&&c.status!=="Closed: not a valid ICSR"),late=own.filter(isLateItem).length;return {open:own.length+qc.length+cs.length,late};};
   const q=teamState.q.trim().toLowerCase(),list=all.filter(p=>(!teamState.role||(teamState.role==="inactive"?(!p.active||away(p)):p.active&&has(p,teamState.role)))&&(!q||(p.name+" "+p.email).toLowerCase().includes(q)));
   const chip=(k,l,n)=>'<button type="button" class="fchip'+(teamState.role===k?" on":"")+'" data-teamrole="'+k+'">'+l+'<b>'+n+'</b></button>';
   const bar='<div class="fbar">'+chip("","Everyone",all.length)+chip("manager","Managers",count("manager"))+chip("screener","Screeners",count("screener"))+chip("qc","QC",count("qc"))+chip("medical_reviewer","Medical reviewers",count("medical_reviewer"))+chip("inactive","Away or inactive",all.filter(p=>!p.active||away(p)).length)+'</div>';
@@ -18364,7 +18426,7 @@ function ccMolRows(c,list){
       '<td>'+sel(w,"screener",w.owner)+'</td><td>'+sel(w,"qc",w.qcOwner)+'</td><td>'+sel(w,"medical",w.medicalOwner)+'</td>'+
       '<td><select class="cm-sel" data-wcfg="'+esc(wk(w))+'|priority" aria-label="Priority">'+[["high","High"],["normal","Normal"],["low","Low"]].map(o=>'<option value="'+o[0]+'"'+((w.priority||"normal")===o[0]?" selected":"")+'>'+o[1]+'</option>').join("")+'</select></td>'+
       '<td class="cm-act"><button type="button" class="btn outline sm" data-ccdays="1" title="Working days for this molecule">Days</button>'+(mgr?'<button type="button" class="btn outline sm" data-chpf="watch||'+esc(wk(w))+'" title="Move this molecule, its articles and cases to another client">Move</button>':"")+(mgr?'<button type="button" class="btn outline sm" style="color:var(--red)" data-ccdel="'+esc(wk(w))+'" data-ccname="'+esc(w.molecule)+'" data-ccclient="'+esc(c.name)+'" title="Delete this molecule: it is no longer searched; its articles stay in the Library">Remove</button>':"")+'</td></tr>'+
-      '<tr class="cm-days" hidden><td colspan="9"><span class="sub">Working days for '+esc(w.molecule)+' (empty uses the default '+tl.screenDays+' · '+tl.qcDays+' · '+tl.medicalDays+'):</span> <label class="cm-day">Screen'+num(w,"screenDays",tl.screenDays)+'</label><label class="cm-day">QC'+num(w,"qcDays",tl.qcDays)+'</label><label class="cm-day">Medical'+num(w,"medicalDays",tl.medicalDays)+'</label></td></tr>').join("")+
+      '<tr class="cm-days" hidden><td colspan="9"><span class="sub">Working days for '+esc(w.molecule)+' (empty uses the default '+tl.screenDays+' · '+tl.qcDays+' · '+tl.medicalDays+'):</span> <label class="cm-day">Screen'+num(w,"screenDays",tl.screenDays)+'</label><label class="cm-day">QC'+num(w,"qcDays",tl.qcDays)+'</label><label class="cm-day">Medical'+num(w,"medicalDays",tl.medicalDays)+'</label>'+(ftwOn()?' <label class="cm-day">Full text'+num(w,"fullTextDays",tl.fullTextDays??5)+'</label>':"")+'</td></tr>').join("")+
     '</tbody></table>'+(shown.length?"":'<div class="sub" style="padding:10px 0">No molecule matches.</div>')+'</div>';
 }
 // Client portal link: a read-only weekly page for the client. The link is shown once when made; only its hash is kept.
@@ -18581,6 +18643,7 @@ function clientsHtml(){
           '<span class="sub">at</span><input type="time" class="cc-time" data-cctime="'+esc(c.id)+'" value="'+esc(sc.time)+'" aria-label="Time"><span class="sub">India time</span><button type="button" class="btn sm" data-ccsched="'+esc(c.id)+'">Save schedule</button>'+
           '<label class="check cc-alerts" title="Pull and count by the date articles are added to PubMed, as PubMed alert emails (What is new for ...) do, instead of by publication date"><input type="checkbox" data-ccalerts="'+esc(c.id)+'"'+(alertsC(c)?" checked":"")+'>&nbsp;Count like PubMed alerts</label>'+
           '<label class="check cc-alerts" title="IRD (Day 0) = the day the article was pulled, or the day the weekly alert email reached the mailbox for its week (Sunday by default), whichever is earlier. Untick to always use the day pulled for this client."><input type="checkbox" data-ccird="'+esc(c.id)+'"'+(c.irdRule!=="pulled"?" checked":"")+'>&nbsp;IRD = pull day or '+(((data.config||{}).irdWeekday===1)?"Monday":"Sunday")+' mailbox day, whichever is earlier</label>'+
+          (ftwOn()?'<label class="cc-alerts" title="Who finds the full text when an article of this client is marked Full text needed">Full texts found by <select data-ftwwho="'+esc(c.id)+'"><option value="">the screener</option>'+(data.people||[]).map(p=>'<option value="'+esc(p.email)+'"'+(p.email===c.retrievalPerson?" selected":"")+'>'+esc(p.name||p.email)+'</option>').join("")+'</select></label>':"")+
           '<label class="cc-alerts" title="One article can be found by two searches of this client, such as Calcium and Calcium chloride. It is always screened once; this only changes how it is counted per drug.">Overlapping searches <select data-ccoverlap="'+esc(c.id)+'"><option value="default"'+(!c.overlap?" selected":"")+'>default ('+(((data.config||{}).overlapDefault||"each")==="once"?"once":"every drug")+')</option><option value="each"'+(c.overlap==="each"?" selected":"")+'>count under every drug (like alert emails)</option><option value="once"'+(c.overlap==="once"?" selected":"")+'>count once, most specific drug</option></select></label>'+
           '<span class="sub">'+(on?'Next pull: <b>'+esc(ccNextText(c))+'</b>. Each pull brings in every day not yet pulled, '+(alertsC(c)?"by the date articles were added to PubMed (like PubMed alert emails)":"by publication date")+'.':"Paused: switch the client on to pull on this schedule.")+'</span></div>';})():"")+
         (mgr?ssBulkHtml(c.id,"cc")+ccReportHtml(c)+ccMrHtml(c)+ccQcHtml(c)+ccClockHtml(c)+ccReasonsHtml(c)+ccPortalHtml(c):"")+'<details class="optrow2"><summary>Remembered alert searches</summary><div data-ammap="'+esc(c.id)+'"></div></details><div class="bar" style="margin:4px 0 8px"><i style="width:'+pct+'%"></i></div><div data-cclist="'+esc(c.id)+'">'+ccMolRows(c,mols)+'</div></div>':"")+'</section>';
@@ -18607,15 +18670,15 @@ function navStrip(navTabs,open){let el=$("tabstrip");const top=document.querySel
 function render() {
   const manager=data.viewer.role==="manager";
   if(!live.started){live.started=true;setTimeout(livePoll,1200);}else setTimeout(liveChip,0);
-  const tabs=(manager?["This Week","Dashboard","Insights","Planner","My Desk","Search & Pull","Library","My Queue","Screened","Allocation","All Assignments","Clients","Synchrony","Line Listing","Batches","Watchlists","Background tasks"].concat(flagOnC("coverage_certificate")||flagOnC("query_governance")||flagOnC("frozen_pack")?["Closeout"]:[]).concat(flagOnC("adjudication")?["Review board"]:[]).concat(flagOnC("client_policy")?["Labels & policy"]:[]).concat(flagOnC("signal_register")?["Signals"]:[]).concat(flagOnC("ops_readiness")?["Operations"]:[]).concat(["Team","Admin","Audit","Settings"]):["Dashboard","Insights","Planner","My Desk","Search & Pull","Library","My Queue","Screened","Synchrony","Line Listing","Watchlists","Background tasks"].concat(data.clientAdmin?["Clients"]:[]).concat(flagOnC("adjudication")?["Review board"]:[]).concat(flagOnC("signal_register")&&canMedical()?["Signals"]:[]).concat(flagOnC("ops_readiness")?["Operations"]:[])).concat(["Search","Discover"]).concat(canMedical()||(data.viewerRoles||[]).includes("qc")?["Archive"]:[]).concat(data.config.accounts?["Account"]:[]);
+  const tabs=(manager?["This Week","Dashboard","Insights","Planner","My Desk","Search & Pull","Library","My Queue","Screened"].concat(ftwOn()?["Full Text"]:[]).concat(["Allocation","All Assignments","Clients","Synchrony","Line Listing","Batches","Watchlists","Background tasks"]).concat(flagOnC("coverage_certificate")||flagOnC("query_governance")||flagOnC("frozen_pack")?["Closeout"]:[]).concat(flagOnC("adjudication")?["Review board"]:[]).concat(flagOnC("client_policy")?["Labels & policy"]:[]).concat(flagOnC("signal_register")?["Signals"]:[]).concat(flagOnC("ops_readiness")?["Operations"]:[]).concat(["Team","Admin","Audit","Settings"]):["Dashboard","Insights","Planner","My Desk","Search & Pull","Library","My Queue","Screened"].concat(ftwOn()?["Full Text"]:[]).concat(["Synchrony","Line Listing","Watchlists","Background tasks"]).concat(data.clientAdmin?["Clients"]:[]).concat(flagOnC("adjudication")?["Review board"]:[]).concat(flagOnC("signal_register")&&canMedical()?["Signals"]:[]).concat(flagOnC("ops_readiness")?["Operations"]:[])).concat(["Search","Discover"]).concat(canMedical()||(data.viewerRoles||[]).includes("qc")?["Archive"]:[]).concat(data.config.accounts?["Account"]:[]);
   if(!navState.init){navState.init=true;const h=decodeURIComponent(location.hash.slice(1));if(h&&tabs.includes(h))tab=h;}
   if(!tabs.includes(tab))tab=tabs[0];
   if(navState.last!==tab){const url="#"+encodeURIComponent(tab);try{if(navState.last===undefined||navState.pop)history.replaceState({tab},"",url);else history.pushState({tab},"",url);}catch(e){}if(navState.last!==undefined&&!navState.pop)window.scrollTo(0,0);navState.pop=false;navState.last=tab;}
   libNumbers=null;
   const items=data.assignments, mine=items.filter(a=>a.reviewer===data.viewer.email);
-  const open=mine.filter(toScreen).length;
+  const open=myOpenCount();
   $("identity").innerHTML="<b>"+esc(data.viewer.name)+"</b><small>"+esc(data.viewer.email)+" · "+esc(data.viewer.role)+"</small>";
-  const NAVG={"This Week":0,Dashboard:0,Insights:0,Planner:0,Allocation:0,"My Desk":1,"My Queue":1,Screened:1,Synchrony:1,"Line Listing":1,"All Assignments":1,"Review board":1,Signals:0,Operations:1,"Search & Pull":2,Search:2,Discover:2,Library:2,Batches:2,Watchlists:2,"Background tasks":2,Closeout:2,"Labels & policy":2,Archive:2,Clients:3,Team:3,Admin:3,Audit:3,Settings:3,Account:3}, NAVL=["Plan","Work","Sources","Team and settings"];curTabs=tabs;
+  const NAVG={"This Week":0,Dashboard:0,Insights:0,Planner:0,Allocation:0,"My Desk":1,"My Queue":1,Screened:1,"Full Text":1,Synchrony:1,"Line Listing":1,"All Assignments":1,"Review board":1,Signals:0,Operations:1,"Search & Pull":2,Search:2,Discover:2,Library:2,Batches:2,Watchlists:2,"Background tasks":2,Closeout:2,"Labels & policy":2,Archive:2,Clients:3,Team:3,Admin:3,Audit:3,Settings:3,Account:3}, NAVL=["Plan","Work","Sources","Team and settings"];curTabs=tabs;
   const navTabs=tabs.map((x,i)=>[x,i]).sort((a,b)=>(NAVG[a[0]]||0)-(NAVG[b[0]]||0)||a[1]-b[1]).map(x=>x[0]);
   let lastG=-1;
   $("nav").innerHTML=navTabs.map(x=>{const g=NAVG[x]||0,head=g!==lastG?'<div class="navlabel">'+NAVL[g]+'</div>':"";lastG=g;return head+'<button class="navbtn" title="'+x+'" data-tab="'+x+'" '+(x===tab?'aria-current="page"':'')+'>'+ic(x)+'<span class="nl">'+x+'</span>'+(x==="My Queue"&&open?'<span class="n">'+open+"</span>":"")+'</button>';}).join("");
@@ -18746,6 +18809,7 @@ function render() {
   if(tab==="Closeout") html='<div id="cobox"></div>';
   if(tab==="Review board") html='<div id="p1board"></div>';
   if(tab==="Labels & policy") html='<div id="p1labels"></div>';
+  if(tab==="Full Text") html='<div id="ftwbox"></div>';
   if(tab==="Signals") html='<div id="p2signals"></div>';
   if(tab==="Operations") html='<div id="p2ops"></div>';
   if(tab==="Watchlists"&&!manager) html='<div id="autobox"><div class="skel"></div></div>';
@@ -19072,7 +19136,7 @@ document.addEventListener("click",event=>{
     return;
   }
   if(target.dataset.ftupload||target.dataset.ftpaste){
-    const id=target.dataset.ftupload||target.dataset.ftpaste, done=r=>{message("Full text added"+(r.textRead?"; "+r.events+" event"+(r.events===1?"":"s")+" detected.":". Its text could not be read, so events come from the abstract."));return refresh().then(()=>{const open=document.querySelector('[data-review="'+active.id+'"]');if(open){$("dialog").close();open.click();}});};
+    const id=target.dataset.ftupload||target.dataset.ftpaste, done=r=>{message("Full text added"+(r.returned?". The article is back in screening":"")+(r.textRead?"; "+r.events+" event"+(r.events===1?"":"s")+" detected.":". Its text could not be read, so events come from the abstract."));return refresh().then(()=>{const open=document.querySelector('[data-review="'+active.id+'"]');if(open){$("dialog").close();open.click();}});};
     if(target.dataset.ftpaste){target.disabled=true;api("fulltext-upload",{pmid:id,text:$("ftpaste").value}).then(done).catch(e=>message(e.message,true)).finally(()=>{target.disabled=false;});return;}
     const file=$("ftfile").files[0];if(!file){message("Choose a PDF or XML file first.",true);return;}
     if(file.size>20000000){message("That file is larger than 20 MB.",true);return;}
@@ -19810,7 +19874,7 @@ async function portalPage(request, env, path) {
 }
 // LiteraSift 3.0: the design tokens (--ls-*) and the 3.0 workspace script are added after the main page script. They are joined here, outside
 // the page template, so the script source needs no template escaping; a replacer function keeps "$" sequences in it literal.
-const appPage = html.replace("</script></html>", () => "</script><style>" + tokensCss(":root") + WORKBENCH_CSS + OPS_CSS + P1_CSS + P2_CSS + P4_CSS + MOBILE_CSS + "</style><script>" + WORKBENCH_SCRIPT + "</script><script>" + OPS_SCRIPT + "</script><script>" + P1_SCRIPT + "</script><script>" + P2_SCRIPT + P3_SCRIPT + P4_SCRIPT + MOBILE_SCRIPT + "</script></html>");
+const appPage = html.replace("</script></html>", () => "</script><style>" + tokensCss(":root") + WORKBENCH_CSS + OPS_CSS + P1_CSS + P2_CSS + P4_CSS + FULLTEXT_CSS + MOBILE_CSS + "</style><script>" + WORKBENCH_SCRIPT + "</script><script>" + OPS_SCRIPT + "</script><script>" + P1_SCRIPT + "</script><script>" + P2_SCRIPT + P3_SCRIPT + P4_SCRIPT + FULLTEXT_SCRIPT + MOBILE_SCRIPT + "</script></html>");
 // P2: the light queue page (fast_queue flag). It carries no data; the list comes from /api/p2/queue.
 const QUEUE_PAGE = queuePage(tokensCss(":root"));
 export default {

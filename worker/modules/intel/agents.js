@@ -140,7 +140,7 @@ export const operationsAgent = {
     const items = state.assignments || []; budget.take(Math.min(items.length, 1));
     const events = deps.lifecycleEvents ? await deps.lifecycleEvents(7) : [];
     const eventAt = latestEventAt(events);
-    const ex = exceptionsOf(state, items, { now, eventAt }), bn = bottlenecksOf(state, items, { now, eventAt, events, defaultCapacity:deps.defaultCapacity || 100 });
+    const ex = exceptionsOf(state, items, { now, eventAt, ...(deps.waitOf ? { waitOf:a => deps.waitOf(state, a) } : {}) }), bn = bottlenecksOf(state, items, { now, eventAt, events, defaultCapacity:deps.defaultCapacity || 100 });
     const findings = [];
     const sev = { inconsistent:"high", overdue:"high", no_owner:"medium", qc_returned_waiting:"medium", stuck:"low", full_text_waiting:"low" };
     for (const [kind, n] of Object.entries(ex.counts)) if (n > 0) {

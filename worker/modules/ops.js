@@ -39,17 +39,17 @@ export function ownerOf(a, s = reviewState(a)) {
 }
 
 // One row per item that needs attention, with every reason that applies. `eventAt`: Map of item id -> time of its newest lifecycle event.
-export function exceptionsOf(state, items, { now = Date.now(), eventAt = null, ...limits } = {}) {
+export function exceptionsOf(state, items, { now = Date.now(), eventAt = null, waitOf = () => null, ...limits } = {}) {
   const L = { ...EXCEPTION_DEFAULTS, ...Object.fromEntries(Object.entries(limits).filter(([, v]) => Number.isFinite(v) && v >= 0)) };
   const out = [], step = stepOf(state);
   for (const a of items) {
     if (a.archived) continue;
     const s = step(a); if (s === "closed" || s === "removed") continue;
-    const kinds = [], since = stateSince(a, eventAt), age = days(since, now), owner = ownerOf(a, s);
+    const kinds = [], since = stateSince(a, eventAt), age = days(since, now), wait = waitOf(a), owner = wait ? wait.owner : ownerOf(a, s), dueAt = wait ? wait.due : a.dueAt;
     const issues = reviewIssues(a).filter(x => x !== "no_client");
     if (issues.length) kinds.push("inconsistent");
-    if (a.dueAt && ms(a.dueAt) < now) kinds.push("overdue");
-    if ((s === "qc_pending" || s === "medical_review" || s === "screening" || s === "qc_returned") && !owner) kinds.push("no_owner");
+    if (dueAt && ms(dueAt) < now) kinds.push("overdue");
+    if ((s === "qc_pending" || s === "medical_review" || s === "screening" || s === "qc_returned" || wait) && !owner) kinds.push("no_owner");
     if (s === "qc_returned" && (days(ms(a.qc?.decidedAt), now) ?? age ?? 0) >= L.returnedDays) kinds.push("qc_returned_waiting");
     if (s === "full_text_needed" && (days(ms(a.disposition?.at), now) ?? age ?? 0) >= L.fullTextDays) kinds.push("full_text_waiting");
     if (["unallocated", "screening", "qc_pending", "medical_review"].includes(s) && age !== null && age >= L.stuckDays) kinds.push("stuck");
@@ -58,7 +58,7 @@ export function exceptionsOf(state, items, { now = Date.now(), eventAt = null, .
     const art = state.articles?.[a.pmid] || {};
     out.push({ id:String(a.id), articleId:String(a.pmid), title:String(art.title || "").slice(0, 300), client:String(a.portfolio || ""), state:s, ...(owner ? { owner } : {}),
       kinds, ...(issues.length ? { issues } : {}), ...(Number.isFinite(since) ? { since:new Date(since).toISOString() } : {}), ageDays:age ?? 0,
-      ...(a.dueAt ? { dueAt:String(a.dueAt) } : {}),
+      ...(dueAt ? { dueAt:String(dueAt) } : {}),
       ...(s === "qc_returned" && (a.qc?.code || a.qc?.note) ? { qcReturn:{ ...(a.qc.code ? { code:String(a.qc.code) } : {}), ...(a.qc.note ? { note:String(a.qc.note).slice(0, 300) } : {}), rounds:Number(a.qc.rounds) || 0 } } : {}) });
   }
   out.sort((x, y) => RANK[x.kinds[0]] - RANK[y.kinds[0]] || y.ageDays - x.ageDays || (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));

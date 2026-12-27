@@ -18,15 +18,15 @@ function ownerOf(a, s = reviewState(a)) {
   if (s === "closed") return "";
   return a.reviewer || "";
 }
-export function toReview(state, a) {
-  const s = stepOf(state)(a), clientId = (state.clients || []).find(c => c.name === a.portfolio)?.id;
+export function toReview(state, a, wait = null) {
+  const s = stepOf(state)(a), owner = wait ? wait.owner : ownerOf(a, s), dueAt = wait ? wait.due : a.dueAt, clientId = (state.clients || []).find(c => c.name === a.portfolio)?.id;
   const d = a.disposition && typeof a.disposition === "object" && a.disposition.value ? a.disposition : null;
   return {
     id:String(a.id), articleId:String(a.pmid), client:String(a.portfolio || ""), ...(clientId ? { clientId } : {}), molecules:(a.molecules || []).map(String),
-    state:s, legacyStatus:String(a.status || ""), ...(ownerOf(a, s) ? { owner:ownerOf(a, s) } : {}),
+    state:s, legacyStatus:String(a.status || ""), ...(owner ? { owner } : {}),
     ...(a.reviewer ? { screener:a.reviewer } : {}), ...(a.qc?.reviewer ? { qcReviewer:a.qc.reviewer } : {}), ...(a.medicalReviewer ? { medicalReviewer:a.medicalReviewer } : {}),
     ...(d && ["excluded", "aggregate_safety", "potential_icsr", "full_text_needed"].includes(d.value) ? { decision:{ value:d.value, ...(d.by ? { by:String(d.by) } : {}), ...(d.at ? { at:String(d.at) } : {}), ...(d.note || d.comment ? { note:String(d.note || d.comment).slice(0, 8000) } : {}) } } : {}),
-    qcRounds:Number(a.qc?.rounds) || 0, ...(a.dueAt ? { dueAt:String(a.dueAt) } : {}),
+    qcRounds:Number(a.qc?.rounds) || 0, ...(dueAt ? { dueAt:String(dueAt) } : {}),
     signed:Boolean((a.signatures || []).some(x => !x.superseded)), rev:recordRev(a),
   };
 }
@@ -76,7 +76,7 @@ const SORTS = {
 
 // ctx: { state, viewer, email, manager, mayAccess, caseVisible, rolesIn, flagOn, json, bucket, defaultCapacity }
 export async function v3Api(request, path, ctx) {
-  const { state, viewer, manager, json } = ctx;
+  const { state, viewer, manager, json } = ctx, waitOf = a => ctx.waitOf ? ctx.waitOf(state, a) : null;
   if (!ctx.flagOn(state, "v3_api")) return json({ error:"The 3.0 API is switched off (feature flag v3_api)." }, 403);
   if (request.method !== "GET") return json({ error:"The 3.0 API is read-only in this release." }, 405);
   const url = new URL(request.url);
@@ -92,7 +92,7 @@ export async function v3Api(request, path, ctx) {
         if (a.archived || !ctx.mayAccess(state, viewer, a)) continue;
         if (q.client && a.portfolio !== q.client && (state.clients || []).find(c => c.id === q.client)?.name !== a.portfolio) continue;
         if (q.molecule && !(a.molecules || []).includes(q.molecule)) continue;
-        const r = toReview(state, a);
+        const r = toReview(state, a, waitOf(a));
         if (q.state && r.state !== q.state) continue;
         if (q.owner && r.owner !== q.owner) continue;
         const art = state.articles?.[a.pmid] || {};
@@ -116,7 +116,7 @@ export async function v3Api(request, path, ctx) {
       const id = decodeURIComponent(path.slice("/api/v3/reviews/".length));
       const a = (state.assignments || []).find(x => String(x.id) === id);
       if (!a || !ctx.mayAccess(state, viewer, a)) return out({ error:"Review unavailable." }, 404);
-      const r = Review.parse(toReview(state, a));
+      const r = Review.parse(toReview(state, a, waitOf(a)));
       const roles = ctx.rolesIn(state, ctx.email, a.portfolio), role = manager ? "manager" : roles.has("medical_reviewer") ? "medical_reviewer" : roles.has("qc") ? "qc" : "screener";
       const events = ctx.bucket ? await readLifecycle(ctx.bucket, { days:Math.min(90, Number(url.searchParams.get("days")) || 30), entityId:id, limit:200 }) : [];
       return out({ review:r, issues:reviewIssues(a), next:nextStates("review", r.state, role, r.owner === ctx.email), events, decisions:decisionsOf(a),
@@ -154,13 +154,13 @@ export async function v3Api(request, path, ctx) {
       const num = k => { const v = url.searchParams.get(k); return v === null || v === "" ? undefined : Number(v); };
       const now = Date.now(), all = ctx.bucket ? await readLifecycle(ctx.bucket, { days:30, limit:100000 }) : [], eventAt = latestEventAt(all);
       // A manager sees every item they may access; anyone else sees the items they are the one to act on.
-      const items = (state.assignments || []).filter(a => !a.archived && ctx.mayAccess(state, viewer, a) && (manager || opsOwner(a) === ctx.email));
+      const items = (state.assignments || []).filter(a => !a.archived && ctx.mayAccess(state, viewer, a) && (manager || (waitOf(a) || { owner:opsOwner(a) }).owner === ctx.email));
       if (bott) {
         const windowDays = Math.max(1, Math.min(30, num("days") || 7)), cut = new Date(now - windowDays * 86400000).toISOString();
         return out(bottlenecksOf(state, items, { now, eventAt, events:all.filter(e => e.at >= cut), windowDays, defaultCapacity:ctx.defaultCapacity || 100 }));
       }
       const q = readQuery(url), kind = url.searchParams.get("kind") || "";
-      const res = exceptionsOf(state, items, { now, eventAt, stuckDays:num("stuckDays"), returnedDays:num("returnedDays"), fullTextDays:num("fullTextDays") });
+      const res = exceptionsOf(state, items, { now, eventAt, waitOf, stuckDays:num("stuckDays"), returnedDays:num("returnedDays"), fullTextDays:num("fullTextDays") });
       const list = kind ? res.items.filter(r => r.kinds.includes(kind)) : res.items;
       return out({ ...page(list, q), counts:res.counts, limits:res.limits, kinds:EXCEPTION_KINDS.map(([id, label]) => ({ id, label })), scope:manager ? "all" : "mine" });
     }

@@ -52,15 +52,15 @@ export function queueQueryString(f) {
 
 // Index of one state version: per assignment its stage, search text and sort keys. Kept for the newest version only.
 let cache = { tag: "", index: null };
-export function queueIndex(state, tag = "", { clientOf = a => a.client || "" } = {}) {
+export function queueIndex(state, tag = "", { clientOf = a => a.client || "", waitOf = () => null } = {}) {
   if (tag && cache.tag === tag && cache.index) return cache.index;
   // With one_lifecycle on, "open" and "overdue" follow the shared rule; otherwise everything that is not closed.
   const byId = new Map(), step = stepOf(state), one = oneLifecycle(state);
   for (const a of state.assignments || []) {
     if (a.archived) continue;
-    const stage = step(a), art = state.articles?.[a.pmid] || {};
+    const stage = step(a), wait = waitOf(a), art = state.articles?.[a.pmid] || {};
     byId.set(a.id, {
-      a, art, stage, open: one ? isOpenStep(stage) : stage !== "closed", canBeLate: one ? isScreenStep(stage) : stage !== "closed", one, client: clientOf(a) || "",
+      a, art, stage, wait, due: String((wait ? wait.due : a.dueAt) || "").slice(0, 10), open: one ? Boolean(wait) || isOpenStep(stage) : stage !== "closed", canBeLate: one ? Boolean(wait) || isScreenStep(stage) : stage !== "closed", one, client: clientOf(a) || "",
       text: [a.pmid, art.title, art.journal, ...(a.molecules || [])].map(x => String(x || "").toLowerCase()).join(" \u0001 "),
       mols: (a.molecules || []).map(m => String(m).toLowerCase()),
       title: String(art.title || "").toLowerCase(), pulled: String(art.pullAt || a.assignedAt || a.createdAt || ""),
@@ -78,7 +78,7 @@ export function queueItems(index, f, { may, me, today }) {
   for (const x of index.byId.values()) {
     const a = x.a;
     if (!may(a)) continue;
-    if (f.scope === "mine" && !isMine(a, x.stage, me)) continue;
+    if (f.scope === "mine" && !(x.wait ? Boolean(me) && x.wait.owner === me : isMine(a, x.stage, me))) continue;
     // Asking for the waiting step by name shows it, although waiting is not open work.
     if (f.open && !x.open && !(x.one && f.stage === "full_text_needed")) continue;
     if (f.stage && x.stage !== f.stage) continue;
@@ -87,13 +87,13 @@ export function queueItems(index, f, { may, me, today }) {
     if (f.molecule && !x.mols.includes(f.molecule)) continue;
     if (f.reviewer && String(a.reviewer || "").toLowerCase() !== f.reviewer) continue;
     if (f.due === "overdue" && x.one && !x.canBeLate) continue;
-    if (f.due) { const d = String(a.dueAt || "").slice(0, 10);
+    if (f.due) { const d = x.due;
       if (f.due === "none" ? Boolean(d) : !d || (f.due === "overdue" ? !(d < today) : f.due === "today" ? d !== today : !(d >= today && d <= week))) continue; }
     if (f.q && !x.text.includes(f.q)) continue;
     out.push(x);
   }
   const k = f.sort, sgn = f.dir === "desc" ? -1 : 1;
-  const key = x => k === "due" ? String(x.a.dueAt || "9999") : k === "pulled" ? x.pulled : k === "title" ? x.title : String(x.a.pmid).padStart(12, "0");
+  const key = x => k === "due" ? (x.due || "9999") : k === "pulled" ? x.pulled : k === "title" ? x.title : String(x.a.pmid).padStart(12, "0");
   out.sort((p, q) => { const a = key(p), b = key(q); return (a < b ? -1 : a > b ? 1 : 0) * sgn || (p.a.id < q.a.id ? -1 : p.a.id > q.a.id ? 1 : 0); });
   return out;
 }
@@ -109,7 +109,7 @@ export function queueRow(x, { clientName, personName, today }) {
   return { id: a.id, pmid: String(a.pmid), title: String(art.title || "PMID " + a.pmid).slice(0, 220), journal: String(art.journal || "").slice(0, 80), date: String(art.date || "").slice(0, 12),
     client: clientName(x.client), clientId: x.client, molecules: (a.molecules || []).slice(0, 4), stage: x.stage, stageLabel: STAGE_LABEL[x.stage] || x.stage, status: a.status || "",
     disposition: a.disposition?.value || "", reviewer: a.reviewer ? personName(a.reviewer) : "", qc: a.qc?.status || "",
-    dueAt: a.dueAt ? String(a.dueAt).slice(0, 10) : "", overdue: Boolean(a.dueAt && String(a.dueAt).slice(0, 10) < today && x.canBeLate) };
+    dueAt: x.due, overdue: Boolean(x.due && x.due < today && x.canBeLate), ...(x.wait ? { owner: x.wait.owner ? personName(x.wait.owner) : "" } : {}) };
 }
 // Totals for the charts, from exactly the filtered items.
 export function queueStats(items, { clientName, today }) {
@@ -118,7 +118,7 @@ export function queueStats(items, { clientName, today }) {
     byStage: by(x => x.stage).map(r => ({ ...r, label: STAGE_LABEL[r.key] || r.key })),
     byDisposition: by(x => x.a.disposition?.value || "none").map(r => ({ ...r, label: (DISPOSITIONS.find(d => d[0] === r.key) || [r.key, r.key])[1] })),
     byClient: by(x => x.client).slice(0, 12).map(r => ({ ...r, label: clientName(r.key) })),
-    overdue: items.filter(x => x.a.dueAt && String(x.a.dueAt).slice(0, 10) < today && x.canBeLate).length };
+    overdue: items.filter(x => x.due && x.due < today && x.canBeLate).length };
 }
 export function addDaysIso(d, n) { const t = new Date(d + "T00:00:00Z"); t.setUTCDate(t.getUTCDate() + n); return t.toISOString().slice(0, 10); }
 

@@ -42,7 +42,7 @@ export function mobileClient() {
     let nav = byId("mwnav"); if (!nav) { nav = make("nav", { id:"mwnav", "aria-label":"Main tabs" }); document.body.appendChild(nav);
       nav.addEventListener("click", e => { const b = e.target.closest("button"); if (!b) return; if (b.dataset.mwtab) goTo(b.dataset.mwtab); else openMenu(); }); }
     const tabs = ["My Queue", "My Desk", curTabs.includes("All Assignments") ? "All Assignments" : "Screened"].filter(t => curTabs.includes(t));
-    const mine = (data.assignments || []).filter(a => a.reviewer === data.viewer.email && toScreen(a)).length;
+    const mine = myOpenCount();
     nav.innerHTML = tabs.map(t => '<button type="button" data-mwtab="' + t + '"' + (t === tab ? ' aria-current="page"' : "") + ">" + ICON[t] + "<span>" + SHORT[t] + "</span>" + (t === "My Queue" && mine ? '<b aria-label="' + mine + ' to screen">' + (mine > 99 ? "99+" : mine) + "</b>" : "") + "</button>").join("") +
       '<button type="button"' + (tabs.includes(tab) ? "" : ' aria-current="page"') + ">" + ICON.menu + "<span>Menu</span></button>";
   }
