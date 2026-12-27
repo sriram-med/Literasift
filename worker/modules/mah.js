@@ -10,6 +10,7 @@ export const LAURUS_MAH = ["Ghana", "Ethiopia", "Malawi", "Uganda", "Zimbabwe", 
 const EXTRA = [
   ["Malawi", ["malawian"]], ["Zimbabwe", ["zimbabwean"]], ["Congo", ["democratic republic of the congo", "democratic republic of congo", "republic of the congo", "republic of congo", "dr congo", "d.r. congo", "congo-brazzaville", "congo-kinshasa", "congolese"]],
   ["Mozambique", ["mozambican"]], ["Zambia", ["zambian"]], ["Myanmar", ["burma", "burmese"]], ["Uzbekistan", ["uzbek"]], ["Kazakhstan", ["kazakh"]], ["Kyrgyzstan", ["kyrgyz republic", "kyrgyz"]], ["Namibia", ["namibian"]],
+  ["Burkina Faso", ["burkinabe"]], ["Cameroon", ["cameroun", "cameroonian"]],
   ["Ivory Coast", ["cote d'ivoire", "cote divoire", "cote d ivoire", "ivorian"]], ["Moldova", ["moldovan"]], ["Cambodia", ["cambodian"]], ["Antigua and Barbuda", ["antigua & barbuda", "antigua", "barbuda"]], ["Bahamas", ["bahamian"]], ["Barbados", ["barbadian"]], ["Belize", ["belizean"]],
   ["Dominica", []], ["Grenada", ["grenadian"]], ["Guyana", ["guyanese"]], ["Haiti", ["haitian"]], ["Jamaica", ["jamaican"]], ["Montserrat", []], ["Saint Kitts and Nevis", ["st kitts and nevis", "st. kitts and nevis", "saint kitts", "st kitts", "st. kitts", "nevis"]], ["Saint Lucia", ["st lucia", "st. lucia"]],
   ["Saint Vincent and the Grenadines", ["st vincent and the grenadines", "st. vincent and the grenadines", "saint vincent and grenadines", "grenadines"]], ["Suriname", ["surinamese"]], ["Trinidad and Tobago", ["trinidad & tobago", "trinidad", "tobago", "trinidadian"]],
@@ -60,5 +61,6 @@ export function createMah(table) {
   const words = countries => [...new Set(countries.flatMap(c => [c, ...(EXTRA.find(x => x[0] === c)?.[1] || []).filter(w => !demonym.has(plain(w)) && w.length > 4)]))];
   return { parse, check, words };
 }
-// A saved list wins, also an empty one (no restriction). Without one, a client called Laurus starts with the owner's list.
-export const mahCountriesOf = client => Array.isArray(client?.mahCountries) ? client.mahCountries : /\blaurus\b/i.test(client?.name || "") ? LAURUS_MAH : [];
+// A product list (mah-list.js) comes first: its countries together. Then a saved country list, also an empty one (no restriction).
+// Without either, a client called Laurus starts with the owner's list.
+export const mahCountriesOf = client => client?.mahList?.rows ? [...new Set(client.mahList.rows.flatMap(r => r.countries))] : Array.isArray(client?.mahCountries) ? client.mahCountries : /\blaurus\b/i.test(client?.name || "") ? LAURUS_MAH : [];

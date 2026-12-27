@@ -45,6 +45,7 @@ import { ASSIGNMENTS_SCRIPT, ASSIGNMENTS_CSS } from "./modules/assignments-clien
 import { ASSISTANT_SCRIPT, ASSISTANT_CSS } from "./modules/assistant-client.js";
 import { createAssistant } from "./modules/assistant.js";
 import { createMah, mahCountriesOf } from "./modules/mah.js";
+import { createMahList, ingredientsOf } from "./modules/mah-list.js";
 import { createSafetyEngine, parseQuestion, drugQuery, countryQuery, wordQuery, GOALS } from "./modules/safety-engine.js";
 import * as OPS from "./modules/ops.js";
 import * as LEASES from "./modules/leases.js";
@@ -1170,7 +1171,7 @@ async function lookbackSweep(env, cfg, st, w, through) {
   const own = queryFieldFor(st, w), days = Math.max(own === AUTO_FIELD ? SWEEP_DAYS : 0, Number(c?.lookbackDays) || overlapDays({ overlap:st.settings?.lookback }, every));
   const rng = pullRange(st, w), from = [addDays(through, -days), rng.from].filter(isDate).sort().pop(), to = rng.until && rng.until < through ? rng.until : through;
   if (from > to) return { from, to, found:0, added:0 };
-  const spec = searchSpec(st, w, {}), fields = flagOn(st, "multi_date_lookback") ? uniq([own, ...LOOKBACK_FIELDS].filter(f => DATE_FIELDS[f] || f === "any")) : [own];
+  const spec = searchSpec(st, w, {}), fields = flagOn(st, "multi_date_lookback") || c?.lookbackDates === "all" ? uniq([own, ...LOOKBACK_FIELDS].filter(f => DATE_FIELDS[f] || f === "any")) : [own];
   const routes = new Map(); let incomplete = 0;
   for (const f of fields) {
     const got = await findAllIds(cfg, spec.query, f, from, to);
@@ -1188,7 +1189,9 @@ async function lookbackSweep(env, cfg, st, w, through) {
     // Which date field found each recovered article, kept on the article for the coverage report.
     await write(env, data => { for (const id of batch) { const a = data.articles[id]; if (!a) continue; a.discovery = { routes:uniq([...(a.discovery?.routes || []), ...(routes.get(id) || [])]), by:"lookback", at:new Date().toISOString(), window:from + " to " + to }; } });
   }
-  return { from, to, fields, found:fresh.length, added, recovered, remaining:Math.max(0, fresh.length - batch.length), incomplete };
+  // What the other dates alone found: the figure the four-date pilot is judged by.
+  const otherDates = fresh.filter(id => !(routes.get(id) || []).includes(own)).length;
+  return { from, to, fields, found:fresh.length, otherDates, added, recovered, remaining:Math.max(0, fresh.length - batch.length), incomplete };
 }
 // ---- Search engine tools (/api/se/*): coverage heatmap and gaps, external list reconciliation, strategy comparison, branch diagnostics,
 // retrieval manifests and the daily report. Managers only. Every answer states what was searched; nothing here claims complete coverage.
@@ -1293,10 +1296,13 @@ async function seApi(env, state, cfg, op, body, email) {
     if (!ids.length) return json({ error:"No PMIDs found in that list." }, 400);
     if (ids.length > 5000) return json({ error:"The list has " + ids.length + " PMIDs; reconcile at most 5,000 at a time." }, 400);
     const client = String(body.client || ""), only = String(body.molecule || "");
-    const watches = state.watches.filter(w => w.molecule && (client ? w.client === client : true) && (!only || watchKey(w) === only || w.molecule === only)).slice(0, 25);
+    const watches = state.watches.filter(w => w.molecule && (client ? w.client === client : true) && (!only || watchKey(w) === only || w.molecule === only)), SE_WATCHES = 40, skipped = watches.splice(SE_WATCHES).length;
     if (!watches.length) return json({ error:"Choose a client or molecule with a saved search." }, 400);
     const to = isDate(body.to) ? body.to : pullThrough(state), from = isDate(body.from) ? body.from : addDays(to, -6);
-    const rows = await seExternalReconcile(env, state, cfg, { ids, watches, from, to }), summary = reconcileSummary(rows);
+    const rows = await seExternalReconcile(env, state, cfg, { ids, watches, from, to });
+    // A list too long to check against every molecule says so: "not in any search" would then be a guess.
+    if (skipped) for (const x of rows) if (x.class === "external out-of-scope record" || x.class === "query mismatch") Object.assign(x, { class:"not yet resolved", label:SPEC_CLASS["not yet resolved"], detail:"Checked against " + SE_WATCHES + " molecules; " + skipped + " more were not checked. Compare them one molecule at a time" });
+    const summary = reconcileSummary(rows);
     let recovered = null;
     if (body.recover === true) {
       recovered = [];
@@ -3679,7 +3685,10 @@ function countryFromAffiliation(text) {
 }
 // MAH countries of a client (flag mah_filter, worker/modules/mah.js): whether an article is tied to one of them. Only for clients that have a list.
 const MAH = createMah(COUNTRIES.map(([name, , aliases, demonyms]) => [name, aliases, demonyms]));
-function mahLists(state) { return new Map(flagOn(state, "mah_filter") ? (state.clients || []).map(c => [c.id, mahCountriesOf(c)]).filter(([, l]) => l.length) : []); }
+const MAHLIST = createMahList(MAH), keyOfProduct = list => list.join("+");
+function mahLists(state) { return new Map(flagOn(state, "mah_filter") ? (state.clients || []).map(c => [c.id, mahScopeOf(c)]).filter(([, l]) => l) : []); }
+// What an article is checked against: the client's product list, molecule by molecule, or its plain list of countries. null when the client has neither.
+const mahScopeOf = c => { if (c?.mahList?.rows) return { check:(article, molecules) => MAHLIST.check(article || {}, c.mahList, molecules) }; const l = mahCountriesOf(c); return l.length ? { check:article => MAH.check(article, l) } : null; };
 // ---- Safety Finder (flag local_engine): a question in ordinary words becomes a PubMed search; the abstracts found are read by the local engine. ----
 const SF_READ = 100, SF_BROAD = 2000;
 async function safetyNames(env, molecules) { const kb = await loadKb(env); return uniq(molecules.flatMap(m => [m, ...kbExpand(kb, m)]).map(x => String(x || "").trim()).filter(x => x.length > 2)).slice(0, 60); }
@@ -3692,12 +3701,12 @@ async function safetyLabel(env, article, drugs) {
 async function safetyRoute(env, state, viewer, path, body, cfg) {
   const vis = visibleClientIds(state, viewer), client = body.client ? (state.clients || []).find(c => c.id === body.client && (!vis || vis.has(c.id))) : null; if (body.client && !client) return json({ error:"Choose one of your clients." }, 400);
   const strings = (x, n) => (Array.isArray(x) ? x : []).map(v => String(v).trim().slice(0, 80)).filter(Boolean).slice(0, n);
-  const reading = async (article, names, countries, any = false) => { const r = SAFETY.read(article, names), about = r.drugs.filter(d => names.some(n => n.toLowerCase() === d.toLowerCase())), l = names.length || any ? await safetyLabel(env, article, uniq((about.length ? about : any ? r.pairs.map(p => p.drug) : []).map(d => d.toLowerCase()))) : { hints:[], failed:false };   // one label lookup per drug asked about, kept for 30 days
-    return { ...r, labelHints:l.hints, labelFailed:l.failed, mah:countries.length ? MAH.check(article, countries) : null }; };
+  const reading = async (article, names, countries, any = false, mah = null) => { const r = SAFETY.read(article, names), about = r.drugs.filter(d => names.some(n => n.toLowerCase() === d.toLowerCase())), l = names.length || any ? await safetyLabel(env, article, uniq((about.length ? about : any ? r.pairs.map(p => p.drug) : []).map(d => d.toLowerCase()))) : { hints:[], failed:false };   // one label lookup per drug asked about, kept for 30 days
+    return { ...r, labelHints:l.hints, labelFailed:l.failed, mah:mah || (countries.length ? MAH.check(article, countries) : null) }; };
   if (path === "/api/safety-article") {
     const a = state.assignments.find(x => x.id === body.id); if (!a || !mayAccess(state, viewer, a) || !state.articles[a.pmid]) return json({ error:"Article not found." }, 404);
     const names = await safetyNames(env, a.molecules || []), c = (state.clients || []).find(x => x.id === clientIdFor(state, a));
-    return json({ id:a.id, reading:await reading(state.articles[a.pmid], names, flagOn(state, "mah_filter") ? mahCountriesOf(c) : [], true) });
+    return json({ id:a.id, reading:await reading(state.articles[a.pmid], names, [], true, (flagOn(state, "mah_filter") && mahScopeOf(c)?.check(state.articles[a.pmid], a.molecules)) || null) });
   }
   if (path === "/api/safety-read") {
     const ids = strings(body.ids, SF_READ).filter(x => /^\d{1,9}$/.test(x)), names = strings(body.names, 60), countries = strings(body.countries, 80); if (!ids.length) return json({ error:"Nothing to read." }, 400);
@@ -3712,10 +3721,12 @@ async function safetyRoute(env, state, viewer, path, body, cfg) {
   const text = String(body.q || "").trim().slice(0, 600), kb = await loadKb(env), iso = x => /^\d{4}-\d{2}-\d{2}$/.test(x || "") ? x : "";
   const known = uniq([...DRUG_LEXICON, ...state.watches.map(w => w.molecule), ...kb.index.keys()].filter(x => x && x.length > 3)), u = parseQuestion(text, { drugs:known, today:day(), isCountry:p => MAH.parse([p]).countries });
   const goals = uniq([...u.goals, ...strings(body.goals, 5)]).filter(g => GOALS[g]), molecules = uniq([...u.drugs, ...strings(body.drugs, 5).map(x => x.toLowerCase())]).slice(0, 5), names = await safetyNames(env, molecules);
-  const wantMah = body.mah === true || u.mah, list = mahCountriesOf(client), countries = uniq([...u.countries, ...(wantMah ? list : [])]); if (wantMah && !list.length && !u.countries.length) return json({ error:client ? client.name + " has no MAH countries yet. A manager adds them under Clients." : "Choose the client whose MAH countries to use." }, 400);
+  const wantMah = body.mah === true || u.mah, scoped = wantMah && client?.mahList?.rows ? molecules.map(m => [m, MAHLIST.scope(client.mahList, m)]) : [], unlisted = scoped.filter(([, x]) => !x.exact && !x.wider.length).map(([m]) => m),
+    list = scoped.length && !unlisted.length ? uniq(scoped.flatMap(([, x]) => [...x.countries, ...x.widerCountries])) : mahCountriesOf(client), countries = uniq([...u.countries, ...(wantMah ? list : [])]); if (wantMah && !list.length && !u.countries.length) return json({ error:client ? client.name + " has no MAH countries yet. A manager adds them under Clients." : "Choose the client whose MAH countries to use." }, 400);
   if (!molecules.length && !goals.length && !u.words.length) return json({ error:"Name a drug, an event or what to look for, such as “lack of effect of dolutegravir”." }, 400);
   const from = iso(body.from) || u.from, to = iso(body.to) || u.to || (from ? day() : ""); if (from && from > to) return json({ error:"The start date is after the end date." }, 400);
   const goalPart = goals.length ? "(" + goals.map(g => GOALS[g].q).join(" OR ") + ")" : "", core = [molecules.length ? drugQuery(names) : "", u.words.length ? wordQuery(u.words) : ""].filter(Boolean), notes = [];
+  if (unlisted.length) notes.push(unlisted.join(" and ") + " is not in the MAH list of " + client.name + ", so all its listed countries were used."); if (wantMah && client?.mahList?.earlier?.length) notes.push("Not searched as MAH countries: " + client.mahList.earlier.join(", ") + " (in the earlier country list, not in the product list).");
   const build = parts => { const x = parts.filter(Boolean).join(" AND "); return from ? searchTerm(x, from, to, "any") : x; };
   const ask = async term => { const { esearchresult:r } = await withRetry(env, () => pubmed(cfg, "esearch", { term, retmode:"json", retmax:"9999" }), { tries:3 }), count = pubmedCount(r); if (!Array.isArray(r?.idlist) || count === null) throw new Error("PubMed search answer incomplete."); return { term, count, ids:uniq(r.idlist.map(String)).filter(x => /^\d+$/.test(x)), warnings:warnList(r) }; };
   try {
@@ -3737,10 +3748,13 @@ const pipBase = () => ({ SAFETY, MAH, drugs:DRUG_LEXICON, runCompleted, mayWorkO
 async function pipAnswer(env, state, viewer, body, cfg) {
   const manager = viewer.role === "manager", safety = async (path, x) => { const r = await safetyRoute(env, state, viewer, path, x, cfg), j = await r.json(); if (!r.ok) throw new Error(j.error || "That did not work. Try again."); return j; };
   const deps = { ...pipBase(), safety, reading:async (art, a) => (await safety("/api/safety-article", { id:a.id })).reading, nextPull:id => { const sl = scheduleSlots(groupSchedule(state, id)); return sl.next || ""; } };
-  let lib = null; const visible = { clients:clientsFor(state, viewer).map(c => ({ ...c, mah:flagOn(state, "mah_filter") ? mahCountriesOf(c) : [] })), assignments:state.assignments.filter(a => !a.archived && mayAccess(state, viewer, a)).map(a => ({ ...a, client:clientIdFor(state, a) || "" })), cases:(state.cases || []).filter(c => caseVisible(state, viewer, c)), library:() => (lib ||= libraryFor(state, viewer, manager)) };
+  // The reasons come from the reconciliation managers already have; it only reads. Importing stays a button that calls that same route.
+  if (manager || viewer.canManageClients === true) deps.reconcile = async x => { const r = await seApi(env, state, cfg, "reconcile", x, viewer.email), j = await r.json(); if (!r.ok) throw new Error(j.error || "That did not work. Try again."); return j; };
+  deps.mahMolecules = (c, molecules) => c.mahProducts.filter(r => molecules.some(m => { const x = MAHLIST.scope(state.clients.find(k => k.id === c.id).mahList, m); return [x.exact, ...x.wider].some(g => g && keyOfProduct(g.ing) === keyOfProduct(ingredientsOf(r.product))); }));
+  let lib = null; const visible = { clients:clientsFor(state, viewer).map(c => ({ ...c, mah:flagOn(state, "mah_filter") ? mahCountriesOf(c) : [], mahScope:flagOn(state, "mah_filter") ? mahScopeOf(c) : null, mahProducts:flagOn(state, "mah_filter") && c.mahList?.rows ? MAHLIST.review(c.mahList, day()) : null })), assignments:state.assignments.filter(a => !a.archived && mayAccess(state, viewer, a)).map(a => ({ ...a, client:clientIdFor(state, a) || "" })), cases:(state.cases || []).filter(c => caseVisible(state, viewer, c)), library:() => (lib ||= libraryFor(state, viewer, manager)) };
   return createAssistant(deps)({ env, state, viewer, body, visible, today:day() });
 }
-const mahField = (state, a, lists) => { const l = lists.size && lists.get(clientIdFor(state, a)); return l ? { mah:MAH.check(state.articles[a.pmid], l) } : {}; };
+const mahField = (state, a, lists) => { const l = lists.size && lists.get(clientIdFor(state, a)); return l ? { mah:l.check(state.articles[a.pmid], a.molecules) } : {}; };
 const patientWords = /\b(patient|man|woman|boy|girl|male|female|child|infant|neonate|newborn|toddler|adolescent|case|admitted|hospital|presented)\b/i;
 // A country attached to the patient in a case-report sentence ("a 54-year-old Japanese man", "a patient from Brazil").
 function patientCountryFrom(text) {
@@ -9075,7 +9089,7 @@ async function apiCore(request, env, path) {
     const visibleCases = (state.cases || []).filter(c => caseVisible(state, viewer, c));
     const byPmid = new Map(); for (const x of state.assignments) { if (!byPmid.has(x.pmid)) byPmid.set(x.pmid, []); byPmid.get(x.pmid).push(x); }
     const assignments = assignmentRowsFor(state, viewer, byPmid);
-    const full = { viewer, clients:clientsFor(state, viewer, { assignments, cases:visibleCases }).map(c => ({ ...c, ...(flagOn(state, "mah_filter") ? { mahCountries:mahCountriesOf(c) } : {}), portal:c.portal ? { createdAt:c.portal.createdAt, expires:c.portal.expires, views:c.portal.views || 0, lastView:c.portal.lastView || "" } : undefined, molecules:state.watches.filter(w => w.client === c.id).map(w => ({ portfolio:w.portfolio, molecule:w.molecule || "", ...(w.overlap ? { overlap:w.overlap } : {}) })) })), ...(flagOn(state, "lean_state") ? { libraryPaged:true } : { library:libraryFor(state, viewer, manager) }),
+    const full = { viewer, clients:clientsFor(state, viewer, { assignments, cases:visibleCases }).map(c => ({ ...c, ...(flagOn(state, "mah_filter") ? { mahCountries:mahCountriesOf(c) } : {}), ...(c.mahList ? { mahList:{ version:c.mahList.version, at:c.mahList.at, source:manager ? c.mahList.source : "", products:c.mahList.products, records:c.mahList.rows.length } } : {}), portal:c.portal ? { createdAt:c.portal.createdAt, expires:c.portal.expires, views:c.portal.views || 0, lastView:c.portal.lastView || "" } : undefined, molecules:state.watches.filter(w => w.client === c.id).map(w => ({ portfolio:w.portfolio, molecule:w.molecule || "", ...(w.overlap ? { overlap:w.overlap } : {}) })) })), ...(flagOn(state, "lean_state") ? { libraryPaged:true } : { library:libraryFor(state, viewer, manager) }),
       cases:await Promise.all(visibleCases.map(async c => { const a = localAssessment(c.data); return { ...c, evidenceReviewPending:caseEvidenceDelta(state, c).changes.length>0, canEdit:canEditCase(state, viewer, c), signature_intact:await signatureIntact("case", c, state.articles[c.pmid]), assessment:{ valid:a.validity.valid_icsr, missing:a.validity.missing, score:a.qc.score, ready:a.qc.ready_for_medical_review } }; })),
       routing, archivedArticles, missedAlerts, missedCheck:state.missedCheck || null, dictionaries:manager ? (state.dictionaries || {}) : {}, memberships:manager ? (state.memberships || []) : [], meddraInfo:state.meddra || null, stages:STAGE_LABEL, caseMeta:Object.fromEntries(visibleCases.map(c => [c.id, { timeline:caseTimeline(state, c), clinical:clinicalSummary(c), triage:triageFor(state, c), ird:caseIrd(state, c), stageDue:caseStageDue(state, c), wdLeft:(() => { const d = caseStageDue(state, c); return d ? workingDaysBetween(day(), d, timelines(state)) : null; })(), client:watchFor(state, c.portfolio, c.molecule || "")?.client || "" }])), assignmentStages:Object.fromEntries(state.assignments.filter(a => mayAccess(state, viewer, a)).map(a => [a.id, stageOf(a)])), caseFolders:state.caseFolders || [], standardTags:STANDARD_TAGS, archiveReasons:ARCHIVE_REASONS, deletedCases:manager ? (state.deletedCases || []).slice(-200) : [], viewerRoles:[...new Set([...(state.memberships || []).filter(m => m.email === viewer?.email).map(m => m.role), ...(state.profiles.find(p => p.email === viewer?.email && p.role === "reviewer" && !p.roles && legacyScreens(state, p)) ? ["screener"] : [])])],
       notify:(() => { const mine = (state.notifications || []).filter(n => n.to === email); return { unread:mine.filter(n => !n.read).length, items:mine.slice(-20).reverse() }; })(), monitoring:monitoringCounts(state, viewer), caseQc:{ codes:CASE_QC_CODES, checklist:DEFAULT_QC_CHECKLIST, mrChecklist:DEFAULT_MR_CHECKLIST },
@@ -13187,7 +13201,7 @@ async function apiCore(request, env, path) {
       }
       if (due.length) await write(env, data => { data.sweeps = Object.fromEntries(Object.entries({ ...(data.sweeps || {}), ...done }).filter(([, d]) => d >= addDays(today, -7)));
         data.lookbackLog = [{ at:new Date().toISOString(), checked:swept.length, found:swept.reduce((n, x) => n + (x.found || 0), 0), added:swept.reduce((n, x) => n + (x.added || 0), 0), remaining:swept.reduce((n, x) => n + (x.remaining || 0), 0), errors:swept.filter(x => x.error).length,
-          molecules:swept.filter(x => x.added || x.error || x.remaining || x.incomplete).map(x => ({ client:x.portfolio, molecule:x.molecule, from:x.from, to:x.to, fields:x.fields, found:x.found || 0, added:x.added || 0, remaining:x.remaining || 0, incomplete:x.incomplete || 0, error:x.error || "", recovered:(x.recovered || []).slice(0, 50) })).slice(0, 40) }, ...(data.lookbackLog || [])].slice(0, 60); });
+          molecules:swept.filter(x => x.added || x.error || x.remaining || x.incomplete).map(x => ({ client:x.portfolio, molecule:x.molecule, from:x.from, to:x.to, fields:x.fields, found:x.found || 0, otherDates:x.otherDates || 0, added:x.added || 0, remaining:x.remaining || 0, incomplete:x.incomplete || 0, error:x.error || "", recovered:(x.recovered || []).slice(0, 50) })).slice(0, 40) }, ...(data.lookbackLog || [])].slice(0, 60); });
       for (const x of swept) if (x.added || x.error) results.push({ portfolio:x.portfolio, molecule:x.molecule, sweep:true, added:x.added || 0, error:x.error });
     }
     // Retrieval manifests for runs that have finished, and once a day a machine-readable surveillance report under reports/. Neither can fail the tick.
@@ -13433,6 +13447,32 @@ async function apiCore(request, env, path) {
     return json({ from:body.from, to:body.to, client:clientId === "all" ? "All clients" : clientId === "none" ? "No client" : cname(clientId), dateField:basis, dateBasisLabel:DATE_BASIS_LABEL[basis], rows,
       by, asOf:by !== "ird" && isDate(body.asOf) ? body.asOf : "", totals:{ unique, pulled:rows.reduce((n, r) => n + (r.pulled || 0), 0), pubmed:body.pubmed === true ? rows.reduce((n, r) => n + (r.pubmed || 0), 0) : null } });
   }
+  if (path === "/api/mah-list" && viewer) {
+    // The client's product-wise MAH list (modules/mah-list.js): preview, save, look at, tick a row as checked, download, remove. Managers only.
+    // Every saved version is also kept as its own file, so an earlier one can be read back.
+    if (viewer.role !== "manager") return json({ error:"Manager access required." }, 403); if (!flagOn(state, "mah_filter")) return json({ error:"MAH countries are switched off." }, 404);
+    const c = (state.clients || []).find(x => x.id === body.client), op = String(body.op || "view"); if (!c) return json({ error:"Choose a client." }, 400);
+    if (op === "preview" || op === "save") {
+      const p = MAHLIST.parse(body.text), before = mahCountriesOf(c), diff = p.errors.length ? null : MAHLIST.compare(p, before, state.watches.filter(w => w.client === c.id && w.molecule).map(w => w.molecule));
+      if (op === "preview") return json({ errors:p.errors, notes:p.notes || [], products:p.products || 0, strengths:p.strengths || 0, records:p.records || 0, verify:p.errors.length ? 0 : MAHLIST.review({ rows:p.rows }, day()).filter(r => r.verify.length).length, ...(diff || {}), carib:p.errors.length ? [] : uniq(p.rows.filter(r => r.countries.length > 1).map(r => r.place)), version:c.mahList?.version || 0 });
+      if (p.errors.length) return json({ error:p.errors[0] + ". Nothing was saved." }, 400);
+      if ((Number(body.version) || 0) !== (c.mahList?.version || 0)) return json({ error:"Someone saved another list in the meantime. Choose the file again." }, 409);
+      const old = c.mahList || {}, same = new Map((old.rows || []).map(r => [MAHLIST.rowKey(r), r])), checked = Object.fromEntries(p.rows.filter(r => { const o = same.get(MAHLIST.rowKey(r)); return o && old.checked?.[MAHLIST.rowKey(r)] && o.approved === r.approved && o.validity === r.validity && o.serials === r.serials; }).map(r => [MAHLIST.rowKey(r), old.checked[MAHLIST.rowKey(r)]]));
+      const version = Math.max(old.version || 0, c.mahListLast || 0) + 1, at = new Date().toISOString(), list = { version, at, by:email, source:String(body.name || "pasted text").slice(0, 160), products:p.products, strengths:p.strengths, rows:p.rows, checked, earlier:body.keepEarlier === false ? [] : uniq([...before, ...(old.earlier || [])]).filter(x => !diff.countries.includes(x)) };
+      const done = await write(env, data => { const k = data.clients.find(x => x.id === c.id); if (!k || (k.mahList?.version || 0) !== (old.version || 0)) return false; k.mahList = list; k.mahListLast = version; return true; });
+      if (done === false) return json({ error:"Someone saved another list in the meantime. Choose the file again." }, 409);
+      await env.BUCKET.put("mah/" + c.id + "/v" + version + ".json", JSON.stringify(list), { httpMetadata:{ contentType:"application/json" } });
+      await audit(env, { by:email, action:"client.mah_list", target:c.name, detail:{ version, source:list.source, products:p.products, records:p.records, added:diff.added.join(", "), gone:diff.gone.join(", ") } });
+      return json({ ok:true, version });
+    }
+    if (!c.mahList) return json({ error:"This client has no product list." }, 404);
+    if (op === "remove") { await write(env, data => { delete data.clients.find(x => x.id === c.id).mahList; }); await audit(env, { by:email, action:"client.mah_list_removed", target:c.name, detail:{ version:c.mahList.version } }); return json({ ok:true }); }
+    if (op === "check") { const key = String(body.key || ""), note = String(body.note || "").trim().slice(0, 200); if (!c.mahList.rows.some(r => MAHLIST.rowKey(r) === key)) return json({ error:"No such row." }, 404); if (!body.undo && note.length < 3) return json({ error:"Say what you checked it against." }, 400);
+      await write(env, data => { const l = data.clients.find(x => x.id === c.id).mahList; l.checked ||= {}; if (body.undo) delete l.checked[key]; else l.checked[key] = { by:email, at:new Date().toISOString(), note }; }); await audit(env, { by:email, action:"client.mah_row_checked", target:c.name, detail:{ row:key, note:body.undo ? "undone" : note } }); return json({ ok:true }); }
+    const rows = MAHLIST.review(c.mahList, day());
+    if (op === "csv") return new Response("\uFEFF" + [["Product", "Strength", "Country or region", "Approval date in source", "Validity in source", "Source serials", "To check", "Checked by", "Checked on", "Checked against"], ...rows.map(r => [r.product, r.strength, r.place, r.approved, r.validity, r.serials, r.verify.map(v => v.text).join("; "), r.checked?.by || "", (r.checked?.at || "").slice(0, 10), r.checked?.note || ""])].map(r => r.map(csvCell).join(",")).join("\r\n") + "\r\n", { headers:{ "Content-Type":"text/csv; charset=utf-8", "Content-Disposition":'attachment; filename="mah-list-v' + c.mahList.version + '.csv"' } });
+    return json({ version:c.mahList.version, at:c.mahList.at, by:c.mahList.by, source:c.mahList.source, earlier:c.mahList.earlier || [], rows });
+  }
   if (path === "/api/client-auto" && viewer) {
     // Automatic options of a client: on or off, the day pulling starts, and the day it stops. Each is optional in the request.
     if (viewer.role !== "manager") return json({ error:"Manager access required." }, 403);
@@ -13446,10 +13486,15 @@ async function apiCore(request, env, path) {
       if (p && !state.profiles.some(x => x.email === p && x.active)) return json({ error:"Choose an active person." }, 400);
       await write(env, data => { const c = data.clients.find(x => x.id === body.client); if (p) c.retrievalPerson = p; else delete c.retrievalPerson; });
       await audit(env, { by:email, action:"client.retrieval_person", target:(state.clients.find(c => c.id === body.client) || {}).name || body.client, detail:{ person:p || "the screener" } }); }
+    if ("mahCountries" in body && state.clients.find(c => c.id === body.client).mahList) return json({ error:"This client has a product list. Remove it first to use a plain list of countries." }, 409);
     if ("mahCountries" in body) { const m = MAH.parse(body.mahCountries);
       if (m.unknown.length) return json({ error:"Not a country I know: " + m.unknown.slice(0, 5).join(", ") + ". Nothing was saved." }, 400);
       await write(env, data => { data.clients.find(x => x.id === body.client).mahCountries = m.countries; });
       await audit(env, { by:email, action:"client.mah_countries", target:(state.clients.find(c => c.id === body.client) || {}).name || body.client, detail:{ countries:m.countries.join(", ") || "none" } }); }
+    if ("fourDates" in body) { const yes = body.fourDates === true;
+      // The look-back of this client is due again, so the change shows on the next pass instead of tomorrow.
+      await write(env, data => { const c = data.clients.find(x => x.id === body.client); if (yes) c.lookbackDates = "all"; else delete c.lookbackDates; for (const w of data.watches || []) if (w.client === c.id && data.sweeps) delete data.sweeps[watchKey(w)]; });
+      await audit(env, { by:email, action:"client.four_date_lookback", target:(state.clients.find(c => c.id === body.client) || {}).name || body.client, detail:{ on:yes } }); }
     if ("screenTogether" in body) { const yes = body.screenTogether === true;
       await write(env, data => { const c = data.clients.find(x => x.id === body.client); if (yes) c.screenTogether = true; else delete c.screenTogether; });
       await audit(env, { by:email, action:"client.screen_together", target:(state.clients.find(c => c.id === body.client) || {}).name || body.client, detail:{ allowed:yes } }); }
@@ -17848,10 +17893,10 @@ const ftwOn=()=>flagOnC("fulltext_wait")&&oneLc(), myOpenCount=()=>(data.assignm
 const arrivedTag=a=>a.fullTextArrived&&!a.disposition&&toScreen(a)?'<span class="badge green" title="'+esc("Stored "+istD(a.fullTextArrived.at)+(a.fullTextArrived.origin?", "+a.fullTextArrived.origin:"")+(a.fullTextArrived.note?". Earlier note: "+a.fullTextArrived.note:""))+'">Full text arrived</span>':"";
 // "Only MAH countries" (flag mah_filter). a.mah comes from the server, only for clients with a list: s is in, out or unknown.
 const mahOk=a=>QF.mahOk(a,filt);
-const mahTag=a=>a.mah?(a.mah.s==="in"?'<span class="badge green" title="Named in: '+esc(a.mah.by)+'">MAH: '+esc(a.mah.c)+'</span>':a.mah.s==="out"?'<span class="badge" title="'+esc(a.mah.c+", "+a.mah.by)+'">Outside MAH</span>':'<span class="badge amber" title="No usable author affiliation is stored">Country not known</span>'):"";
+const mahTag=a=>a.mah?(a.mah.s==="in"?'<span class="badge green" title="'+esc("Named in: "+a.mah.by+(a.mah.why?". "+a.mah.why:""))+'">MAH: '+esc(a.mah.c)+(a.mah.why?" (region)":"")+'</span>':a.mah.s==="out"?'<span class="badge" title="'+esc(a.mah.c+", "+a.mah.by+". Not listed for this product; not proof that it is unauthorised there")+'">Outside MAH</span>':'<span class="badge amber" title="'+esc(a.mah.why||"No usable author affiliation is stored")+'">'+(a.mah.why?"Check MAH":"Country not known")+'</span>'):"";
 function mahBar(items){if(!(data.clients||[]).some(c=>(c.mahCountries||[]).length)||!(filt.mah||items.some(a=>a&&a.mah)))return "";
   const n=s=>items.filter(a=>a&&a.mah&&a.mah.s===s).length,out=n("out"),unk=n("unknown");
-  return '<div class="mahbar"><label><input type="checkbox" data-mahtick="1"'+(filt.mah?" checked":"")+'>Only MAH countries</label><span class="sub" role="status">'+(filt.mah?out+" outside hidden"+(unk?" · "+unk+" with no known country "+(filt.mahU?"shown":"hidden"):""):n("in")+" inside · "+out+" outside"+(unk?" · "+unk+" with no known country":""))+'</span>'+(filt.mah&&unk?'<button type="button" class="linkbtn" data-mahu="1">'+(filt.mahU?"Hide":"Show")+' those '+unk+'</button>':"")+'</div>';}
+  return '<div class="mahbar"><label><input type="checkbox" data-mahtick="1"'+(filt.mah?" checked":"")+'>Only MAH countries</label><span class="sub" role="status">'+(filt.mah?out+" outside hidden"+(unk?" · "+unk+" to check "+(filt.mahU?"shown":"hidden"):""):n("in")+" inside · "+out+" outside"+(unk?" · "+unk+" to check":""))+'</span>'+(filt.mah&&unk?'<button type="button" class="linkbtn" data-mahu="1">'+(filt.mahU?"Hide":"Show")+' those '+unk+'</button>':"")+'</div>';}
 const isWaitingItem=a=>oneLc()&&LC.isWaiting(a);
 const isUnassignedItem=a=>QF.isUnassignedItem(a,{today:todayStr(),oneLc:oneLc(),LC});
 const toScreen=a=>oneLc()?LC.needsScreening(a):a.status!=="Complete";
@@ -18902,7 +18947,8 @@ function clientsHtml(){
           '<label class="check cc-alerts" title="Pull and count by the date articles are added to PubMed, as PubMed alert emails (What is new for ...) do, instead of by publication date"><input type="checkbox" data-ccalerts="'+esc(c.id)+'"'+(alertsC(c)?" checked":"")+'>&nbsp;Count like PubMed alerts</label>'+
           '<label class="check cc-alerts" title="IRD (Day 0) = the day the article was pulled, or the day the weekly alert email reached the mailbox for its week (Sunday by default), whichever is earlier. Untick to always use the day pulled for this client."><input type="checkbox" data-ccird="'+esc(c.id)+'"'+(c.irdRule!=="pulled"?" checked":"")+'>&nbsp;IRD = pull day or '+(((data.config||{}).irdWeekday===1)?"Monday":"Sunday")+' mailbox day, whichever is earlier</label>'+
           (flagOnC("faster_screening")?'<label class="check cc-alerts" title="Tick only if the client agreement allows it. The same article for another client that also allows it can then be decided in one go; each client keeps its own record and QC."><input type="checkbox" data-sctogether="'+esc(c.id)+'"'+(c.screenTogether?" checked":"")+'>&nbsp;May be screened together with other clients</label>':"")+
-          (flagOnC("mah_filter")?'<details class="cc-mah"><summary>MAH countries <span class="sub">'+((c.mahCountries||[]).length?(c.mahCountries||[]).length+" countries":"none set")+'</span></summary><div class="cc-mah"><textarea data-mahlist="'+esc(c.id)+'" aria-label="MAH countries of '+esc(c.name)+'" placeholder="Ghana, Kenya, CARICOM">'+esc((c.mahCountries||[]).join(", "))+'</textarea><span class="sub">Separate with commas. CARICOM adds its 15 members. Used by the Only MAH countries tick; it does not change the PubMed search.</span><button type="button" class="btn sm" data-mahsave="'+esc(c.id)+'">Save countries</button></div></details>':"")+
+          (flagOnC("mah_filter")?(c.mahList||mahDraft(c.id)?mahCardHtml(c):'<details class="cc-mah"><summary>MAH countries <span class="sub">'+((c.mahCountries||[]).length?(c.mahCountries||[]).length+" countries":"none set")+'</span></summary><div class="cc-mah"><textarea data-mahlist="'+esc(c.id)+'" aria-label="MAH countries of '+esc(c.name)+'" placeholder="Ghana, Kenya, CARICOM">'+esc((c.mahCountries||[]).join(", "))+'</textarea><span class="sub">Separate with commas. CARICOM adds its 15 members. Used by the Only MAH countries tick; it does not change the PubMed search.</span><button type="button" class="btn sm" data-mahsave="'+esc(c.id)+'">Save countries</button>'+mahPick(c,"Or load a list by product and strength")+'</div></details>'):"")+
+          '<label class="check cc-alerts" title="Pilot. The daily look-back searches again by create, entry, MeSH and publication date, and brings in what one date alone would miss. It takes more PubMed requests. Decisions already made are never touched."><input type="checkbox" data-ccfour="'+esc(c.id)+'"'+(c.lookbackDates==="all"?" checked":"")+'>&nbsp;Look back by all four PubMed dates (pilot)</label>'+
           (ftwOn()?'<label class="cc-alerts" title="Who finds the full text when an article of this client is marked Full text needed">Full texts found by <select data-ftwwho="'+esc(c.id)+'"><option value="">the screener</option>'+(data.people||[]).map(p=>'<option value="'+esc(p.email)+'"'+(p.email===c.retrievalPerson?" selected":"")+'>'+esc(p.name||p.email)+'</option>').join("")+'</select></label>':"")+
           '<label class="cc-alerts" title="One article can be found by two searches of this client, such as Calcium and Calcium chloride. It is always screened once; this only changes how it is counted per drug.">Overlapping searches <select data-ccoverlap="'+esc(c.id)+'"><option value="default"'+(!c.overlap?" selected":"")+'>default ('+(((data.config||{}).overlapDefault||"each")==="once"?"once":"every drug")+')</option><option value="each"'+(c.overlap==="each"?" selected":"")+'>count under every drug (like alert emails)</option><option value="once"'+(c.overlap==="once"?" selected":"")+'>count once, most specific drug</option></select></label>'+
           '<span class="sub">'+(on?'Next pull: <b>'+esc(ccNextText(c))+'</b>. Each pull brings in every day not yet pulled, '+(alertsC(c)?"by the date articles were added to PubMed (like PubMed alert emails)":"by publication date")+'.':"Paused: switch the client on to pull on this schedule.")+'</span></div>';})():"")+

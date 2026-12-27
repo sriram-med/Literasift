@@ -34,12 +34,16 @@ The status columns come from reading the code and the default switches. They do 
 3. Let Pip answer "Which of these PMIDs do we not have, and why?" from a pasted list, using the reconciliation that already exists.
 4. **Done when** the PMID sets match exactly for test windows, a part-finished pull is never shown as complete, and there are no duplicate assignments.
 
+Status, 27 December 2026: built, see `RETRIEVAL_PILOT_RELEASE.md`. The pilot client is chosen. Point 2 is now a tick for each client, so the pilot does not change the others. Still to do on the live site: the comparison of the real 14 to 20 December list, one week of the four-date look-back, then the US Eastern day end.
+
 ### Step 3. Scope beyond country
 1. Extend the client's product record with route, form, strength, combination rule, start and end dates, and an approval reference.
 2. Show match, mismatch or unknown for each, with the sentence that supports it.
 3. Teach Pip "oral only" and "route not stated".
 4. **Done when** a clearly intravenous article is proposed as a mismatch for an oral product, and an unknown route stays in the list.
 5. **Needs from you:** the approved product list for the pilot client.
+
+Status, 27 December 2026: a product, strength and country list can be loaded for each client, with approval and validity dates kept as evidence. Route, and reading form or strength from the article, are not built.
 
 ### Step 4. Patients inside studies
 1. Read supplementary Word, Excel and CSV files where the licence allows or a person uploads them, keeping sheet, row and column.
@@ -74,6 +78,5 @@ The only score so far is Safety Finder on 16 invented abstracts it had not seen.
 
 ## Decisions needed
 
-1. Which client is the pilot?
-2. Who marks the real test articles, and may they be used?
-3. Is client material allowed on a personal computer? Until there is a written yes, everything stays on the current server.
+1. Who marks the real test articles, and may they be used?
+2. Is client material allowed on a personal computer? Until there is a written yes, everything stays on the current server.

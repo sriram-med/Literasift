@@ -22,7 +22,7 @@ export function safetyClient() {
     block("Also mentioned", r.other.map(o => "<div>" + esc(o.label) + quote(o.quote, [o.cue]) + "</div>"));
     return (r.scales.length ? '<p class="sub">' + esc(r.scales.join(" · ")) + "</p>" : "") + (parts.join("") || '<p class="sub">Nothing found in the title and abstract.</p>') + (r.labelFailed ? '<p class="sub">The US label could not be checked just now.</p>' : "");
   };
-  const mahBadge = m => !m ? "" : m.s === "in" ? '<span class="badge green" title="Named in: ' + esc(m.by) + '">MAH: ' + esc(m.c) + "</span>" : m.s === "out" ? '<span class="badge">Outside: ' + esc(m.c) + "</span>" : '<span class="badge amber">Country not known</span>';
+  const mahBadge = m => !m ? "" : m.s === "in" ? '<span class="badge green" title="Named in: ' + esc(m.by) + '">MAH: ' + esc(m.c) + "</span>" : m.s === "out" ? '<span class="badge">Outside: ' + esc(m.c) + "</span>" : '<span class="badge amber" title="' + esc(m.why || "") + '">' + (m.why ? "Check MAH" : "Country not known") + "</span>";
   const HITS = { loe:r => r.found.loe, offLabel:r => r.found.offLabel || (r.labelHints || []).length > 0, pairs:r => r.found.pairs, patients:r => r.found.patients, postMarketing:r => r.found.postMarketing };
   const wanted = () => sf.res && sf.res.goals.length ? sf.res.goals : ["loe", "offLabel", "pairs", "patients"];
   const country = x => !x.reading.mah || x.reading.mah.s === "in" || (sf.unknown && x.reading.mah.s === "unknown");
