@@ -186,6 +186,7 @@ test("cases at any stage can be permanently deleted to free space: stored versio
   const signed = mk("s1", "medical_review", { locked: true, approval: { hash: "apphash", status: "approved" }, signatures: [{ id: "sig1", meaning: "case_approve", superseded: null, signer_id: MEDICAL, signed_at: dAgo(1) + "T10:00:00Z", content_sha256: "abc" }] });
   const t = await makeEnv({ profiles: PROFILES, memberships: MEMBERS, watches: [{ portfolio: "Antivirals", molecule: "aciclovir", query: "q" }], articles: { 1: { id: "1", title: "Aciclovir rash", abstract: "x", authors: ["A"], fullTextKey: "evidence/1/report.xml" } },
     assignments: [{ id: "a1", pmid: "1", portfolio: "Antivirals", molecules: ["aciclovir"], reviewer: SCREENER, status: "Complete", disposition: { value: "potential_icsr" }, ird: dAgo(4) }], cases: [mk("c1", "screening"), mk("c2", "qc"), signed] });
+  await t.call(MANAGER, "/api/feature-flags", { id:"protect_signed_records", on:false }); // 5.0: these are the earlier deletion rules, kept behind protect_signed_records
   for (const k of ["cases/c1/snap1.json", "cases/c1/snap2.json", "cases/c2/snap1.json", "cases/s1/snap1.json", "synchrony-packs/s1/apphash-sig1.zip", "evidence/1/report.xml"]) await t.BUCKET.put(k, "x".repeat(1000));
   assert.equal((await t.call(SCREENER, "/api/cases-purge", { ids: ["c1"], reason: "test reason", confirm: "LS-c1" })).status, 403, "managers only");
   const pre = (await t.call(MANAGER, "/api/cases-purge-preview", { ids: ["c1", "s1"], freeArticleFiles: false })).body; assert.equal(pre.cases.length, 2); assert.equal(pre.cases.find(c => c.id === "c1").bytes, 2000); assert.equal(pre.cases.find(c => c.id === "s1").bytes, 2000); assert.equal(pre.protectedCount, 1);
@@ -224,6 +225,7 @@ test("clear pulled articles: removes pulled articles, keeps cases unless asked, 
 
 test("case deletion is quick for unsigned cases (no typing, many at once) and still strict for signed ones", async () => {
   const t = await makeEnv({ watches: [{ portfolio: "P1", molecule: "m1", query: "m1" }] });
+  await t.call(MANAGER, "/api/feature-flags", { id:"protect_signed_records", on:false }); // 5.0: these are the earlier deletion rules, kept behind protect_signed_records
   const s = await t.state(); const mk = (n, extra = {}) => ({ id: "c" + n, number: "LS-" + n, pmid: String(n), portfolio: "P1", molecule: "m1", status: "Draft", versions: [], history: [], data: {}, ...extra });
   s.cases = [mk(1), mk(2), mk(3), mk(4, { signatures: [{ id: "s1", signer_id: MANAGER, signed_at: "2026-01-01", meaning: "approved" }] })];
   await t.BUCKET.put("bench.json", JSON.stringify(s));

@@ -473,6 +473,8 @@ let stopping = false;
 const stop = async () => {
   if (stopping) return; stopping = true;
   try { const n = await Promise.race([worker.persistDeltas?.(env), new Promise(r => setTimeout(() => r("timeout"), 5000))]); console.log("Saved refresh summaries before stopping:", n); } catch (err) { console.error("Could not save refresh summaries:", err?.message || err); }
+  // 5.0: give up this process's job leases, so the next start does not wait for them to expire.
+  try { const n = await Promise.race([worker.leases?.releaseAll?.(bucket), new Promise(r => setTimeout(() => r("timeout"), 3000))]); console.log("Released job leases before stopping:", n); } catch (err) { console.error("Could not release job leases:", err?.message || err); }
   process.exit(0);
 };
 process.on("SIGTERM", stop); process.on("SIGINT", stop);
@@ -595,8 +597,10 @@ env.HOST_INFO = async () => {
   let diskFreeBytes = null; try { const st = await statfs(dataDir); diskFreeBytes = Number(st.bavail) * Number(st.bsize); } catch { /* not available on this platform */ }
   return { node: process.version, diskFreeBytes, memFreeBytes: os.freemem(), memTotalBytes: os.totalmem(), uptimeS: Math.round(process.uptime()), store: useSqlite ? "sqlite" : "file" };
 };
-setTimeout(() => backupDaily().catch(err => console.error("Backup:", err.message)), 90000);
-setInterval(() => backupDaily().catch(err => console.error("Backup:", err.message)), 24 * 3600000);
+const leased = (name, fn) => () => (worker.leases?.run ? worker.leases.run(env, name, fn) : fn());
+const backupLeased = leased("backup", () => backupDaily());
+setTimeout(() => backupLeased().catch(err => console.error("Backup:", err.message)), 90000);
+setInterval(() => backupLeased().catch(err => console.error("Backup:", err.message)), 24 * 3600000);
 // Verify the whole audit chain every day and record the result, so tampering is noticed without anyone having to look.
 async function verifyChainDaily() {
   const chain = await worker.verifyAuditChain(env);
@@ -604,10 +608,11 @@ async function verifyChainDaily() {
   await worker.audit(env, { by: "system", action: chain.ok ? "audit.verified" : "audit.verification_failed", detail: { checked: chain.entries_checked, reason: chain.reason } });
   if (chain.ok) console.log("Audit chain verified: " + chain.entries_checked + " entries"); else console.error("AUDIT CHAIN BROKEN at entry " + chain.first_broken_sequence + ": " + chain.reason);
 }
-setTimeout(() => verifyChainDaily().catch(err => console.error("Audit verify:", err.message)), 60000);
-setInterval(() => verifyChainDaily().catch(err => console.error("Audit verify:", err.message)), 24 * 3600000);
+const verifyLeased = leased("audit-verify", () => verifyChainDaily());
+setTimeout(() => verifyLeased().catch(err => console.error("Audit verify:", err.message)), 60000);
+setInterval(() => verifyLeased().catch(err => console.error("Audit verify:", err.message)), 24 * 3600000);
 let mirroring = false;
-const mirror = () => { if (mirroring) return; mirroring = true; mirrorLibrary(worker, env, dataDir + "/library").then(n => n && console.log("Library folders: copied " + n + " files")).catch(err => console.error("Library mirror:", err.message)).finally(() => { mirroring = false; }); };
+const mirror = () => { if (mirroring) return; mirroring = true; leased("library-mirror", () => mirrorLibrary(worker, env, dataDir + "/library"))().then(n => typeof n === "number" && n && console.log("Library folders: copied " + n + " files")).catch(err => console.error("Library mirror:", err.message)).finally(() => { mirroring = false; }); };
 setTimeout(mirror, 20000); setInterval(mirror, 15 * 60000);
 // The full scheduler run (pulls, evidence, housekeeping) runs at least every SCHEDULE_MINUTES (60). In between, a quick check every few minutes starts it
 // as soon as a client's start time has passed, so "pull at 09:30" happens by about 09:35, not at the next hourly tick.

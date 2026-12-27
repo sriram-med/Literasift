@@ -59,6 +59,7 @@ test("archive hides a case from working lists and editing until restored; the ar
 
 test("only a manager deletes cases, with a reason and the case number typed; approved cases must be archived first; a tombstone and audit entry remain", async () => {
   const t = await setup();
+  await t.call(MANAGER, "/api/feature-flags", { id:"protect_signed_records", on:false }); // 5.0: these are the earlier deletion rules, kept behind protect_signed_records
   assert.equal((await t.call(MEDICAL, "/api/cases-delete", { ids: ["c2"], reason: "Pulled in error", confirm: "LS-2" })).status, 403);
   assert.equal((await t.call(MANAGER, "/api/cases-delete", { ids: ["c2"], reason: "Pulled in error", confirm: "wrong" })).status, 400);
   assert.equal((await t.call(MANAGER, "/api/cases-delete", { ids: ["c2"], reason: "x", confirm: "LS-2" })).status, 400);

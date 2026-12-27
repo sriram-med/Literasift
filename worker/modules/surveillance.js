@@ -74,12 +74,18 @@ export function portfolioCoverage(state) {
 // ev, per external PMID: { inPubmed, inQuery, dateFields: { crdt:bool, edat:bool, dp:bool, mhda:bool }, strategyFields:[...], stored, linked, metadata,
 //   assignment, duplicateOf, inScope }. The class is the first explanation that holds, in this order. External lists are evidence, not a reference
 // standard: an "external out-of-scope" or "source indexing difference" row is a finding to review, never an automatic import.
-export const DISCREPANCY = ["matched", "missing article", "query mismatch", "date-field mismatch", "molecule configuration mismatch", "source indexing difference", "metadata retrieval failure", "assignment failure", "duplicate record", "external out-of-scope record"];
+export const DISCREPANCY = ["matched", "missing article", "query mismatch", "date-field mismatch", "molecule configuration mismatch", "source indexing difference", "metadata retrieval failure", "assignment failure", "duplicate record", "external out-of-scope record", "previously stored PMID", "not yet resolved"];
+// 5.0 (spec 13): the spec's names for the classes. A class keeps its stored name; this is the label people read.
+export const SPEC_CLASS = { "matched":"Matched", "missing article":"Missed PMID", "query mismatch":"Query mismatch", "date-field mismatch":"Date basis mismatch", "molecule configuration mismatch":"Molecule mapping issue",
+  "assignment failure":"Molecule mapping issue", "source indexing difference":"Changed indexing", "metadata retrieval failure":"Metadata failure", "duplicate record":"Duplicate", "external out-of-scope record":"Out of scope",
+  "previously stored PMID":"Previously stored PMID", "not yet resolved":"Not yet resolved" };
 export function classifyExternal(ev) {
+  // 5.0: a PMID whose checks could not all be run is "not yet resolved", never given a final class on partial evidence.
+  if (ev.unresolved) return { class:"not yet resolved", detail:ev.unresolvedNote || "A PubMed check for this PMID did not answer; run the reconciliation again" };
   if (ev.duplicateOf) return { class:"duplicate record", detail:"Same publication as PMID " + ev.duplicateOf };
   if (ev.inPubmed === false) return { class:"source indexing difference", detail:"PubMed has no record for this PMID" };
   if (ev.inScope === false) return { class:"external out-of-scope record", detail:ev.scopeNote || "Outside the client's molecules" };
-  if (ev.stored && ev.linked && ev.assignment) return { class:"matched", detail:"Stored, linked and assigned" };
+  if (ev.stored && ev.linked && ev.assignment) return ev.storedBefore ? { class:"previously stored PMID", detail:"Already stored and assigned before these dates (first seen " + ev.storedBefore + ")" } : { class:"matched", detail:"Stored, linked and assigned" };
   if (ev.inQuery === false) {
     if (ev.moleculeElsewhere) return { class:"molecule configuration mismatch", detail:"Found by another molecule's search, not this molecule's" };
     return { class:"query mismatch", detail:"The approved query does not find this record" };
@@ -92,7 +98,7 @@ export function classifyExternal(ev) {
 }
 export function reconcileSummary(rows) {
   const by = Object.fromEntries(DISCREPANCY.map(c => [c, 0])); for (const r of rows) by[r.class] = (by[r.class] || 0) + 1;
-  return { total:rows.length, byClass:by, recoverable:rows.filter(r => r.class === "missing article" || r.class === "metadata retrieval failure" || r.class === "assignment failure").map(r => r.pmid) };
+  return { total:rows.length, byClass:by, bySpecClass:Object.fromEntries(Object.entries(rows.reduce((m, r) => { const k = SPEC_CLASS[r.class] || r.class; m[k] = (m[k] || 0) + 1; return m; }, {}))), unresolved:rows.filter(r => r.class === "not yet resolved").length, recoverable:rows.filter(r => r.class === "missing article" || r.class === "metadata retrieval failure" || r.class === "assignment failure").map(r => r.pmid) };
 }
 
 // External lists: plain PMIDs (one per line or separated by commas, tabs or spaces), or CSV with a PMID column. Returns unique PMIDs in order.
