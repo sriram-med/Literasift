@@ -44,7 +44,7 @@ Phase 1 check at c3a83e0: npm test 703 tests, 699 pass, 0 fail, 4 skipped; npm r
 |---|---|---|
 | Audit log paged and filtered on the server | built | 70121fa; tests: test/v5-audit-paging.test.mjs |
 | Line listing paged | built | c13eb10; tests: test/v5-audit-paging.test.mjs |
-| Library from a paged endpoint, left out of /api/state (lean_state) | planned | ARCHITECTURE.md section 4, step 2c |
+| Library from a paged endpoint, left out of /api/state (lean_state) | built, flag off until SK switches it on | `POST /api/library` (offset, limit); flag `lean_state`; test/v5-library-paged.test.mjs; benchmark rows in PERFORMANCE-BENCHMARK.md |
 | Queue tabs from paged endpoints, assignments left out of /api/state | planned | step 2d |
 | Split storage with dual write, backfill, verify and rollback (split_store) | planned | MIGRATION-PLAN.md section 4 |
 | Benchmark rows for each Phase 2 step | planned | PERFORMANCE-BENCHMARK.md |
