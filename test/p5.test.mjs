@@ -41,7 +41,7 @@ test("a restart keeps small refreshes: summaries saved to the store are used whe
   assert.equal(saved.etag, first.body.etag); assert.equal(JSON.stringify(saved).includes("Synthetic report"), false, "ids and hashes only");
   // "restart": a new store object on the same folder has no summaries in memory
   const env2 = { ...t.env, BUCKET:new FileBucket(t.dir + "/objects") };
-  assert.equal((await worker.fetch(new Request("http://localhost/api/review", { method:"POST", headers:{ "oai-authenticated-user-email":MANAGER, "Content-Type":"application/json" }, body:JSON.stringify({ id:"a5", status:"Full text needed", note:"after restart" }) }), env2)).status, 200);
+  assert.equal((await worker.fetch(new Request("http://localhost/api/review", { method:"POST", headers:{ "oai-authenticated-user-email":MANAGER, "Content-Type":"application/json" }, body:JSON.stringify({ id:"a5", status:"Pending", note:"after restart" }) }), env2)).status, 200);
   const d = await get(env2, MANAGER, "/api/state?since=" + encodeURIComponent(first.body.etag));
   assert.equal(d.body.delta, true, "a small update, not the full answer"); assert.deepEqual(d.body.lists.assignments.upsert.map(x => x.id), ["a5"]);
   assert.deepEqual(apply(first.body, d.body), (await get(env2, MANAGER, "/api/state")).body);
@@ -66,7 +66,7 @@ test("nothing changed: answered from the version tag without reading the state; 
   const now = Date.now; Date.now = () => now() + 31 * 60000;
   try { reads = 0; const later = await get(t.env, MANAGER, "/api/state?since=" + encodeURIComponent(first.body.etag)); assert.equal(later.body.unchanged, undefined); assert.equal(later.body.delta, true); assert.ok(reads > 0, "built again"); }
   finally { Date.now = now; }
-  await t.call(MANAGER, "/api/review", { id:"a2", status:"Full text needed", note:"x" });
+  await t.call(MANAGER, "/api/review", { id:"a2", status:"Pending", note:"x" });
   const changed = await get(t.env, MANAGER, "/api/state?since=" + encodeURIComponent(first.body.etag));
   assert.equal(changed.body.unchanged, undefined); assert.deepEqual(changed.body.lists.assignments.upsert.map(x => x.id), ["a2"]);
 });

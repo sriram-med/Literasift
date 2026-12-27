@@ -82,7 +82,7 @@ export const FLAGS = [
   { id:"local_cache", area:"Lean app (P3 pilot)", default:true,
     label:"Open instantly from this browser's copy",
     description:"The app keeps an encrypted copy of the last data it received in this browser, opens from it at once, then fetches only what changed. The copy can only be read while signed in, and signing out deletes it. Turning this off deletes the copies at each person's next visit." },
-  { id:"decision_required", area:"Assignments and screening (pilot)", default:false,
+  { id:"decision_required", area:"Assignments and screening (pilot)", default:true,
     label:"Close an article only with a recorded decision",
     description:"An article becomes Complete or Full text needed only through a screening decision, so the reason and the QC rules always apply. The status box, bulk updates and signatures can no longer close an article that has no decision. Managers see a queue filter listing articles that were closed without one; nothing already closed is changed." },
   { id:"intel_agents", area:"Intelligence (4.0)", default:false,

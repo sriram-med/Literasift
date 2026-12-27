@@ -15,7 +15,8 @@ async function setup(extraEnv = {}) {
   const state = { profiles: [{ email: MANAGER, name: "Boss", role: "manager", active: true }, { email: REVIEWER, name: "Asha", role: "reviewer", active: true, capacity: 9 }],
     watches: [{ portfolio: "Antivirals", molecule: "aciclovir", query: "q" }], settings: {}, runs: [],
     articles: { 1: { id: "1", title: "Aciclovir neurotoxicity", abstract: "A 54-year-old man developed confusion after aciclovir.", authors: ["A B"], doi: "10.1/1", events: [] } },
-    assignments: [{ id: "a1", pmid: "1", portfolio: "Antivirals", molecules: ["aciclovir"], reviewer: REVIEWER, status: "In review" }] };
+    assignments: [{ id: "a1", pmid: "1", portfolio: "Antivirals", molecules: ["aciclovir"], reviewer: REVIEWER, status: "In review",
+      disposition: { value: "excluded", reason: "No adverse event", note: "", by: REVIEWER, at: "2026-11-02T00:00:00Z" } }] };
   await BUCKET.put("bench.json", JSON.stringify(state));
   const call = async (who, path, body = {}, headers = {}) => {
     const r = await worker.fetch(new Request("http://localhost" + path, { method: "POST", headers: { "oai-authenticated-user-email": who, "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) }), env);

@@ -67,7 +67,7 @@ test("delta refresh: switched off, the answer is unchanged; then a refresh after
   { const t = await makeEnv(bigState(30, { delta_refresh:false })); const r = await getState(t, MANAGER, "anything"); assert.equal(r.body.delta, undefined); assert.equal(r.body.etag, undefined, "flag off: the answer is unchanged"); }
   const t = await makeEnv(bigState(600));
   const first = await getState(t, MANAGER); assert.ok(first.body.etag); assert.equal(first.body.delta, undefined);
-  assert.equal((await t.call(MANAGER, "/api/review", { id:"a7", status:"Full text needed", note:"Need the PDF" })).status, 200);
+  assert.equal((await t.call(MANAGER, "/api/review", { id:"a7", status:"Pending", note:"Need the PDF" })).status, 200);
   const d = await getState(t, MANAGER, first.body.etag);
   assert.equal(d.body.delta, true); assert.equal(d.body.since, first.body.etag);
   assert.deepEqual(d.body.lists.assignments.upsert.map(x => x.id), ["a7"]);
@@ -84,7 +84,7 @@ test("delta refresh: a viewer's differences never carry another client's records
   const t = await makeEnv(bigState(60));
   const s1 = await getState(t, SCREENER); assert.ok(s1.body.assignments.every(a => a.reviewer === SCREENER));
   // the manager changes a record of the other client: nothing for this screener
-  assert.equal((await t.call(MANAGER, "/api/review", { id:"a3", status:"Full text needed", note:"other client" })).status, 200);
+  assert.equal((await t.call(MANAGER, "/api/review", { id:"a3", status:"Pending", note:"other client" })).status, 200);
   const d1 = await getState(t, SCREENER, s1.body.etag); assert.equal(d1.body.delta, true);
   assert.equal(JSON.stringify(d1.body).includes('"a3"'), false, "the other client's record is not sent"); assert.equal(JSON.stringify(d1.body).includes("other client"), false);
   // the manager reassigns one of this screener's records to the other screener: it is removed from this screener's page
@@ -100,7 +100,7 @@ test("delta refresh benchmark: 5k and 25k synthetic records, refresh after one d
   for (const n of [5000, 25000]) {
     const t = await makeEnv(bigState(n));
     const first = await getState(t, MANAGER);
-    assert.equal((await t.call(MANAGER, "/api/review", { id:"a11", status:"Full text needed", note:"benchmark" })).status, 200);
+    assert.equal((await t.call(MANAGER, "/api/review", { id:"a11", status:"Pending", note:"benchmark" })).status, 200);
     const d = await getState(t, MANAGER, first.body.etag), full = await getState(t, MANAGER);
     assert.deepEqual(apply(first.body, d.body), full.body);
     const saving = 1 - d.bytes / full.bytes;

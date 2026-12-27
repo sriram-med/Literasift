@@ -73,7 +73,7 @@ test("browser copy: saved encrypted, read back the same, unreadable for another 
 test("first load after a copy: the page asks only for what changed since the copy", async () => {
   const t = await makeEnv(state(true));
   const first = (await get(t, SCREENER, "/api/state")).body;
-  assert.equal((await t.call(MANAGER, "/api/review", { id:"a1", status:"Full text needed", note:"while away" })).status, 200);
+  assert.equal((await t.call(MANAGER, "/api/review", { id:"a1", status:"Pending", note:"while away" })).status, 200);
   const d = (await get(t, SCREENER, "/api/state?since=" + encodeURIComponent(first.etag))).body;
   assert.equal(d.delta, true); assert.deepEqual(d.lists.assignments.upsert.map(x => x.id), ["a1"]);
 });

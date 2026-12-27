@@ -4,7 +4,7 @@ Phase 1 of `docs/PLAN-assignments-screening.md`. An article can be closed only b
 
 | Item | Flag | Default |
 |---|---|---|
-| Close an article only with a recorded decision | `decision_required` (area "Assignments and screening (pilot)") | **off** |
+| Close an article only with a recorded decision | `decision_required` (area "Assignments and screening (pilot)") | **on** (shipped off) |
 
 ## The gap
 
@@ -24,7 +24,7 @@ Three routes could close an article with no decision, no reason and no QC. The p
 
 ## Tests
 
-`test/decision-required.test.mjs`, 8 tests: unchanged with the flag off; each of the three routes; the normal decision and QC path; a screener's bulk action reaches only their own articles; switching the flag changes no stored article. Also checked in Chromium with the flag off and on. Synthetic data only.
+`test/decision-required.test.mjs`, 9 tests: on by default; unchanged with the flag off; each of the three routes; the normal decision and QC path; a screener's bulk action reaches only their own articles; switching the flag changes no stored article. Also checked in Chromium with the flag off and on. Synthetic data only.
 
 ## Migration
 
@@ -41,7 +41,7 @@ None. No stored record is changed by deploying or by switching the flag.
 ## Rollback
 
 - Quick: switch `decision_required` off.
-- Full: redeploy `518af59`.
+- Full: redeploy `518af59` (before phase 1) or `567471c` (phase 1 with the flag off).
 
 ## Changed files
 

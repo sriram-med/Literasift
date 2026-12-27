@@ -87,11 +87,11 @@ test("lifecycle: one write's changes become created, transition, reopen, unexpec
 });
 
 test("lifecycle: events from any write path are stored in the daily log, outside the state document", async () => {
-  const t = await makeEnv(seed(2)); t.env.LIFECYCLE_SYNC = "1";
-  const id = (await t.state()).assignments[0].id;
-  const r = await t.call(SCREENER, "/api/review", { id, status:"Full text needed", note:"PDF needed" });
+  const t = await makeEnv({ ...seed(2), settings:{ qcRate:0 } }); t.env.LIFECYCLE_SYNC = "1";
+  const [{ id }, second] = (await t.state()).assignments;
+  const r = await t.call(SCREENER, "/api/disposition", { id, value:"full_text_needed", note:"PDF needed" });
   assert.equal(r.status, 200, JSON.stringify(r.body));
-  await t.call(MANAGER, "/api/bulk-status", { ids:["40000002"], status:"Complete" });
+  assert.equal((await t.call(MANAGER, "/api/disposition", { id:second.id, value:"aggregate_safety" })).status, 200);
   await flushLifecycle(t.BUCKET);
   const events = await readLifecycle(t.BUCKET, { days:1 });
   const mine = events.find(e => e.entityId === id);
@@ -125,7 +125,7 @@ test("v3 API: contract, paged canonical reviews with the existing access rules, 
   assert.equal((await get(SCREENER2, "/api/v3/reviews?state=closed")).body.total, 0);
   assert.equal((await get(MANAGER, "/api/v3/reviews?state=bogus")).status, 400, "query parameters are validated");
   const someone = p1.body.items.find(x => x.owner === SCREENER);
-  await t.call(SCREENER, "/api/review", { id:someone.id, status:"Full text needed", note:"" });
+  await t.call(SCREENER, "/api/disposition", { id:someone.id, value:"full_text_needed" });
   await flushLifecycle(t.BUCKET);
   const one = await get(SCREENER, "/api/v3/reviews/" + someone.id);
   assert.equal(one.status, 200); assert.equal(one.body.review.state, "full_text_needed"); assert.ok(one.body.next.includes("screening"));
@@ -157,7 +157,7 @@ test("conflict detection: a save with an old revision is refused with the curren
   const stale = await t.call(MANAGER, "/api/review", { id, status:"Complete", note:"theirs", rev });
   assert.equal(stale.status, 409); assert.equal(stale.body.conflict, true); assert.equal(stale.body.current.status, "In review"); assert.equal(stale.body.current.by, SCREENER);
   assert.equal((await t.state()).assignments[0].status, "In review", "the stale save changed nothing");
-  const fresh = await t.call(MANAGER, "/api/review", { id, status:"Complete", note:"theirs", rev:first.body.rev });
+  const fresh = await t.call(MANAGER, "/api/review", { id, status:"Pending", note:"theirs", rev:first.body.rev });
   assert.equal(fresh.status, 200);
   const legacy = await t.call(MANAGER, "/api/review", { id, status:"Pending", note:"" });
   assert.equal(legacy.status, 200, "a save without a revision is accepted");

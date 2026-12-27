@@ -23,14 +23,19 @@ const sign = async (t, who, id) => { const pre = (await t.call(who, "/api/sign-p
   const r = await worker.fetch(new Request("http://localhost/api/sign", { method:"POST", headers:{ "oai-authenticated-user-email":who, "Content-Type":"application/json", "x-esign-reauth":"1" }, body:JSON.stringify({ kind:"screening", id, expected_content_sha256:pre.content_sha256, reviewed_evidence_sha256:pre.evidence_sha256 }) }), t.env);
   return { status:r.status, body:await r.json() }; };
 
-test("off by default: the status box, bulk updates and signatures behave exactly as before", async () => {
-  const t = await makeEnv(seed());
+test("switched off: the status box, bulk updates and signatures behave exactly as before", async () => {
+  const t = await makeEnv(seed(false));
   assert.equal((await t.call(SCREENER, "/api/review", { id:"a1", status:"Complete", note:"n" })).status, 200);
   assert.equal((await t.call(MANAGER, "/api/bulk-status", { ids:["53000002"], status:"Complete" })).body.updated, 1);
   assert.equal((await sign(t, SCREENER, "a3")).status, 200);
   for (const id of ["a1", "a2", "a3"]) { const a = await item(t, id); assert.equal(a.status, "Complete"); assert.equal(a.disposition, undefined); }
   assert.equal((await t.call(SCREENER, "/api/review", { id:"a4", note:"no status" })).status, 400);
   assert.equal((await t.call(SCREENER, "/api/review", { id:"a4", status:"Awaiting QC", note:"" })).status, 400);
+});
+
+test("on by default", async () => {
+  const t = await makeEnv(seed());
+  assert.equal((await t.call(SCREENER, "/api/review", { id:"a1", status:"Complete", note:"" })).status, 409);
 });
 
 test("status box: closing is refused and changes nothing; Pending, In review and notes still save", async () => {

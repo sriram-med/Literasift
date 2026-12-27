@@ -211,7 +211,7 @@ test("restore rehearsal: an isolated restore checks the state, evidence hashes, 
   const zip = Buffer.from("PK synthetic pack");
   const state = { profiles:[{ email:MANAGER, name:"Boss", role:"manager", active:true }, { email:REVIEWER, name:"Asha", role:"reviewer", active:true, capacity:9 }], watches:[{ portfolio:"Antivirals", molecule:"aciclovir", query:"q" }], settings:{}, runs:[],
     articles:{ 1:{ id:"1", title:"Aciclovir neurotoxicity", abstract:"A synthetic patient developed confusion after aciclovir.", authors:["A B"], doi:"10.1/1", events:[], evidence:{ efetch:{ key:"evidence/1/efetch.xml", sha256:sha(xml) } } } },
-    assignments:[{ id:"a1", pmid:"1", portfolio:"Antivirals", molecules:["aciclovir"], reviewer:REVIEWER, status:"In review" }],
+    assignments:[{ id:"a1", pmid:"1", portfolio:"Antivirals", molecules:["aciclovir"], reviewer:REVIEWER, status:"In review", disposition:{ value:"excluded", reason:"No adverse event", by:REVIEWER, at:"2026-11-02T00:00:00Z" } }],
     issuedPacks:[{ id:"pk1", client:"k1", sha256:sha(zip), filename:"pack.zip" }],
     pullJobs:[{ id:"j1", by:MANAGER, route:"/api/pull-query", body:{ watch:"x" }, state:"running", startedAt:"2026-12-01T00:00:00Z" }] };
   await bucket.put("bench.json", JSON.stringify(state)); await bucket.put("evidence/1/efetch.xml", xml); await bucket.put("issued-packs/pk1.zip", zip);

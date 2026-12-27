@@ -1,6 +1,6 @@
 # Plan: overhaul of assignments and screening
 
-Status: phase 1 is built (`docs/ASSIGNMENTS_P1_RELEASE.md`, flag `decision_required`, off by default); phases 2 to 6 are proposals. Line numbers refer to `worker/index.js` at `518af59`.
+Status: phase 1 is built (`docs/ASSIGNMENTS_P1_RELEASE.md`, flag `decision_required`, on by default); phases 2 to 6 are proposals. Line numbers refer to `worker/index.js` at `518af59`.
 
 ## 1. What exists today
 
