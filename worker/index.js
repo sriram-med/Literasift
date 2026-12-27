@@ -39,6 +39,10 @@ import { createAllocator, usesEngine, isAway, POOL_REASONS } from "./modules/all
 import { ALLOCATION_SCRIPT, ALLOCATION_CSS } from "./modules/allocation-client.js";
 import { SCREENING_SCRIPT, SCREENING_CSS } from "./modules/screening-client.js";
 import { SAFETY_SCRIPT, SAFETY_CSS } from "./modules/safety-client.js";
+import { VISUAL_SCRIPT, VISUAL_CSS } from "./modules/visual-client.js";
+import { ASSIGNMENTS_SCRIPT, ASSIGNMENTS_CSS } from "./modules/assignments-client.js";
+import { ASSISTANT_SCRIPT, ASSISTANT_CSS } from "./modules/assistant-client.js";
+import { createAssistant } from "./modules/assistant.js";
 import { createMah, mahCountriesOf } from "./modules/mah.js";
 import { createSafetyEngine, parseQuestion, drugQuery, countryQuery, wordQuery, GOALS } from "./modules/safety-engine.js";
 import * as OPS from "./modules/ops.js";
@@ -3721,6 +3725,19 @@ async function safetyRoute(env, state, viewer, path, body, cfg) {
     await audit(env, { by:viewer.email, action:"safety_finder.search", target:(client?.name ? client.name + ": " : "") + text.slice(0, 160), detail:{ count:got.count, goals:goals.join(","), drugs:molecules.join(","), countries:countries.length, from, to } });
     return json({ ...got, notes, goals, goalLabels:Object.fromEntries(goals.map(g => [g, GOALS[g].label])), drugs:molecules, names, words:u.words, countries, from, to, step:SF_READ });
   } catch (error) { return json({ error:"PubMed did not answer: " + String(error.message).slice(0, 160) + ". Try again." }, 502); }
+}
+// ---- Pip, the assistant (flag assistant, modules/assistant.js): reads what this person may see, and only proposes changes. ----
+const pipBase = () => ({ SAFETY, MAH, drugs:DRUG_LEXICON, runCompleted, mayWorkOn, STAGE:STAGE_LABEL, step:a => workStep(a),
+  isLate:(state, a) => { const w = waitField(state, a).ftw; return w ? w.due < day() : isLateScreening(a, day()); }, dueOf:(state, a) => String(waitField(state, a).ftw?.due || a.dueAt || "").slice(0, 10),
+  received:(state, a) => String(state.articles?.[a.pmid]?.pullAt || a.createdAt || irdOf(state, a) || "").slice(0, 10),
+  likely:(a, art) => { const c = art.caseFacts || {}; return Boolean(c.caseReport && c.minimum?.patient && (art.events || []).length && c.patient?.count !== undefined && (c.patient.count || 1) <= 1); },
+  when:t => new Date(t).toLocaleString("en-GB", { timeZone:"Asia/Kolkata", weekday:"short", day:"numeric", month:"short", hour:"2-digit", minute:"2-digit" }),
+  caseClient:(state, c) => watchFor(state, c.portfolio, c.molecule || "")?.client || clientIdFor(state, { portfolio:c.portfolio, molecules:c.molecule ? [c.molecule] : [] }) || "" });
+async function pipAnswer(env, state, viewer, body, cfg) {
+  const manager = viewer.role === "manager", safety = async (path, x) => { const r = await safetyRoute(env, state, viewer, path, x, cfg), j = await r.json(); if (!r.ok) throw new Error(j.error || "That did not work. Try again."); return j; };
+  const deps = { ...pipBase(), safety, reading:async (art, a) => (await safety("/api/safety-article", { id:a.id })).reading, nextPull:id => { const sl = scheduleSlots(groupSchedule(state, id)); return sl.next || ""; } };
+  let lib = null; const visible = { clients:clientsFor(state, viewer).map(c => ({ ...c, mah:flagOn(state, "mah_filter") ? mahCountriesOf(c) : [] })), assignments:state.assignments.filter(a => !a.archived && mayAccess(state, viewer, a)).map(a => ({ ...a, client:clientIdFor(state, a) || "" })), cases:(state.cases || []).filter(c => caseVisible(state, viewer, c)), library:() => (lib ||= libraryFor(state, viewer, manager)) };
+  return createAssistant(deps)({ env, state, viewer, body, visible, today:day() });
 }
 const mahField = (state, a, lists) => { const l = lists.size && lists.get(clientIdFor(state, a)); return l ? { mah:MAH.check(state.articles[a.pmid], l) } : {}; };
 const patientWords = /\b(patient|man|woman|boy|girl|male|female|child|infant|neonate|newborn|toddler|adolescent|case|admitted|hospital|presented)\b/i;
@@ -10138,6 +10155,10 @@ async function apiCore(request, env, path) {
   if (["/api/safety-search", "/api/safety-read", "/api/safety-article"].includes(path) && viewer) {
     if (!flagOn(state, "local_engine")) return json({ error:"Switch on “Safety Finder” in Settings first." }, 409);
     return safetyRoute(env, state, viewer, path, body, withSettings(env, state));
+  }
+  if (path === "/api/pip" && viewer) {
+    if (!flagOn(state, "assistant")) return json({ error:"Switch on “Pip, the assistant” in Settings first." }, 409);
+    return json(await pipAnswer(env, state, viewer, body, withSettings(env, state)));
   }
   if (path === "/api/screening-pace" && viewer) {
     // Decisions of the last 7 days per person, with the time per decision where the panel measured it. A person sees their own; a manager sees everybody.
@@ -17593,7 +17614,7 @@ let toastTimer;
 const message = (value, error=false) => { const t=$("toast"); t.textContent=value; t.className="show"+(error?" err":""); clearTimeout(toastTimer); toastTimer=setTimeout(()=>t.className="",error?6000:2800); };
 // Requests that only read are tried again when the server is briefly unreachable (HTTP 502/503/504 from the proxy, or a dropped connection),
 // so a progress check during a busy moment does not mark a pull that is still running as failed. Requests that change data are never repeated.
-const API_READS=/^(pull-job|pulls-live|background-tasks|surveillance-completeness|scheduler-status|state|run-summary|team-counts|this-week|dashboard|planner|saved-searches|alerts-preview|watch-preview|drug-lookup|search|abstracts|pulled-articles|alert-map|case-versions|drug-week-stats|meddra-search|library-trace|library|assignments)$/;
+const API_READS=/^(pull-job|pulls-live|background-tasks|surveillance-completeness|scheduler-status|state|run-summary|team-counts|this-week|dashboard|planner|saved-searches|alerts-preview|watch-preview|drug-lookup|search|abstracts|pulled-articles|alert-map|case-versions|drug-week-stats|meddra-search|library-trace|library|assignments|pip)$/;
 async function api(route, body) {
   const url=route.startsWith("/")?route:"/api/"+route, opts=body === undefined ? {} : { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body) };
   const tries=API_READS.test(String(route).replace("/api/","").split("?")[0])||(body&&body.action==="list"&&route==="alert-map")?4:1;
@@ -20117,7 +20138,7 @@ async function portalPage(request, env, path) {
 }
 // LiteraSift 3.0: the design tokens (--ls-*) and the 3.0 workspace script are added after the main page script. They are joined here, outside
 // the page template, so the script source needs no template escaping; a replacer function keeps "$" sequences in it literal.
-const appPage = html.replace("</script></html>", () => "</script><style>" + tokensCss(":root") + WORKBENCH_CSS + OPS_CSS + P1_CSS + P2_CSS + P4_CSS + FULLTEXT_CSS + ALLOCATION_CSS + SCREENING_CSS + SAFETY_CSS + MOBILE_CSS + "</style><script>" + WORKBENCH_SCRIPT + "</script><script>" + OPS_SCRIPT + "</script><script>" + P1_SCRIPT + "</script><script>" + P2_SCRIPT + P3_SCRIPT + P4_SCRIPT + FULLTEXT_SCRIPT + ALLOCATION_SCRIPT + "\n" + SCREENING_SCRIPT + "\n" + SAFETY_SCRIPT + "\n" + MOBILE_SCRIPT + "</script></html>");
+const appPage = html.replace("</script></html>", () => "</script><style>" + tokensCss(":root") + WORKBENCH_CSS + OPS_CSS + P1_CSS + P2_CSS + P4_CSS + FULLTEXT_CSS + ALLOCATION_CSS + SCREENING_CSS + SAFETY_CSS + MOBILE_CSS + VISUAL_CSS + ASSIGNMENTS_CSS + ASSISTANT_CSS + "</style><script>" + WORKBENCH_SCRIPT + "</script><script>" + OPS_SCRIPT + "</script><script>" + P1_SCRIPT + "</script><script>" + P2_SCRIPT + P3_SCRIPT + P4_SCRIPT + FULLTEXT_SCRIPT + ALLOCATION_SCRIPT + "\n" + SCREENING_SCRIPT + "\n" + SAFETY_SCRIPT + "\n" + VISUAL_SCRIPT + "\n" + ASSIGNMENTS_SCRIPT + "\n" + MOBILE_SCRIPT + "\n" + ASSISTANT_SCRIPT + "</script></html>");
 // P2: the light queue page (fast_queue flag). It carries no data; the list comes from /api/p2/queue.
 const QUEUE_PAGE = queuePage(tokensCss(":root"));
 export default {

@@ -1,0 +1,60 @@
+// Pip, the assistant (flag assistant), and the page modules that came with it. Synthetic data only.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { MANAGER, SCREENER, SCREENER2, makeEnv, fakeNcbi, withFetch } from "./helpers.mjs";
+import { readAsk, near } from "../worker/modules/assistant.js";
+import { ASSISTANT_SCRIPT } from "../worker/modules/assistant-client.js";
+import { ASSIGNMENTS_SCRIPT } from "../worker/modules/assignments-client.js";
+import { VISUAL_SCRIPT } from "../worker/modules/visual-client.js";
+
+const vocab = { clients:[{ id:"k1", name:"Laurus Labs", short:"laurus" }, { id:"k2", name:"USV India", short:"usv" }], people:[{ id:"asha@x", name:"Asha Rao", short:"Asha" }, { id:"ravi@x", name:"Ravi", short:"Ravi" }], molecules:["abacavir", "dolutegravir"], drugs:[], isCountry:p => /^kenya$/i.test(p) ? ["Kenya"] : [] };
+const ask = (q, ctx) => { const r = readAsk(q, vocab, { today:"2026-12-27", ctx }); return { ...r, set:Object.fromEntries(Object.entries(r.f).filter(([, v]) => Array.isArray(v) ? v.length : v)) }; };
+test("requests in ordinary words", () => {
+  assert.deepEqual([ask("give me laurus articles with mah").intent, ask("give me laurus articles with mah").set], ["articles", { clients:["k1"], mah:true }]); assert.deepEqual(ask("larus articles in MAH countries").set, { clients:["k1"], mah:true }, "one letter missing");
+  assert.deepEqual(ask("overdue USV articles").set, { clients:["k2"], late:true }); assert.deepEqual(ask("Ravi's overdue articles").set, { late:true, who:"ravi@x" }); assert.deepEqual(ask("articles for 14–20 December").set, { from:"2026-12-14", to:"2026-12-20" }); assert.deepEqual(ask("articles for 28 dec to 3 jan").set, { from:"2025-12-28", to:"2026-01-03" });
+  assert.deepEqual(ask("unseen abacavir articles not yet screened").set.steps.slice().sort(), ["qc_returned", "screening", "unallocated"]); assert.deepEqual(ask("candidates for laurus").set, { clients:["k1"], likely:true });
+  assert.equal(ask("chart overdue by person").group, "person"); assert.equal(ask("search pubmed for off-label use of dolutegravir").intent, "pubmed"); assert.equal(ask("Does the FDA label of abacavir mention rash?").intent, "label"); assert.deepEqual(ask("Does the FDA label of abacavir mention rash?").words, ["rash"]); assert.equal(ask("tell me about PMID 12345678").pmid, "12345678"); assert.equal(ask("open library").page, "Library");
+  const a = ask("assign 10 unassigned laurus articles to asha"); assert.deepEqual([a.intent, a.person, a.limit, a.set], ["assign", "asha@x", 10, { clients:["k1"], steps:["unallocated"] }]); assert.deepEqual(ask("assign 5 articles to Zed").unknown, ["Zed"]);
+  assert.ok(near("laurus", "larus") && near("abacavir", "abacavri") && !near("usv", "usa"));
+});
+test("a not is never read as a yes", () => {
+  assert.deepEqual(ask("laurus articles, not Asha").set, { clients:["k1"], notPeople:["asha@x"] }); assert.deepEqual(ask("all articles except laurus").set, { notClients:["k1"] }); assert.deepEqual(ask("articles not in mah").set, { mahOut:true }); assert.deepEqual(ask("articles that are not overdue").set, { notLate:true });
+  assert.deepEqual(ask("laurus articles excluding articles already processed").set, { clients:["k1"], open:true }); assert.equal(ask("articles not yet screened").negated, ""); assert.match(ask("not potential icsrs for usv").negated, /icsrs/); assert.match(ask("articles without a doi").negated, /doi/);
+});
+test("a follow-up narrows or changes the last list", () => {
+  const ctx = { f:{ clients:["k1"], mah:true, late:true, steps:[] }, intent:"articles" }; assert.deepEqual(ask("only dolutegravir", ctx).set, { clients:["k1"], molecules:["dolutegravir"], mah:true, late:true }); assert.deepEqual(ask("and for usv", ctx).set.clients, ["k2"]); assert.deepEqual(ask("which of them are not overdue", ctx).set, { clients:["k1"], mah:true, notLate:true });
+  assert.deepEqual(ask("chart by client", ctx).set, { mah:true, late:true }, "one client cannot be compared with others");
+  assert.deepEqual(ask("abacavir articles", ctx).set, { molecules:["abacavir"] }, "a full request starts again");
+});
+
+const d = n => new Date(Date.now() + 19800000 + n * 864e5).toISOString().slice(0, 10);
+const art = (id, title, abstract, aff) => ({ id, title, abstract, affiliations:aff ? [aff] : [], affiliation:aff || "", events:[], journal:"J Syn", date:"2026" });
+const seed = (on = true) => ({ clients:[{ id:"k1", name:"Laurus Labs", mahCountries:["Malawi", "Kenya"] }, { id:"k2", name:"Other Pharma", mahCountries:[] }], schema:{ grouping:"client" }, watches:[["Laurus Labs", "abacavir", "k1"], ["Other Pharma", "metformin", "k2"]].map(([portfolio, molecule, client]) => ({ portfolio, molecule, query:molecule, client })),
+  memberships:[{ email:SCREENER, portfolio:"Laurus Labs", role:"screener" }, { email:SCREENER2, portfolio:"Other Pharma", role:"screener" }], profiles:[[MANAGER, "Boss", "manager"], [SCREENER, "Asha", "reviewer", "Laurus Labs"], [SCREENER2, "Ravi", "reviewer", "Other Pharma"]].map(([email, name, role, portfolio]) => ({ email, name, role, active:true, capacity:99, ...(portfolio ? { portfolio } : {}) })),
+  articles:{ "71000001":art("71000001", "Rash after abacavir", "A 40-year-old man developed rash after abacavir.", "Lilongwe, Malawi"), "71000002":art("71000002", "Abacavir failure", "A 45-year-old man had virological failure on abacavir.", "Paris, France"), "71000003":art("71000003", "Abacavir review", "A review.", ""), "71000004":art("71000004", "Metformin and acidosis", "Lactic acidosis after metformin.", "Nairobi, Kenya") },
+  assignments:[["a1", "71000001", "k1", SCREENER, -4], ["a2", "71000002", "k1", SCREENER, 3], ["a3", "71000003", "k1", "", 5], ["a4", "71000004", "k2", SCREENER2, -1]].map(([id, pmid, client, reviewer, n]) => ({ id, pmid, client, portfolio:client === "k1" ? "Laurus Labs" : "Other Pharma", molecules:[client === "k1" ? "abacavir" : "metformin"], reviewer, status:"Pending", dueAt:d(n), ird:d(-9), history:[] })), settings:{ pullWeek:"off", flags:{ assistant:on, allocation_client_check:true } } });
+const LABEL = { results:[{ set_id:"s1", effective_time:"20260101", openfda:{ generic_name:["ABACAVIR"], brand_name:["SYN"] }, boxed_warning:["Serious hypersensitivity reactions have occurred."], indications_and_usage:["For HIV-1 infection."], adverse_reactions:["Common reactions were nausea and headache. Rash was reported."] }] };
+test("the answers: lists, counts, charts and one article, only from what the person may open", async () => {
+  const t = await makeEnv(seed()), before = await t.state(), pip = async (who, q, x = {}) => { const r = await t.call(who, "/api/pip", { q, ...x }); assert.equal(r.status, 200, JSON.stringify(r.body)); return r.body; };
+  await withFetch(url => String(url).includes("api.fda.gov") ? new Response(JSON.stringify(LABEL)) : fakeNcbi([]).handler(url), async () => {
+    const a = await pip(MANAGER, "give me laurus articles with mah"); assert.deepEqual(a.ids, ["a1"]); assert.deepEqual(a.understood.map(u => u.label), ["Laurus Labs", "MAH countries"]); assert.match(a.notes.join(" "), /1 article outside the MAH countries and 1 article with no known country are left out/); assert.match(a.items[0].country, /MAH: Malawi/);
+    assert.deepEqual((await pip(MANAGER, "articles not in mah")).ids, ["a2"]); assert.deepEqual((await pip(MANAGER, "overdue articles")).ids, ["a1", "a4"], "most overdue first"); assert.deepEqual((await pip(MANAGER, "lack of effect of abacavir")).ids, ["a2"]); assert.deepEqual((await pip(MANAGER, "only the overdue ones", { ctx:(await pip(MANAGER, "laurus articles")).ctx })).ids, ["a1"]);
+    assert.deepEqual((await pip(MANAGER, "give me laurus articles with mah", { drop:["mah"] })).ids.sort(), ["a1", "a2", "a3"]); const c = await pip(MANAGER, "chart articles by client"); assert.equal(c.chart.title, "Articles by client"); assert.deepEqual(c.chart.rows.map(r => [r.label, r.v.late]), [["Laurus Labs", 1], ["Other Pharma", 1]]);
+    assert.match((await pip(MANAGER, "zydus articles")).say, /no client, drug or person called “zydus”/); assert.match((await pip(MANAGER, "articles without a doi")).say, /not guessed/); assert.match((await pip(MANAGER, "other pharma articles with mah")).say, /has no MAH countries/);
+    assert.deepEqual((await pip(SCREENER, "all articles")).ids.sort(), ["a1", "a2"]); assert.match((await pip(SCREENER, "other pharma articles")).say, /know no client|None of your/, "another client's name is not confirmed"); { const x = await pip(SCREENER, "and lack of effect", { ctx:{ f:{ clients:["k2"], who:SCREENER2 }, intent:"articles" } }); assert.ok(!JSON.stringify(x).includes("k2") && !JSON.stringify(x).toLowerCase().includes("metformin"), "a forged client is ignored"); const y = await pip(SCREENER, "search pubmed", { ctx:{ f:{ clients:["k2"] }, intent:"pubmed" } }); assert.ok(!JSON.stringify(y).toLowerCase().includes("metformin")); }
+    assert.deepEqual((await pip(SCREENER, "what should I do next?")).ids, ["a1", "a2"]);
+    const one = await pip(SCREENER, "tell me about this article", { pmid:"71000001" }); assert.equal(one.reading.pairs[0].drug.toLowerCase(), "abacavir"); assert.equal(one.actions[0].id, "a1"); assert.equal((await pip(SCREENER, "tell me about PMID 71000004")).items.length, 0, "not their article");
+    const l = await pip(SCREENER, "Does the FDA label of abacavir mention rash?"); assert.match(l.say, /mentions “rash” in Adverse reactions/); assert.match(l.notes[0], /not the client's reference safety information/); assert.match((await pip(SCREENER, "Does the FDA label of abacavir mention gout?")).say, /did not find “gout”/); assert.match((await pip(SCREENER, "boxed warning of abacavir")).lines[0].text, /hypersensitivity/);
+    assert.match((await pip(MANAGER, "when was the last pull for laurus")).lines[0].text, /No complete pull yet/); assert.match((await pip(MANAGER, "overdue cases in synchrony")).notes[0], /Not used here: Overdue/);
+  });
+  assert.deepEqual((await t.state()).assignments, before.assignments);
+});
+test("handing out work is only proposed; the ordinary route does it, for managers", async () => {
+  const t = await makeEnv(seed()), p = (await t.call(MANAGER, "/api/pip", { q:"assign unassigned laurus articles to asha" })).body; assert.deepEqual([p.confirm.route, p.confirm.body.ids, p.confirm.body.to], ["reassign", ["a3"], SCREENER]); assert.equal((await t.state()).assignments.find(a => a.id === "a3").reviewer, "", "nothing changed yet");
+  const r = await t.call(MANAGER, "/api/reassign", p.confirm.body); assert.equal(r.body.moved, 1, JSON.stringify(r.body)); assert.match((await t.call(SCREENER, "/api/pip", { q:"assign laurus articles to asha" })).body.say, /Only a manager/); assert.match((await t.call(MANAGER, "/api/pip", { q:"assign unassigned laurus articles to zed" })).body.say, /know nobody called “zed”/i); assert.match((await t.call(MANAGER, "/api/pip", { q:"assign overdue laurus articles to ravi" })).body.say, /has no role for Laurus Labs/);
+});
+test("PubMed through Pip, the switch, and page scripts that parse", async () => {
+  const t = await makeEnv(seed()), n = fakeNcbi([{ pmid:"72000001", date:"2026-05-01", title:"Failure", abstract:"A 45-year-old man had virological failure on abacavir.", affiliation:"Lilongwe, Malawi" }, { pmid:"72000002", date:"2026-05-01", title:"Other", abstract:"Abacavir was well tolerated.", affiliation:"Lilongwe, Malawi" }]);
+  await withFetch(url => String(url).includes("api.fda.gov") ? new Response("{}", { status:404 }) : n.handler(url), async () => { const r = (await t.call(MANAGER, "/api/pip", { q:"search pubmed for lack of effect of abacavir in MAH countries for laurus" })).body; assert.deepEqual((r.papers || []).map(x => x.pmid), ["72000001"], JSON.stringify(r)); assert.equal(r.actions[0].kind, "finder"); });
+  assert.equal((await (await makeEnv(seed(false))).call(MANAGER, "/api/pip", { q:"help" })).status, 409); for (const s of [ASSISTANT_SCRIPT, ASSIGNMENTS_SCRIPT, VISUAL_SCRIPT]) assert.doesNotThrow(() => new Function(s));
+});
