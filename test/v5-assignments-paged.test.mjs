@@ -85,3 +85,11 @@ test("/api/assignments gives whole-tab counts and menu choices (facets), and eve
   const s = (await t.call(SCREENER, "/api/assignments", { facets:true, limit:1 })).body;
   assert.equal(s.facets.counts.total, 2, "a screener's counts cover only what they may see");
 });
+
+test("/api/assignments with a PMID gives only that article's rows, within the viewer's access", async () => {
+  const t = await setup();
+  const m = (await t.call(MANAGER, "/api/assignments", { pmid:"2" })).body;
+  assert.deepEqual(m.rows.map(r => r.id), ["b"]); assert.ok(m.articles["2"]); assert.equal(m.filter.pmid, "2");
+  assert.deepEqual((await t.call(SCREENER, "/api/assignments", { pmid:"2" })).body.rows, [], "a screener does not see another client's article");
+  assert.deepEqual((await t.call(SCREENER, "/api/assignments", { pmid:"1" })).body.rows.map(r => r.id), ["a"]);
+});

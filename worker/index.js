@@ -12713,7 +12713,9 @@ async function apiCore(request, env, path) {
     const f = Object.fromEntries(QF_KEYS.map(k => [k, k === "mols" ? String(body[k] ?? "").slice(0, 8000) : str(body[k])])); f.q = f.q.trim().toLowerCase(); f.sort = ["oldest", "score", "likely"].includes(f.sort) ? f.sort : "newest";
     const scope = body.scope === "mine" ? "mine" : "all", offset = Math.max(0, Math.floor(Number(body.offset) || 0)), limit = Math.min(5000, Math.max(1, Math.floor(Number(body.limit) || 500)));
     const ctx = { today:day(), me:email, oneLc:oneLifecycle(state), LC:{ isOpenWork, isLateScreening, needsScreening }, pendingEvidence:f.special === "pendingevidence" ? new Set(monitoringCounts(state, viewer).pendingEvidenceIds || []) : null };
-    const artOf = a => state.articles[a.pmid], visible = a => !a.archived && (manager || mayAccess(state, viewer, a)) && (scope !== "mine" || a.reviewer === email);
+    // pmid: only the rows of one article (opening an article needs all of its rows, not the whole list).
+    const onePmid = body.pmid ? String(body.pmid).slice(0, 40) : "";
+    const artOf = a => state.articles[a.pmid], visible = a => !a.archived && (!onePmid || String(a.pmid) === onePmid) && (manager || mayAccess(state, viewer, a)) && (scope !== "mine" || a.reviewer === email);
     const placed = a => f.country ? { ...artOf(a), place:placeOf(artOf(a)) } : artOf(a);
     // Filters on stored fields with a PMID order: filtered and ordered on the stored assignments, and only the page is built into
     // full rows, so a page stays quick at 100,000. Any other filter or order needs the full rows (wait, MAH, score), built for all.
@@ -12736,7 +12738,7 @@ async function apiCore(request, env, path) {
     const articles = Object.fromEntries([...new Set(page.map(a => a.pmid))].map(id => [id, state.articles[id]]).filter(([, x]) => x).map(([k, x]) => [k, slimArticle(x)]));
     // facets: the chip counts, summary counts and menu choices for the whole tab (every visible row, before the filters), as the page shows them.
     const facets = body.facets ? qfFacets(assignmentRowsFor(state, viewer, null, state.assignments.filter(visible)), a => { const x = artOf(a); return x ? { ...x, place:placeOf(x) } : x; }, { ...ctx, LC:{ ...ctx.LC, isWaiting:lcIsWaiting } }) : undefined;
-    return json({ rows:page, articles, total, offset, limit, more:offset + page.length < total, filter:{ ...f, scope }, ...(facets ? { facets } : {}), etag:stateObject?.etag || "" });
+    return json({ rows:page, articles, total, offset, limit, more:offset + page.length < total, filter:{ ...f, scope, ...(onePmid ? { pmid:onePmid } : {}) }, ...(facets ? { facets } : {}), etag:stateObject?.etag || "" });
   }
 
   if (path === "/api/cases-export" && viewer) {
