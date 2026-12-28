@@ -65,3 +65,15 @@ Measured on Dec 27, 2026, same synthetic data, manager, server time only, second
 | 100,000, cache 120,000 (after) | 3,491 ms | 520 ms | 1,222 ms | 1,241 ms |
 
 The screening cache held 60,000 articles and was emptied whenever it filled, so at 100,000 every load scored every article again. It now holds 120,000 (about 0.5 KB an entry). Filters on the wait, MAH, clinical, indication or "special" fields, and the score or likely-case order, build full rows for every visible assignment; filters on stored fields with a PMID order build only the page.
+
+
+## Phase 2d, step 2b: whole-tab counts and id lists; country cache
+
+Measured on Dec 27, 2026 (evening), synthetic data as above but with each article's `id` set, as stored articles have it. Manager, server time, second call.
+
+| Citations | `GET /api/state` before (country cache 60,000) | after (120,000) | 500 rows with facets | every matching id (overdue) |
+|---|---|---|---|---|
+| 20,000 | 841 ms | 841 ms | 296 ms | 288 ms |
+| 100,000 | 17,659 ms | 4,809 ms | 2,060 ms | 1,882 ms |
+
+The country of every article (modules/country.js, live since Dec 27) is remembered per article, but the store was emptied whenever it passed 60,000, so at 100,000 every load read every article's country again. It now holds 120,000, like the screening cache. Facets (chip and summary counts, menu choices) and the id list need full rows for every visible assignment, so they cost about as much as one full row build.

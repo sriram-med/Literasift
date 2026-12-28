@@ -358,11 +358,12 @@ function read(a) {
   if (full.a) return put(full.a.c, "clue", full.a.t, true);
   const j = canonical(a.journalCountry) || String(a.journalCountry || "").trim() || fromJournal(a.journal); return j ? { n:j, b:"journal", t:a.journalCountry ? "The journal is published there. The article names no country." : "Read from the journal's name.", all:[] } : { n:"", b:"", t:"", all:[] };
 }
+// 5.0 Phase 2d: room for 100,000 articles, as for the screening cache, so a full load at that size reads each article once and not on every load.
 const memo = new Map(), size = v => typeof v === "string" ? v.length : Array.isArray(v) ? v.length : 0;
 // f:true when the full text says it, not the record.
 // { n:country or "", b:a key of BASIS or "", t:the words it rests on, all:every country the event or the authors point to (never the journal's) }
 export function placeOf(a) {
   if (!a) return { n:"", b:"", t:"", all:[] };
   const sig = [size(a.title), size(a.abstract), size(a.affiliation), size(a.affiliations), size(a.authorDetails), a.affiliationCountry || "", a.patientCountry?.name || "", a.journalCountry || "", a.textPlace?.key || ""].join("|"), k = a.id || "", hit = k && memo.get(k); if (hit && hit.sig === sig && hit.title === a.title) return hit.p;
-  const p = read(a); if (k) { if (memo.size > 60000) memo.clear(); memo.set(k, { sig, title:a.title, p }); } return p;
+  const p = read(a); if (k) { if (memo.size > 120000) memo.clear(); memo.set(k, { sig, title:a.title, p }); } return p;
 }

@@ -71,3 +71,17 @@ test("the page filters with the same source as the server", async () => {
   const { html } = await import("./helpers.mjs").then(async h => ({ html:await (await (await h.makeEnv({})).get(MANAGER, "/")).text() }));
   assert.ok(html.includes("const QF=(()=>{function isOpenItem(") && html.includes("QF.rowMatches(a,art(a),filt,ctx)"), "applyFilter uses the shared filters");
 });
+
+test("/api/assignments gives whole-tab counts and menu choices (facets), and every matching id", async () => {
+  const t = await setup();
+  const r = (await t.call(MANAGER, "/api/assignments", { limit:1, facets:true })).body;
+  assert.equal(r.rows.length, 1);
+  assert.equal(r.facets.counts.total, 4, "counts cover the whole tab, not the page");
+  assert.deepEqual(r.facets.molecules, ["carmustine", "metformin"]);
+  assert.deepEqual(r.facets.people, [SCREENER]);
+  assert.ok(r.facets.counts.unassigned >= 2 && r.facets.countries.includes("Unknown"));
+  const ids = (await t.call(MANAGER, "/api/assignments", { ids:true, molecule:"metformin", sort:"oldest" })).body;
+  assert.deepEqual(ids.ids, ["a", "c", "d"]); assert.deepEqual(ids.pmids, ["1", "3", "4"]); assert.equal(ids.total, 3); assert.equal(ids.rows, undefined);
+  const s = (await t.call(SCREENER, "/api/assignments", { facets:true, limit:1 })).body;
+  assert.equal(s.facets.counts.total, 2, "a screener's counts cover only what they may see");
+});
