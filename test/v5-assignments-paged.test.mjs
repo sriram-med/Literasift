@@ -93,3 +93,13 @@ test("/api/assignments with a PMID gives only that article's rows, within the vi
   assert.deepEqual((await t.call(SCREENER, "/api/assignments", { pmid:"2" })).body.rows, [], "a screener does not see another client's article");
   assert.deepEqual((await t.call(SCREENER, "/api/assignments", { pmid:"1" })).body.rows.map(r => r.id), ["a"]);
 });
+
+test("/api/assignments summary gives the page's workload strip, molecule row and group headings for the whole tab", async () => {
+  const t = await setup();
+  const r = (await t.call(MANAGER, "/api/assignments", { limit:1, summary:true, client:"u" })).body;
+  assert.equal(r.summary.rows, 4, "the strip covers every row of the tab"); assert.equal(r.summary.matched, 3, "the groups cover the filtered rows");
+  assert.equal(r.summary.workload.done, 1, "one Complete row");
+  assert.deepEqual(r.summary.molecules, [["metformin", 3]], "the molecule row counts the chosen client only");
+  assert.deepEqual(r.summary.groups.u, { n:3, done:1, open:2 }); assert.deepEqual(r.summary.groups["u|metformin"], { n:3, done:1, open:2 });
+  assert.equal(r.summary.groups.n, undefined, "a client filtered out has no heading");
+});

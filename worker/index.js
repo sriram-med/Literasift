@@ -9,8 +9,8 @@ import { OVERLAP_DEFAULTS, overlapDays, manifestOf, gzipJson, heatmap, gapInterv
 import { controller as ncbiController, buildRequest as buildNcbiRequest, parseRetryAfter, NcbiError, backoffMs as ncbiBackoff } from "./modules/ncbi-controller.js";
 import { labelIndicationCheck, indicationsIn, bestStatus, IND_STATUS } from "./modules/indication.js";
 import { citationRow, citationSearchFields, citationMatches, citationFacets, citationTable, CITATION_PREFIXES } from "./modules/citation-fields.js";
-import { QUEUE_FILTER_SRC, rowMatches as qfRowMatches, rowOrder as qfRowOrder, queueFacets as qfFacets, FILTER_KEYS as QF_KEYS, molsOk as qfMolsOk } from "./modules/queue-filter.js";
-import { isWaiting as lcIsWaiting } from "./modules/lifecycle.js";
+import { QUEUE_FILTER_SRC, rowMatches as qfRowMatches, rowOrder as qfRowOrder, queueFacets as qfFacets, queueSummary as qfSummary, FILTER_KEYS as QF_KEYS, molsOk as qfMolsOk } from "./modules/queue-filter.js";
+import { isWaiting as lcIsWaiting, screenDue as lcScreenDue } from "./modules/lifecycle.js";
 import { lifecycleSnapshot, diffLifecycle, queueLifecycleEvents, CLOSING_STATUSES, decidedStatus, workStep, stepOf, oneLifecycle, stageOfStep, isOpenStep, isOpenWork, needsScreening, isLateScreening, isClosedWork, WORK_STEP_SRC } from "./modules/lifecycle.js";
 import { FULLTEXT_DAYS, tracksWait, retrieverFor, waitStart, heldBecause, returnToScreening, isWaiting } from "./modules/fulltext-wait.js";
 import { recordRev } from "./modules/models.js";
@@ -12737,8 +12737,14 @@ async function apiCore(request, env, path) {
     }
     const articles = Object.fromEntries([...new Set(page.map(a => a.pmid))].map(id => [id, state.articles[id]]).filter(([, x]) => x).map(([k, x]) => [k, slimArticle(x)]));
     // facets: the chip counts, summary counts and menu choices for the whole tab (every visible row, before the filters), as the page shows them.
+    // summary: the workload strip, clinical tiles, molecule row and group headings of the list page, for the whole tab (paged mode).
+    let summary;
+    if (body.summary) {
+      const all = assignmentRowsFor(state, viewer, null, state.assignments.filter(visible)), sctx = { ...ctx, LC:{ ...ctx.LC, isWaiting:lcIsWaiting, isClosedWork, screenDue:lcScreenDue }, molOf:a => a.overlap === "once" && a.countedUnder ? a.countedUnder : ((a.molecules || [])[0] || a.portfolio) };
+      summary = qfSummary(all, all.filter(a => qfRowMatches(a, placed(a), f, ctx)), artOf, f, sctx);
+    }
     const facets = body.facets ? qfFacets(assignmentRowsFor(state, viewer, null, state.assignments.filter(visible)), a => { const x = artOf(a); return x ? { ...x, place:placeOf(x) } : x; }, { ...ctx, LC:{ ...ctx.LC, isWaiting:lcIsWaiting } }) : undefined;
-    return json({ rows:page, articles, total, offset, limit, more:offset + page.length < total, filter:{ ...f, scope, ...(onePmid ? { pmid:onePmid } : {}) }, ...(facets ? { facets } : {}), etag:stateObject?.etag || "" });
+    return json({ rows:page, articles, total, offset, limit, more:offset + page.length < total, filter:{ ...f, scope, ...(onePmid ? { pmid:onePmid } : {}) }, ...(facets ? { facets } : {}), ...(summary ? { summary } : {}), etag:stateObject?.etag || "" });
   }
 
   if (path === "/api/cases-export" && viewer) {

@@ -93,6 +93,39 @@ export function queueFacets(rows, artOf, ctx) {
   const abc = (x, y) => String(x).localeCompare(String(y));
   return { counts:n, molecules:[...mols].sort(abc), people:[...people].sort(abc), countries:[...countries].sort(abc), routes:[...routes].sort((x, y) => abc(x[1], y[1])) };
 }
+// The rest of what the list page shows for a whole tab (5.0 Phase 2d, paged mode), with the page's own rules:
+//   workload: the summary strip over every row of the tab (open, due today, overdue, QC returned, complete, waiting for full text);
+//   clin: the clinical summary tiles over every row of the tab;
+//   molecules: per molecule, the rows of the chosen client (the molecule row above the list);
+//   groups: per client and per client and molecule, the filtered rows, with how many are complete and open (the list's group headings).
+// ctx.LC carries isClosedWork, needsScreening and screenDue too; clientOf(a) gives the row's client id or "".
+export function isDoneItem(a, ctx) { return ctx.oneLc ? ctx.LC.isClosedWork(a) : a.status === "Complete"; }
+export function queueSummary(rows, filtered, artOf, f, ctx, clientOf = a => a.client || "") {
+  const t = ctx.today, w = { open:0, dueToday:0, late:0, qcreturned:0, done:0, waiting:0 };
+  const cl = x => (x && x.clinical) || {}, clin = { route:0, after_start:0, before:0, comed:0, fdc:0, on_label:0, not_in_label:0, unchecked:0 };
+  const mols = new Map();
+  for (const a of rows) {
+    const art = artOf(a) || {};
+    if (isOpenItem(a, ctx)) w.open++;
+    if (ctx.oneLc ? ctx.LC.needsScreening(a) && ctx.LC.screenDue(a) === t : isOpenItem(a, ctx) && a.dueAt === t) w.dueToday++;
+    if (isLateItem(a, ctx)) w.late++;
+    if (a.qc && a.qc.status === "returned") w.qcreturned++;
+    if (isDoneItem(a, ctx)) w.done++;
+    if (ctx.oneLc && ctx.LC.isWaiting && ctx.LC.isWaiting(a)) w.waiting++;
+    const c = cl(art), tm = (c.temporal || {}).category, k = (c.combination || {}).kind, st = indStatusOf(art);
+    if ((c.routes || []).length) clin.route++;
+    if (tm === "after_start") clin.after_start++; if (tm === "before") clin.before++;
+    if (k === "With co-medication") clin.comed++; if (k === "Fixed-dose combination") clin.fdc++;
+    if (st === "on_label") clin.on_label++; if (st === "not_in_label") clin.not_in_label++; if (st === "unchecked") clin.unchecked++;
+    if (!f.client || (f.client === "none" ? !a.client : a.client === f.client)) for (const m of new Set((a.molecules || []).filter(Boolean))) mols.set(m, (mols.get(m) || 0) + 1);
+  }
+  const groups = {};
+  for (const a of filtered) {
+    const c = clientOf(a), m = ctx.molOf ? ctx.molOf(a) : ((a.molecules || [])[0] || ""), d = isDoneItem(a, ctx), o = isOpenItem(a, ctx);
+    for (const key of [c, c + "|" + m]) { const g = groups[key] || (groups[key] = { n:0, done:0, open:0 }); g.n++; if (d) g.done++; if (o) g.open++; }
+  }
+  return { workload:w, clin, molecules:[...mols], groups, rows:rows.length, matched:filtered.length };
+}
 export const FILTER_KEYS = ["client", "status", "portfolio", "molecule", "mols", "assignee", "due", "mah", "mahU", "oa", "ft", "source", "country", "ime", "q", "special", "route", "tto", "combo", "label", "timing", "sort"];
-export const QUEUE_FILTER_SRC = "(()=>{" + [isOpenItem, isLateItem, isUnassignedItem, dueOk, mahOk, specialOk, indStatusOf, clinOk, isLikely, oaGroup, ftGroup, sourceOf, artCountry, articleOk, molsOk, rowMatches, rowOrder].map(String).join("") +
-  "return {isOpenItem,isLateItem,isUnassignedItem,dueOk,mahOk,specialOk,indStatusOf,clinOk,isLikely,oaGroup,ftGroup,sourceOf,artCountry,articleOk,molsOk,rowMatches,rowOrder};})()";
+export const QUEUE_FILTER_SRC = "(()=>{" + [isOpenItem, isLateItem, isUnassignedItem, isDoneItem, dueOk, mahOk, specialOk, indStatusOf, clinOk, isLikely, oaGroup, ftGroup, sourceOf, artCountry, articleOk, molsOk, rowMatches, rowOrder, queueSummary].map(String).join("") +
+  "return {isOpenItem,isLateItem,isUnassignedItem,isDoneItem,dueOk,mahOk,specialOk,indStatusOf,clinOk,isLikely,oaGroup,ftGroup,sourceOf,artCountry,articleOk,molsOk,rowMatches,rowOrder,queueSummary};})()";
