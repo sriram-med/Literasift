@@ -126,6 +126,30 @@ export function queueSummary(rows, filtered, artOf, f, ctx, clientOf = a => a.cl
   }
   return { workload:w, clin, molecules:[...mols], groups, rows:rows.length, matched:filtered.length };
 }
+// The new All Assignments list (flag assignments_v2): its steps, buckets, due days and "Due first" order, one source for the page
+// (modules/assignments-client.js) and the server. ctx.LC also carries workStep, isWaiting, isClosedWork and needsScreening.
+export const V2_STEPS = [["todo", "To screen"], ["late", "Overdue"], ["free", "Unassigned"], ["wait", "Full text"], ["qc", "With QC"], ["back", "Sent back"], ["mr", "Medical review"], ["done", "Closed"]];
+export function v2Step(k, a, ctx) {
+  const L = ctx.LC;
+  return k === "todo" ? L.needsScreening(a) : k === "late" ? isLateItem(a, ctx) : k === "free" ? isUnassignedItem(a, ctx) : k === "wait" ? L.isWaiting(a)
+    : k === "qc" ? L.workStep(a) === "qc_pending" : k === "back" ? L.workStep(a) === "qc_returned" : k === "mr" ? L.workStep(a) === "medical_review" : k === "done" ? L.isClosedWork(a) : true;
+}
+export function v2DueOf(a) { return String((a.ftw && a.ftw.due) || a.dueAt || "").slice(0, 10); }
+export function v2Bucket(a, ctx) { return isLateItem(a, ctx) ? "late" : ctx.LC.isClosedWork(a) ? "done" : ctx.LC.isWaiting(a) ? "wait" : ctx.LC.needsScreening(a) ? "todo" : "next"; }
+export function v2Count(list, ctx) { const v = { late:0, todo:0, wait:0, next:0, done:0 }; for (const a of list) v[v2Bucket(a, ctx)]++; return v; }
+export function v2PlusDays(d, n) { return new Date(Date.parse(d + "T00:00:00Z") + n * 864e5).toISOString().slice(0, 10); }
+// av: { clients:[ids, "none" for no client], step, day ("late", "later" or a date) }
+export function v2Matches(a, av, ctx) {
+  const cs = av.clients || [], inClient = !cs.length || cs.includes(a.client || "none");
+  const day = av.day, closed = ctx.LC.isClosedWork(a), late = isLateItem(a, ctx);
+  const inDay = !day || (day === "late" ? late : day === "later" ? !closed && !late && v2DueOf(a) > v2PlusDays(ctx.today, 13) : !closed && !late && v2DueOf(a) === day);
+  return inClient && inDay && (!av.step || v2Step(av.step, a, ctx));
+}
+// "Due first": overdue, then open by due date, then closed; newest PMID first within a day.
+export function v2DueOrder(list, ctx) {
+  const r = a => isLateItem(a, ctx) ? 0 : ctx.LC.isClosedWork(a) ? 2 : 1, k = new Map(list.map(a => [a, r(a) + (v2DueOf(a) || "9999")]));
+  return list.sort((a, b) => k.get(a) < k.get(b) ? -1 : k.get(a) > k.get(b) ? 1 : Number(b.pmid) - Number(a.pmid));
+}
 export const FILTER_KEYS = ["client", "status", "portfolio", "molecule", "mols", "assignee", "due", "mah", "mahU", "oa", "ft", "source", "country", "ime", "q", "special", "route", "tto", "combo", "label", "timing", "sort"];
-export const QUEUE_FILTER_SRC = "(()=>{" + [isOpenItem, isLateItem, isUnassignedItem, isDoneItem, dueOk, mahOk, specialOk, indStatusOf, clinOk, isLikely, oaGroup, ftGroup, sourceOf, artCountry, articleOk, molsOk, rowMatches, rowOrder, queueSummary].map(String).join("") +
-  "return {isOpenItem,isLateItem,isUnassignedItem,isDoneItem,dueOk,mahOk,specialOk,indStatusOf,clinOk,isLikely,oaGroup,ftGroup,sourceOf,artCountry,articleOk,molsOk,rowMatches,rowOrder,queueSummary};})()";
+export const QUEUE_FILTER_SRC = "(()=>{" + [isOpenItem, isLateItem, isUnassignedItem, isDoneItem, dueOk, mahOk, specialOk, indStatusOf, clinOk, isLikely, oaGroup, ftGroup, sourceOf, artCountry, articleOk, molsOk, rowMatches, rowOrder, queueSummary, v2Step, v2DueOf, v2Bucket, v2Count, v2PlusDays, v2Matches, v2DueOrder].map(String).join("") +
+  "return {isOpenItem,isLateItem,isUnassignedItem,isDoneItem,dueOk,mahOk,specialOk,indStatusOf,clinOk,isLikely,oaGroup,ftGroup,sourceOf,artCountry,articleOk,molsOk,rowMatches,rowOrder,queueSummary,V2_STEPS:" + JSON.stringify(V2_STEPS) + ",v2Step,v2DueOf,v2Bucket,v2Count,v2PlusDays,v2Matches,v2DueOrder};})()";

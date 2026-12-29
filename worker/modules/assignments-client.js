@@ -7,15 +7,16 @@ export function assignmentsClient() {
   const small = () => matchMedia("(max-width:699px)").matches;
   // A list handed over by Pip: only these articles, until it is cleared. Works in the old view as well.
   window.pipList = null;
-  const STEP = { todo:["To screen", a => LC.needsScreening(a)], late:["Overdue", a => isLateItem(a)], free:["Unassigned", a => isUnassignedItem(a)], wait:["Full text", a => LC.isWaiting(a)], qc:["With QC", a => LC.workStep(a) === "qc_pending"], back:["Sent back", a => LC.workStep(a) === "qc_returned"], mr:["Medical review", a => LC.workStep(a) === "medical_review"], done:["Closed", a => LC.isClosedWork(a)] };
-  const dueOf = a => String((a.ftw && a.ftw.due) || a.dueAt || "").slice(0, 10), bucket = a => isLateItem(a) ? "late" : LC.isClosedWork(a) ? "done" : LC.isWaiting(a) ? "wait" : LC.needsScreening(a) ? "todo" : "next";
-  const count = list => { const v = { late:0, todo:0, wait:0, next:0, done:0 }; for (const a of list) v[bucket(a)]++; return v; }, clientName = id => ((data.clients || []).find(c => c.id === id) || {}).name || "No client", plus = (d, n) => new Date(Date.parse(d + "T00:00:00Z") + n * 864e5).toISOString().slice(0, 10);
-  const inClient = a => !av.clients.size || av.clients.has(a.client || "none"), inDay = a => !av.day || (av.day === "late" ? isLateItem(a) : av.day === "later" ? !LC.isClosedWork(a) && !isLateItem(a) && dueOf(a) > plus(todayStr(), 13) : !LC.isClosedWork(a) && !isLateItem(a) && dueOf(a) === av.day);
+  // 5.0 Phase 2d: the steps, buckets, due days and "Due first" order come from modules/queue-filter.js (QF), the same rules the server pages with.
+  const cx = () => ({ today:todayStr(), oneLc:oneLc(), LC }), STEP = Object.fromEntries(QF.V2_STEPS.map(([k, l]) => [k, [l, a => QF.v2Step(k, a, cx())]]));
+  const dueOf = a => QF.v2DueOf(a), bucket = a => QF.v2Bucket(a, cx());
+  const count = list => QF.v2Count(list, cx()), clientName = id => ((data.clients || []).find(c => c.id === id) || {}).name || "No client", plus = (d, n) => QF.v2PlusDays(d, n);
+  const inClient = a => !av.clients.size || av.clients.has(a.client || "none"), inDay = a => !av.day || QF.v2Matches(a, { day:av.day }, cx());
 
   const filterBase = window.applyFilter;
   window.applyFilter = function (items) { let list = filterBase.apply(this, arguments); if (!page()) return list; if (window.pipList) { const s = window.pipList.set; list = list.filter(a => s.has(a.id)); }
     if (!on()) return list; list = list.filter(a => inClient(a) && inDay(a) && (!av.step || STEP[av.step][1](a)));
-    if (av.sort !== "due") return list; const r = a => isLateItem(a) ? 0 : LC.isClosedWork(a) ? 2 : 1, k = new Map(list.map(a => [a, r(a) + (dueOf(a) || "9999")])); return list.sort((a, b) => k.get(a) < k.get(b) ? -1 : k.get(a) > k.get(b) ? 1 : Number(b.pmid) - Number(a.pmid)); };
+    if (av.sort !== "due") return list; return QF.v2DueOrder(list, cx()); };
 
   const pipBar = () => window.pipList ? '<div class="av-pip" role="status"><span>' + window.pipMark(26) + '</span><div><b>Pip\'s list: ' + window.pipList.set.size.toLocaleString("en") + '</b><div class="sub">' + esc(window.pipList.label) + '</div></div><button type="button" class="btn outline sm" data-avact="pipclear">Show all articles</button></div>' : "";
   const LABEL = { status:"Status", molecule:"Molecule", assignee:"Assigned to", due:"Due", oa:"Access", ft:"Full text", country:"Country", ime:"Events", source:"Source", route:"Route", tto:"Time to onset", combo:"Products", timing:"Timing", label:"Approved use", special:"Quick filter", client:"Client", portfolio:"Client" };

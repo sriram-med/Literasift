@@ -103,3 +103,20 @@ test("/api/assignments summary gives the page's workload strip, molecule row and
   assert.deepEqual(r.summary.groups.u, { n:3, done:1, open:2 }); assert.deepEqual(r.summary.groups["u|metformin"], { n:3, done:1, open:2 });
   assert.equal(r.summary.groups.n, undefined, "a client filtered out has no heading");
 });
+
+test("/api/assignments follows the new list's clients, steps, days, Due first order and Pip list, and counts its cards and steps", async () => {
+  const QF = await import("../worker/modules/queue-filter.js"), L = await import("../worker/modules/lifecycle.js");
+  const t = await setup(), state = await (await t.get(MANAGER, "/api/state")).json(), rows = state.assignments;
+  const today = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
+  const ctx = { today, me:MANAGER, oneLc:Boolean(state.config.flags.one_lifecycle), LC:{ isOpenWork:L.isOpenWork, isLateScreening:L.isLateScreening, needsScreening:L.needsScreening, isWaiting:L.isWaiting, isClosedWork:L.isClosedWork, workStep:L.workStep, screenDue:L.screenDue } };
+  const want = av => QF.v2DueOrder(rows.filter(a => QF.v2Matches(a, av, ctx)), ctx).map(a => a.id);
+  for (const av of [{ clients:["u"] }, { clients:["n", "none"] }, { step:"todo" }, { step:"done" }, { step:"free" }, { day:"late" }, { day:"later" }]) {
+    const got = (await t.call(MANAGER, "/api/assignments", { ...av, sort:"due" })).body;
+    assert.deepEqual(got.rows.map(a => a.id), want(av), JSON.stringify(av));
+  }
+  assert.deepEqual((await t.call(MANAGER, "/api/assignments", { pick:["a", "d"], sort:"due" })).body.rows.map(a => a.id).sort(), ["a", "d"]);
+  const v = (await t.call(MANAGER, "/api/assignments", { limit:1, v2:true, clients:["u"] })).body.v2;
+  assert.equal(v.rows, 4); assert.equal(v.mine, 3, "the step counts follow the chosen client");
+  assert.deepEqual(v.cards.map(c => c.id).sort(), ["n", "u"]); assert.deepEqual(v.cards.find(c => c.id === "u").v, QF.v2Count(rows.filter(a => a.client === "u"), ctx));
+  assert.equal(v.steps.done, 1); assert.equal(v.steps.todo + v.steps.done <= 3, true);
+});
