@@ -120,3 +120,23 @@ test("/api/assignments follows the new list's clients, steps, days, Due first or
   assert.deepEqual(v.cards.map(c => c.id).sort(), ["n", "u"]); assert.deepEqual(v.cards.find(c => c.id === "u").v, QF.v2Count(rows.filter(a => a.client === "u"), ctx));
   assert.equal(v.steps.done, 1); assert.equal(v.steps.todo + v.steps.done <= 3, true);
 });
+
+test("/api/assignments gives the new list's Picture view and molecule row with the page's own rules, and the paged list stays off by default", async () => {
+  const QF = await import("../worker/modules/queue-filter.js"), L = await import("../worker/modules/lifecycle.js"), { FLAGS } = await import("../worker/modules/flags.js");
+  const t = await setup(), state = await (await t.get(MANAGER, "/api/state")).json(), rows = state.assignments;
+  const today = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
+  const ctx = { today, me:MANAGER, oneLc:Boolean(state.config.flags.one_lifecycle), LC:{ isOpenWork:L.isOpenWork, isLateScreening:L.isLateScreening, needsScreening:L.needsScreening, isWaiting:L.isWaiting, isClosedWork:L.isClosedWork, workStep:L.workStep, screenDue:L.screenDue } };
+  for (const av of [{}, { clients:["u"] }, { clients:["n", "none"] }]) {
+    const v = (await t.call(MANAGER, "/api/assignments", { limit:1, v2:true, picture:true, ...av })).body.v2;
+    const mine = rows.filter(a => !(av.clients || []).length || av.clients.includes(a.client || "none"));
+    assert.deepEqual(v.picture, QF.v2Picture(mine, ctx, a => state.articles[a.pmid]), JSON.stringify(av));
+    const mol = new Map(); for (const a of mine) for (const m of new Set((a.molecules || []).filter(Boolean))) mol.set(m, (mol.get(m) || 0) + 1);
+    assert.deepEqual(v.molecules, [...mol], "the molecule row counts the chosen clients' rows");
+  }
+  assert.equal((await t.call(MANAGER, "/api/assignments", { limit:1, v2:true })).body.v2.picture, undefined, "the Picture view is worked out only when asked");
+  const all = (await t.call(MANAGER, "/api/assignments", { ids:true })).body, none = (await t.call(MANAGER, "/api/assignments", { ids:true, ft:"none" })).body;
+  assert.ok(none.pmids.every(p => all.pmids.includes(p) && !(state.articles[p] || {}).fullTextKey), "the retrieval export lists only articles without stored full text");
+  assert.equal(FLAGS.find(f => f.id === "paged_queue").default, false);
+  const html = await (await t.get(MANAGER, "/")).text();
+  assert.ok(html.includes('flagOnC("paged_queue")') && html.includes("QF.v2Picture("), "the new list carries the paged mode and the shared Picture rules");
+});

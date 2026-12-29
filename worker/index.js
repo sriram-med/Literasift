@@ -9,7 +9,7 @@ import { OVERLAP_DEFAULTS, overlapDays, manifestOf, gzipJson, heatmap, gapInterv
 import { controller as ncbiController, buildRequest as buildNcbiRequest, parseRetryAfter, NcbiError, backoffMs as ncbiBackoff } from "./modules/ncbi-controller.js";
 import { labelIndicationCheck, indicationsIn, bestStatus, IND_STATUS } from "./modules/indication.js";
 import { citationRow, citationSearchFields, citationMatches, citationFacets, citationTable, CITATION_PREFIXES } from "./modules/citation-fields.js";
-import { QUEUE_FILTER_SRC, rowMatches as qfRowMatches, rowOrder as qfRowOrder, queueFacets as qfFacets, queueSummary as qfSummary, V2_STEPS as QF_V2_STEPS, v2Step as qfV2Step, v2Count as qfV2Count, v2Matches as qfV2Matches, v2DueOrder as qfV2DueOrder, FILTER_KEYS as QF_KEYS, molsOk as qfMolsOk } from "./modules/queue-filter.js";
+import { QUEUE_FILTER_SRC, rowMatches as qfRowMatches, rowOrder as qfRowOrder, queueFacets as qfFacets, queueSummary as qfSummary, V2_STEPS as QF_V2_STEPS, v2Step as qfV2Step, v2Count as qfV2Count, v2Matches as qfV2Matches, v2DueOrder as qfV2DueOrder, v2Picture as qfV2Picture, FILTER_KEYS as QF_KEYS, molsOk as qfMolsOk } from "./modules/queue-filter.js";
 import { isWaiting as lcIsWaiting, screenDue as lcScreenDue } from "./modules/lifecycle.js";
 import { lifecycleSnapshot, diffLifecycle, queueLifecycleEvents, CLOSING_STATUSES, decidedStatus, workStep, stepOf, oneLifecycle, stageOfStep, isOpenStep, isOpenWork, needsScreening, isLateScreening, isClosedWork, WORK_STEP_SRC } from "./modules/lifecycle.js";
 import { FULLTEXT_DAYS, tracksWait, retrieverFor, waitStart, heldBecause, returnToScreening, isWaiting } from "./modules/fulltext-wait.js";
@@ -12758,7 +12758,9 @@ async function apiCore(request, env, path) {
       const by = new Map(); for (const a of all()) { const k = a.client || "none"; if (!by.has(k)) by.set(k, []); by.get(k).push(a); }
       const cards = [...by].map(([id, l]) => ({ id, n:l.length, v:qfV2Count(l, ctx), mah:l.filter(a => a.mah && a.mah.s === "in").length, lists:l.some(a => a.mah) }));
       const mine = all().filter(a => (!av.clients.length || av.clients.includes(a.client || "none")) && qfMolsOk(a.molecules, f.mols) && (!pick || pick.has(String(a.id))));
-      v2 = { total:qfV2Count(all(), ctx), rows:all().length, cards, steps:Object.fromEntries(QF_V2_STEPS.map(([k]) => [k, mine.filter(a => qfV2Step(k, a, ctx)).length])), mine:mine.length, mah:mine.filter(a => a.mah && a.mah.s === "in").length, lists:all().some(a => a.mah) };
+      const ofClient = all().filter(a => (!av.clients.length || av.clients.includes(a.client || "none")) && (!pick || pick.has(String(a.id))) && (!av.step || qfV2Step(av.step, a, ctx)));
+      const molCounts = new Map(); for (const a of ofClient) for (const m of new Set((a.molecules || []).filter(Boolean))) molCounts.set(m, (molCounts.get(m) || 0) + 1);
+      v2 = { molecules:[...molCounts], ...(body.picture ? { picture:qfV2Picture(mine, ctx, a => { const x = artOf(a); return x ? { ...x, place:placeOf(x) } : x; }) } : {}), total:qfV2Count(all(), ctx), rows:all().length, cards, steps:Object.fromEntries(QF_V2_STEPS.map(([k]) => [k, mine.filter(a => qfV2Step(k, a, ctx)).length])), mine:mine.length, mah:mine.filter(a => a.mah && a.mah.s === "in").length, lists:all().some(a => a.mah) };
     }
     return json({ rows:page, articles, total, offset, limit, more:offset + page.length < total, filter:{ ...f, scope, ...(onePmid ? { pmid:onePmid } : {}) }, ...(facets ? { facets } : {}), ...(summary ? { summary } : {}), ...(v2 ? { v2 } : {}), etag:stateObject?.etag || "" });
   }

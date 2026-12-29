@@ -150,6 +150,16 @@ export function v2DueOrder(list, ctx) {
   const r = a => isLateItem(a, ctx) ? 0 : ctx.LC.isClosedWork(a) ? 2 : 1, k = new Map(list.map(a => [a, r(a) + (v2DueOf(a) || "9999")]));
   return list.sort((a, b) => k.get(a) < k.get(b) ? -1 : k.get(a) > k.get(b) ? 1 : Number(b.pmid) - Number(a.pmid));
 }
+// The Picture view of the new list: when the open articles are due (overdue, each of the next 14 days, later) and the open articles
+// by molecule, person, client and country, each with its buckets, largest first. mine: the rows of the chosen clients and molecules.
+export function v2Picture(mine, ctx, artOf) {
+  const t = ctx.today, open = mine.filter(a => !ctx.LC.isClosedWork(a)), days = {};
+  let late = 0, later = 0;
+  for (const a of open) { if (isLateItem(a, ctx)) { late++; continue; } const d = v2DueOf(a); if (d >= t && d <= v2PlusDays(t, 13)) days[d] = (days[d] || 0) + 1; else if (d > v2PlusDays(t, 13)) later++; }
+  const group = key => { const m = new Map(); for (const a of open) for (const k of key(a)) { if (!m.has(k)) m.set(k, []); m.get(k).push(a); } return [...m].map(([label, l]) => ({ label, v:v2Count(l, ctx), n:l.length })).sort((a, b) => b.n - a.n); };
+  return { late, days, later, molecule:group(a => (a.molecules || []).length ? a.molecules : ["No molecule"]), person:group(a => [a.reviewer || ""]),
+    client:group(a => [a.client || "none"]), country:group(a => [artCountry(artOf(a) || {}) || ""]) };
+}
 export const FILTER_KEYS = ["client", "status", "portfolio", "molecule", "mols", "assignee", "due", "mah", "mahU", "oa", "ft", "source", "country", "ime", "q", "special", "route", "tto", "combo", "label", "timing", "sort"];
-export const QUEUE_FILTER_SRC = "(()=>{" + [isOpenItem, isLateItem, isUnassignedItem, isDoneItem, dueOk, mahOk, specialOk, indStatusOf, clinOk, isLikely, oaGroup, ftGroup, sourceOf, artCountry, articleOk, molsOk, rowMatches, rowOrder, queueSummary, v2Step, v2DueOf, v2Bucket, v2Count, v2PlusDays, v2Matches, v2DueOrder].map(String).join("") +
-  "return {isOpenItem,isLateItem,isUnassignedItem,isDoneItem,dueOk,mahOk,specialOk,indStatusOf,clinOk,isLikely,oaGroup,ftGroup,sourceOf,artCountry,articleOk,molsOk,rowMatches,rowOrder,queueSummary,V2_STEPS:" + JSON.stringify(V2_STEPS) + ",v2Step,v2DueOf,v2Bucket,v2Count,v2PlusDays,v2Matches,v2DueOrder};})()";
+export const QUEUE_FILTER_SRC = "(()=>{" + [isOpenItem, isLateItem, isUnassignedItem, isDoneItem, dueOk, mahOk, specialOk, indStatusOf, clinOk, isLikely, oaGroup, ftGroup, sourceOf, artCountry, articleOk, molsOk, rowMatches, rowOrder, queueSummary, v2Step, v2DueOf, v2Bucket, v2Count, v2PlusDays, v2Matches, v2DueOrder, v2Picture].map(String).join("") +
+  "return {isOpenItem,isLateItem,isUnassignedItem,isDoneItem,dueOk,mahOk,specialOk,indStatusOf,clinOk,isLikely,oaGroup,ftGroup,sourceOf,artCountry,articleOk,molsOk,rowMatches,rowOrder,queueSummary,V2_STEPS:" + JSON.stringify(V2_STEPS) + ",v2Step,v2DueOf,v2Bucket,v2Count,v2PlusDays,v2Matches,v2DueOrder,v2Picture};})()";
