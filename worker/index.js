@@ -9,8 +9,8 @@ import { OVERLAP_DEFAULTS, overlapDays, manifestOf, gzipJson, heatmap, gapInterv
 import { controller as ncbiController, buildRequest as buildNcbiRequest, parseRetryAfter, NcbiError, backoffMs as ncbiBackoff } from "./modules/ncbi-controller.js";
 import { labelIndicationCheck, indicationsIn, bestStatus, IND_STATUS } from "./modules/indication.js";
 import { citationRow, citationSearchFields, citationMatches, citationFacets, citationTable, CITATION_PREFIXES } from "./modules/citation-fields.js";
-import { QUEUE_FILTER_SRC, rowMatches as qfRowMatches, rowOrder as qfRowOrder, queueFacets as qfFacets, FILTER_KEYS as QF_KEYS, molsOk as qfMolsOk } from "./modules/queue-filter.js";
-import { isWaiting as lcIsWaiting } from "./modules/lifecycle.js";
+import { QUEUE_FILTER_SRC, rowMatches as qfRowMatches, rowOrder as qfRowOrder, queueFacets as qfFacets, queueSummary as qfSummary, V2_STEPS as QF_V2_STEPS, v2Step as qfV2Step, v2Count as qfV2Count, v2Matches as qfV2Matches, v2DueOrder as qfV2DueOrder, v2Picture as qfV2Picture, FILTER_KEYS as QF_KEYS, molsOk as qfMolsOk } from "./modules/queue-filter.js";
+import { isWaiting as lcIsWaiting, screenDue as lcScreenDue } from "./modules/lifecycle.js";
 import { lifecycleSnapshot, diffLifecycle, queueLifecycleEvents, CLOSING_STATUSES, decidedStatus, workStep, stepOf, oneLifecycle, stageOfStep, isOpenStep, isOpenWork, needsScreening, isLateScreening, isClosedWork, WORK_STEP_SRC } from "./modules/lifecycle.js";
 import { FULLTEXT_DAYS, tracksWait, retrieverFor, waitStart, heldBecause, returnToScreening, isWaiting } from "./modules/fulltext-wait.js";
 import { recordRev } from "./modules/models.js";
@@ -12710,20 +12710,27 @@ async function apiCore(request, env, path) {
   // assignee (an email, me or none) and q (PMID, title or molecule). Order: newest PMID first, or oldest. Nothing is changed.
   if (path === "/api/assignments" && viewer) {
     const str = v => String(v ?? "").slice(0, 200);
-    const f = Object.fromEntries(QF_KEYS.map(k => [k, k === "mols" ? String(body[k] ?? "").slice(0, 8000) : str(body[k])])); f.q = f.q.trim().toLowerCase(); f.sort = ["oldest", "score", "likely"].includes(f.sort) ? f.sort : "newest";
+    const f = Object.fromEntries(QF_KEYS.map(k => [k, k === "mols" ? String(body[k] ?? "").slice(0, 8000) : str(body[k])])); f.q = f.q.trim().toLowerCase(); f.sort = ["oldest", "score", "likely", "due"].includes(f.sort) ? f.sort : "newest";
     const scope = body.scope === "mine" ? "mine" : "all", offset = Math.max(0, Math.floor(Number(body.offset) || 0)), limit = Math.min(5000, Math.max(1, Math.floor(Number(body.limit) || 500)));
-    const ctx = { today:day(), me:email, oneLc:oneLifecycle(state), LC:{ isOpenWork, isLateScreening, needsScreening }, pendingEvidence:f.special === "pendingevidence" ? new Set(monitoringCounts(state, viewer).pendingEvidenceIds || []) : null };
+    const ctx = { today:day(), me:email, oneLc:oneLifecycle(state), LC:{ isOpenWork, isLateScreening, needsScreening, isWaiting:lcIsWaiting, isClosedWork, workStep, screenDue:lcScreenDue }, pendingEvidence:f.special === "pendingevidence" ? new Set(monitoringCounts(state, viewer).pendingEvidenceIds || []) : null };
     // pmid: only the rows of one article (opening an article needs all of its rows, not the whole list).
     const onePmid = body.pmid ? String(body.pmid).slice(0, 40) : "";
     const artOf = a => state.articles[a.pmid], visible = a => !a.archived && (!onePmid || String(a.pmid) === onePmid) && (manager || mayAccess(state, viewer, a)) && (scope !== "mine" || a.reviewer === email);
     const placed = a => f.country ? { ...artOf(a), place:placeOf(artOf(a)) } : artOf(a);
+    // The new All Assignments list (assignments_v2): clients (ids, "none" for no client), step, day, the "due" order, and a list of ids
+    // handed over by Pip (pick). The same rules as the page (queue-filter.js).
+    const av = { clients:Array.isArray(body.clients) ? body.clients.map(x => String(x).slice(0, 120)).slice(0, 200) : [], step:QF_V2_STEPS.some(x => x[0] === body.step) ? body.step : "", day:/^(late|later|\d{4}-\d{2}-\d{2})$/.test(String(body.day || "")) ? String(body.day) : "" };
+    const pick = Array.isArray(body.pick) ? new Set(body.pick.map(String)) : null, useAv = av.clients.length || av.step || av.day || pick || f.sort === "due";
+    const match = a => qfRowMatches(a, placed(a), f, ctx) && (!pick || pick.has(String(a.id))) && (!useAv || qfV2Matches(a, av, ctx));
+    const order = rows => f.sort === "due" ? qfV2DueOrder(rows, ctx) : rows.sort(qfRowOrder(f, artOf, null));
+    let allRows = null; const all = () => allRows || (allRows = assignmentRowsFor(state, viewer, null, state.assignments.filter(visible)));
     // Filters on stored fields with a PMID order: filtered and ordered on the stored assignments, and only the page is built into
     // full rows, so a page stays quick at 100,000. Any other filter or order needs the full rows (wait, MAH, score), built for all.
-    const quick = ["due", "mah", "special", "route", "tto", "combo", "label", "timing"].every(k => !f[k]) && (f.sort === "newest" || f.sort === "oldest");
+    const quick = !useAv && ["due", "mah", "special", "route", "tto", "combo", "label", "timing"].every(k => !f[k]) && (f.sort === "newest" || f.sort === "oldest");
     let page, total;
     // ids: only the ids and PMIDs of every matching row, in order, for an export or a bulk action that must cover the whole filtered list.
     if (body.ids === true) {
-      const rows = assignmentRowsFor(state, viewer, null, state.assignments.filter(visible)).filter(a => qfRowMatches(a, placed(a), f, ctx)).sort(qfRowOrder(f, artOf, null));
+      const rows = order(all().filter(match));
       return json({ ids:rows.map(a => a.id), pmids:[...new Set(rows.map(a => a.pmid))], total:rows.length, filter:{ ...f, scope }, etag:stateObject?.etag || "" });
     }
     if (quick) {
@@ -12732,13 +12739,30 @@ async function apiCore(request, env, path) {
         .sort(f.sort === "oldest" ? (x, y) => pm(x.a) - pm(y.a) || tie(x.a, y.a) : (x, y) => pm(y.a) - pm(x.a) || tie(x.a, y.a));
       total = rows.length; page = assignmentRowsFor(state, viewer, null, rows.slice(offset, offset + limit).map(x => x.a));
     } else {
-      const rows = assignmentRowsFor(state, viewer, null, state.assignments.filter(visible)).filter(a => qfRowMatches(a, placed(a), f, ctx)).sort(qfRowOrder(f, artOf, null));
+      const rows = order(all().filter(match));
       total = rows.length; page = rows.slice(offset, offset + limit);
     }
     const articles = Object.fromEntries([...new Set(page.map(a => a.pmid))].map(id => [id, state.articles[id]]).filter(([, x]) => x).map(([k, x]) => [k, slimArticle(x)]));
     // facets: the chip counts, summary counts and menu choices for the whole tab (every visible row, before the filters), as the page shows them.
-    const facets = body.facets ? qfFacets(assignmentRowsFor(state, viewer, null, state.assignments.filter(visible)), a => { const x = artOf(a); return x ? { ...x, place:placeOf(x) } : x; }, { ...ctx, LC:{ ...ctx.LC, isWaiting:lcIsWaiting } }) : undefined;
-    return json({ rows:page, articles, total, offset, limit, more:offset + page.length < total, filter:{ ...f, scope, ...(onePmid ? { pmid:onePmid } : {}) }, ...(facets ? { facets } : {}), etag:stateObject?.etag || "" });
+    // summary: the workload strip, clinical tiles, molecule row and group headings of the list page, for the whole tab (paged mode).
+    let summary;
+    if (body.summary) {
+      const sctx = { ...ctx, molOf:a => a.overlap === "once" && a.countedUnder ? a.countedUnder : ((a.molecules || [])[0] || a.portfolio) };
+      summary = qfSummary(all(), all().filter(match), artOf, f, sctx);
+    }
+    const facets = body.facets ? qfFacets(all(), a => { const x = artOf(a); return x ? { ...x, place:placeOf(x) } : x; }, { ...ctx, LC:{ ...ctx.LC, isWaiting:lcIsWaiting } }) : undefined;
+    // v2: what the new list shows above the rows: one card per client (with its buckets and MAH count) over every row, and the step
+    // counts over the chosen clients and molecules, as assignments-client.js counts them.
+    let v2;
+    if (body.v2) {
+      const by = new Map(); for (const a of all()) { const k = a.client || "none"; if (!by.has(k)) by.set(k, []); by.get(k).push(a); }
+      const cards = [...by].map(([id, l]) => ({ id, n:l.length, v:qfV2Count(l, ctx), mah:l.filter(a => a.mah && a.mah.s === "in").length, lists:l.some(a => a.mah) }));
+      const mine = all().filter(a => (!av.clients.length || av.clients.includes(a.client || "none")) && qfMolsOk(a.molecules, f.mols) && (!pick || pick.has(String(a.id))));
+      const ofClient = all().filter(a => (!av.clients.length || av.clients.includes(a.client || "none")) && (!pick || pick.has(String(a.id))) && (!av.step || qfV2Step(av.step, a, ctx)));
+      const molCounts = new Map(); for (const a of ofClient) for (const m of new Set((a.molecules || []).filter(Boolean))) molCounts.set(m, (molCounts.get(m) || 0) + 1);
+      v2 = { molecules:[...molCounts], ...(body.picture ? { picture:qfV2Picture(mine, ctx, a => { const x = artOf(a); return x ? { ...x, place:placeOf(x) } : x; }) } : {}), total:qfV2Count(all(), ctx), rows:all().length, cards, steps:Object.fromEntries(QF_V2_STEPS.map(([k]) => [k, mine.filter(a => qfV2Step(k, a, ctx)).length])), mine:mine.length, mah:mine.filter(a => a.mah && a.mah.s === "in").length, lists:all().some(a => a.mah) };
+    }
+    return json({ rows:page, articles, total, offset, limit, more:offset + page.length < total, filter:{ ...f, scope, ...(onePmid ? { pmid:onePmid } : {}) }, ...(facets ? { facets } : {}), ...(summary ? { summary } : {}), ...(v2 ? { v2 } : {}), etag:stateObject?.etag || "" });
   }
 
   if (path === "/api/cases-export" && viewer) {

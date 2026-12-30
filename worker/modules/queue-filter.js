@@ -93,6 +93,73 @@ export function queueFacets(rows, artOf, ctx) {
   const abc = (x, y) => String(x).localeCompare(String(y));
   return { counts:n, molecules:[...mols].sort(abc), people:[...people].sort(abc), countries:[...countries].sort(abc), routes:[...routes].sort((x, y) => abc(x[1], y[1])) };
 }
+// The rest of what the list page shows for a whole tab (5.0 Phase 2d, paged mode), with the page's own rules:
+//   workload: the summary strip over every row of the tab (open, due today, overdue, QC returned, complete, waiting for full text);
+//   clin: the clinical summary tiles over every row of the tab;
+//   molecules: per molecule, the rows of the chosen client (the molecule row above the list);
+//   groups: per client and per client and molecule, the filtered rows, with how many are complete and open (the list's group headings).
+// ctx.LC carries isClosedWork, needsScreening and screenDue too; clientOf(a) gives the row's client id or "".
+export function isDoneItem(a, ctx) { return ctx.oneLc ? ctx.LC.isClosedWork(a) : a.status === "Complete"; }
+export function queueSummary(rows, filtered, artOf, f, ctx, clientOf = a => a.client || "") {
+  const t = ctx.today, w = { open:0, dueToday:0, late:0, qcreturned:0, done:0, waiting:0 };
+  const cl = x => (x && x.clinical) || {}, clin = { route:0, after_start:0, before:0, comed:0, fdc:0, on_label:0, not_in_label:0, unchecked:0 };
+  const mols = new Map();
+  for (const a of rows) {
+    const art = artOf(a) || {};
+    if (isOpenItem(a, ctx)) w.open++;
+    if (ctx.oneLc ? ctx.LC.needsScreening(a) && ctx.LC.screenDue(a) === t : isOpenItem(a, ctx) && a.dueAt === t) w.dueToday++;
+    if (isLateItem(a, ctx)) w.late++;
+    if (a.qc && a.qc.status === "returned") w.qcreturned++;
+    if (isDoneItem(a, ctx)) w.done++;
+    if (ctx.oneLc && ctx.LC.isWaiting && ctx.LC.isWaiting(a)) w.waiting++;
+    const c = cl(art), tm = (c.temporal || {}).category, k = (c.combination || {}).kind, st = indStatusOf(art);
+    if ((c.routes || []).length) clin.route++;
+    if (tm === "after_start") clin.after_start++; if (tm === "before") clin.before++;
+    if (k === "With co-medication") clin.comed++; if (k === "Fixed-dose combination") clin.fdc++;
+    if (st === "on_label") clin.on_label++; if (st === "not_in_label") clin.not_in_label++; if (st === "unchecked") clin.unchecked++;
+    if (!f.client || (f.client === "none" ? !a.client : a.client === f.client)) for (const m of new Set((a.molecules || []).filter(Boolean))) mols.set(m, (mols.get(m) || 0) + 1);
+  }
+  const groups = {};
+  for (const a of filtered) {
+    const c = clientOf(a), m = ctx.molOf ? ctx.molOf(a) : ((a.molecules || [])[0] || ""), d = isDoneItem(a, ctx), o = isOpenItem(a, ctx);
+    for (const key of [c, c + "|" + m]) { const g = groups[key] || (groups[key] = { n:0, done:0, open:0 }); g.n++; if (d) g.done++; if (o) g.open++; }
+  }
+  return { workload:w, clin, molecules:[...mols], groups, rows:rows.length, matched:filtered.length };
+}
+// The new All Assignments list (flag assignments_v2): its steps, buckets, due days and "Due first" order, one source for the page
+// (modules/assignments-client.js) and the server. ctx.LC also carries workStep, isWaiting, isClosedWork and needsScreening.
+export const V2_STEPS = [["todo", "To screen"], ["late", "Overdue"], ["free", "Unassigned"], ["wait", "Full text"], ["qc", "With QC"], ["back", "Sent back"], ["mr", "Medical review"], ["done", "Closed"]];
+export function v2Step(k, a, ctx) {
+  const L = ctx.LC;
+  return k === "todo" ? L.needsScreening(a) : k === "late" ? isLateItem(a, ctx) : k === "free" ? isUnassignedItem(a, ctx) : k === "wait" ? L.isWaiting(a)
+    : k === "qc" ? L.workStep(a) === "qc_pending" : k === "back" ? L.workStep(a) === "qc_returned" : k === "mr" ? L.workStep(a) === "medical_review" : k === "done" ? L.isClosedWork(a) : true;
+}
+export function v2DueOf(a) { return String((a.ftw && a.ftw.due) || a.dueAt || "").slice(0, 10); }
+export function v2Bucket(a, ctx) { return isLateItem(a, ctx) ? "late" : ctx.LC.isClosedWork(a) ? "done" : ctx.LC.isWaiting(a) ? "wait" : ctx.LC.needsScreening(a) ? "todo" : "next"; }
+export function v2Count(list, ctx) { const v = { late:0, todo:0, wait:0, next:0, done:0 }; for (const a of list) v[v2Bucket(a, ctx)]++; return v; }
+export function v2PlusDays(d, n) { return new Date(Date.parse(d + "T00:00:00Z") + n * 864e5).toISOString().slice(0, 10); }
+// av: { clients:[ids, "none" for no client], step, day ("late", "later" or a date) }
+export function v2Matches(a, av, ctx) {
+  const cs = av.clients || [], inClient = !cs.length || cs.includes(a.client || "none");
+  const day = av.day, closed = ctx.LC.isClosedWork(a), late = isLateItem(a, ctx);
+  const inDay = !day || (day === "late" ? late : day === "later" ? !closed && !late && v2DueOf(a) > v2PlusDays(ctx.today, 13) : !closed && !late && v2DueOf(a) === day);
+  return inClient && inDay && (!av.step || v2Step(av.step, a, ctx));
+}
+// "Due first": overdue, then open by due date, then closed; newest PMID first within a day.
+export function v2DueOrder(list, ctx) {
+  const r = a => isLateItem(a, ctx) ? 0 : ctx.LC.isClosedWork(a) ? 2 : 1, k = new Map(list.map(a => [a, r(a) + (v2DueOf(a) || "9999")]));
+  return list.sort((a, b) => k.get(a) < k.get(b) ? -1 : k.get(a) > k.get(b) ? 1 : Number(b.pmid) - Number(a.pmid));
+}
+// The Picture view of the new list: when the open articles are due (overdue, each of the next 14 days, later) and the open articles
+// by molecule, person, client and country, each with its buckets, largest first. mine: the rows of the chosen clients and molecules.
+export function v2Picture(mine, ctx, artOf) {
+  const t = ctx.today, open = mine.filter(a => !ctx.LC.isClosedWork(a)), days = {};
+  let late = 0, later = 0;
+  for (const a of open) { if (isLateItem(a, ctx)) { late++; continue; } const d = v2DueOf(a); if (d >= t && d <= v2PlusDays(t, 13)) days[d] = (days[d] || 0) + 1; else if (d > v2PlusDays(t, 13)) later++; }
+  const group = key => { const m = new Map(); for (const a of open) for (const k of key(a)) { if (!m.has(k)) m.set(k, []); m.get(k).push(a); } return [...m].map(([label, l]) => ({ label, v:v2Count(l, ctx), n:l.length })).sort((a, b) => b.n - a.n); };
+  return { late, days, later, molecule:group(a => (a.molecules || []).length ? a.molecules : ["No molecule"]), person:group(a => [a.reviewer || ""]),
+    client:group(a => [a.client || "none"]), country:group(a => [artCountry(artOf(a) || {}) || ""]) };
+}
 export const FILTER_KEYS = ["client", "status", "portfolio", "molecule", "mols", "assignee", "due", "mah", "mahU", "oa", "ft", "source", "country", "ime", "q", "special", "route", "tto", "combo", "label", "timing", "sort"];
-export const QUEUE_FILTER_SRC = "(()=>{" + [isOpenItem, isLateItem, isUnassignedItem, dueOk, mahOk, specialOk, indStatusOf, clinOk, isLikely, oaGroup, ftGroup, sourceOf, artCountry, articleOk, molsOk, rowMatches, rowOrder].map(String).join("") +
-  "return {isOpenItem,isLateItem,isUnassignedItem,dueOk,mahOk,specialOk,indStatusOf,clinOk,isLikely,oaGroup,ftGroup,sourceOf,artCountry,articleOk,molsOk,rowMatches,rowOrder};})()";
+export const QUEUE_FILTER_SRC = "(()=>{" + [isOpenItem, isLateItem, isUnassignedItem, isDoneItem, dueOk, mahOk, specialOk, indStatusOf, clinOk, isLikely, oaGroup, ftGroup, sourceOf, artCountry, articleOk, molsOk, rowMatches, rowOrder, queueSummary, v2Step, v2DueOf, v2Bucket, v2Count, v2PlusDays, v2Matches, v2DueOrder, v2Picture].map(String).join("") +
+  "return {isOpenItem,isLateItem,isUnassignedItem,isDoneItem,dueOk,mahOk,specialOk,indStatusOf,clinOk,isLikely,oaGroup,ftGroup,sourceOf,artCountry,articleOk,molsOk,rowMatches,rowOrder,queueSummary,V2_STEPS:" + JSON.stringify(V2_STEPS) + ",v2Step,v2DueOf,v2Bucket,v2Count,v2PlusDays,v2Matches,v2DueOrder,v2Picture};})()";
