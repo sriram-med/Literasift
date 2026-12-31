@@ -15,8 +15,8 @@ Counted on Dec 28, 2026 at 5a418f5: **52 reads in 39 functions**.
 
 ## Order
 
-1. All Assignments in paged mode behind a flag (`paged_queue`, off): rows, pager, counts, menus, exports and bulk actions from `/api/assignments`.
-2. My Queue and Screened in the same mode (same `queueView`).
+1. All Assignments in paged mode behind a flag (`paged_queue`, off): rows, pager, counts, menus, exports and bulk actions from `/api/assignments`. Live since PR 31 (Dec 30, 2026), flag off.
+2. My Queue's full list (its list view) in the same mode, with `scope:"mine"`. Screened needs no step here: it already loads its own rows from `/api/screened` and does not read the full list. My Queue's coverage card above the views still reads `mine`; it moves with group 3.
 3. One-article readers (group 2) through a `pmid` filter, so opening an article no longer needs the full list.
 4. Groups 3 and 4, tab by tab.
 5. When the count is 0: with `lean_state` on, `/api/state` leaves `assignments` out. Rollback: switch the flag off.

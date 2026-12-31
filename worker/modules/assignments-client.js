@@ -23,10 +23,11 @@ export function assignmentsClient() {
   // 5.0 Phase 2d (flag paged_queue, off): All Assignments asks the server for one page at a time. The client cards, steps, molecule
   // row, Picture view, menus, counts and summary come from /api/assignments for the whole list, with the same rules (QF). Exports
   // still use the full list the page holds. Not in this mode yet: the MAH bar and the likely-case panel.
-  const paged = () => here() && tab === "All Assignments" && flagOnC("paged_queue");
+  // My Queue's full list (its list view) pages the same way, over the viewer's own assignments (scope mine, as the page's mine).
+  const paged = () => here() && flagOnC("paged_queue") && (tab === "All Assignments" || (tab === "My Queue" && mqState.view === "list"));
   const pg = { sig:"", fsig:"", res:null, loading:false, err:"" }; let pgT = 0;
   const pgSort = () => av.sort === "due" ? "due" : ({ relevance:"score", likely:"likely", newest:"newest", oldest:"oldest" }[filt.sort] || "score");
-  const pgBody = () => ({ ...filt, sort:pgSort(), clients:[...av.clients], step:av.step, day:av.day, ...(window.pipList ? { pick:[...window.pipList.set] } : {}) });
+  const pgBody = () => ({ ...filt, scope:tab === "My Queue" ? "mine" : "all", sort:pgSort(), clients:[...av.clients], step:av.step, day:av.day, ...(window.pipList ? { pick:[...window.pipList.set] } : {}) });
   async function pgLoad(sig, body) {
     pg.loading = true; pg.err = "";
     try { const r = await api("assignments", body); Object.assign(data.articles || (data.articles = {}), r.articles || {}); pg.res = r; pg.sig = sig; } catch (e) { pg.err = String(e && e.message || e); pg.sig = sig; }

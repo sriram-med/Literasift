@@ -140,3 +140,17 @@ test("/api/assignments gives the new list's Picture view and molecule row with t
   const html = await (await t.get(MANAGER, "/")).text();
   assert.ok(html.includes('flagOnC("paged_queue")') && html.includes("QF.v2Picture("), "the new list carries the paged mode and the shared Picture rules");
 });
+
+test("My Queue's full list pages over the viewer's own assignments, with the new list's cards, steps and Picture view for them", async () => {
+  const QF = await import("../worker/modules/queue-filter.js"), L = await import("../worker/modules/lifecycle.js");
+  const t = await setup(), state = await (await t.get(SCREENER, "/api/state")).json(), mine = state.assignments.filter(a => a.reviewer === SCREENER);
+  const today = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
+  const ctx = { today, me:SCREENER, oneLc:Boolean(state.config.flags.one_lifecycle), LC:{ isOpenWork:L.isOpenWork, isLateScreening:L.isLateScreening, needsScreening:L.needsScreening, isWaiting:L.isWaiting, isClosedWork:L.isClosedWork, workStep:L.workStep, screenDue:L.screenDue } };
+  const r = (await t.call(SCREENER, "/api/assignments", { scope:"mine", sort:"due", limit:1, v2:true, picture:true, summary:true, facets:true })).body;
+  assert.equal(r.total, mine.length); assert.equal(r.rows.length, 1); assert.equal(r.v2.rows, mine.length); assert.equal(r.v2.mine, mine.length);
+  assert.deepEqual(r.v2.total, QF.v2Count(mine, ctx)); assert.deepEqual(r.v2.picture, QF.v2Picture(mine, ctx, a => state.articles[a.pmid]));
+  assert.deepEqual(r.v2.cards.map(c => c.id), [...new Set(mine.map(a => a.client || "none"))]);
+  assert.equal(r.summary.rows, mine.length); assert.deepEqual(r.facets.people, [SCREENER]);
+  const html = await (await t.get(MANAGER, "/")).text();
+  assert.ok(html.includes('tab === "My Queue" && mqState.view === "list"') && html.includes('scope:tab === "My Queue" ? "mine" : "all"'), "the page asks for the viewer's own rows in My Queue");
+});
