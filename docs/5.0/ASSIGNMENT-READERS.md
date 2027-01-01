@@ -2,7 +2,7 @@
 
 `/api/state` sends every assignment the viewer may see (`data.assignments`): 53% of its size at 20,000 citations. It can leave that list out only when nothing in the page reads it any more. This file lists every reader, groups them by what each needs from the server instead, and sets the order of the work. `node scripts/assignment-readers.mjs` prints the current list; test/v5-assignment-readers.test.mjs fails if the number of reads grows, so new code uses the server endpoints instead.
 
-Counted on Dec 28, 2026 at 5a418f5: **52 reads in 39 functions**. On Jan 1, 2027, after step 3: **43 reads in 38 functions**, 4 of them in the one-row helpers.
+Counted on Dec 28, 2026 at 5a418f5: **52 reads in 39 functions**. On Jan 1, 2027, after step 3: **43 reads in 38 functions**, 4 of them in the one-row helpers. On Jan 2, 2027, after the last one-row lookups moved too (Select all suggested exclusions in My Queue, Back to literature from a case, the abstract preview, screening together across clients, Pip opening an article, the ticked rows of the new list): **36 reads in 32 functions**.
 
 ## Groups and what replaces each
 
@@ -26,14 +26,12 @@ Each step is tested and merged on its own, with SK's yes. Group 1 alone brings n
 ## Current readers
 
 ```
-Total reads: 43 in 38 functions
+Total reads: 36 in 32 functions
   3 worker/index.js cell
   2 worker/index.js srchCiteFilters
   2 worker/index.js load
-  2 worker/modules/screening-client.js doMah
   1 worker/index.js fcItems
   1 worker/index.js loadMyQueue
-  1 worker/index.js clientHtml
   1 worker/index.js adminHtml
   1 worker/index.js searchHtml
   1 worker/index.js chip
@@ -56,13 +54,9 @@ Total reads: 43 in 38 functions
   1 worker/index.js regulator
   1 worker/index.js put
   1 worker/index.js low
-  1 worker/index.js openReview
   1 worker/index.js cmdBuild
-  1 worker/modules/assignments-client.js bar
   1 worker/modules/assistant-client.js hello
   1 worker/modules/assistant-client.js countryOfMine
   1 worker/modules/assistant-client.js csv
   1 worker/modules/assistant-client.js run
-  1 worker/modules/assistant-client.js review
-  1 worker/modules/screening-client.js peersOf
 ```

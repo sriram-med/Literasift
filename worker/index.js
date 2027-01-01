@@ -14987,7 +14987,7 @@ async function loadMyQueue(){
       else return;const c=$("mqselct");if(c)c.innerHTML="<b>"+mqSel.size+"</b> selected";};
     box.onclick=async ev=>{const t=ev.target.closest("[data-mqbulk]");if(!t)return;const k=t.dataset.mqbulk,note=(($("mqnote")||{}).value||"").trim();
       if(k==="focus"){fcOpen();return;}
-      if(k==="ticksg"){let n=0;items.filter(i=>i.kind==="article").forEach(i=>{const a=(data.assignments||[]).find(x=>x.id===i.id);if(a&&a.suggest&&a.suggest.value==="excluded"){mqSel.add(i.id);n++;}});box.querySelectorAll("[data-mqpick]").forEach(c=>c.checked=mqSel.has(c.dataset.mqpick));const c=$("mqselct");if(c)c.innerHTML="<b>"+mqSel.size+"</b> selected";message(n?"Ticked "+n+" suggested rejection"+(n===1?"":"s")+". Check them before rejecting.":"No suggested rejections in this list.");return;}
+      if(k==="ticksg"){let n=0;items.filter(i=>i.kind==="article").forEach(i=>{const a=asgById(i.id);if(a&&a.suggest&&a.suggest.value==="excluded"){mqSel.add(i.id);n++;}});box.querySelectorAll("[data-mqpick]").forEach(c=>c.checked=mqSel.has(c.dataset.mqpick));const c=$("mqselct");if(c)c.innerHTML="<b>"+mqSel.size+"</b> selected";message(n?"Ticked "+n+" suggested rejection"+(n===1?"":"s")+". Check them before rejecting.":"No suggested rejections in this list.");return;}
       if(k==="rejectsg"){if(!mqSel.size){alert("Tick the articles first (Tick suggested rejections).");return;}if(!confirm("Reject "+mqSel.size+" article"+(mqSel.size===1?"":"s")+", each with the reason the app suggests? The note records that you confirmed the suggestion."))return;t.disabled=true;
         try{const res=await api("disposition-bulk",{ids:[...mqSel],useSuggested:true,note});mqSel.clear();message("Rejected "+res.done+(res.skipped.length?"; skipped "+res.skipped.length+" without a suggested rejection":"")+".");if(typeof refresh==="function")await refresh();else await loadMyQueue();}catch(e){alert(e.message);t.disabled=false;}return;}
       if(!mqSel.size){alert("Tick the articles first, or use Select all shown.");return;}
@@ -19518,7 +19518,7 @@ document.addEventListener("click",event=>{
     event.preventDefault();const c=(data.cases||[]).find(x=>x.id===target.dataset.opencase);if(!c)return;
     api("case-assess",{id:c.id}).then(r=>{if($("dialog").open)$("dialog").close();openCaseData(c,r.assessment);}).catch(e=>message(e.message,true));return;
   }
-  if(target.dataset.backtolit){const item=(data.assignments||[]).find(x=>x.pmid===curCase.pmid);if(!item){message("That article is not in your queue.",true);return;}$("casedlg").close();const open=document.querySelector('[data-review="'+item.id+'"]');if(open)open.click();else{tab=data.viewer.role==="manager"?"All Assignments":"My Queue";render();}return;}
+  if(target.dataset.backtolit){const item=asgOfPmid(curCase.pmid)[0];if(!item){if(!Array.isArray(data.assignments)){$("casedlg").close();asgFetch({pmid:curCase.pmid}).then(l=>{if(l[0])openReview(l[0].id);else message("That article is not in your queue.",true);}).catch(e=>message(e.message,true));return;}message("That article is not in your queue.",true);return;}$("casedlg").close();const open=document.querySelector('[data-review="'+item.id+'"]');if(open)open.click();else{tab=data.viewer.role==="manager"?"All Assignments":"My Queue";render();}return;}
   if(target.dataset.unfetched){
     const run=data.runs.find(r=>r.id===target.dataset.unfetched);if(!run)return;
     const rows=run.ids.filter(id=>!(data.articles[id]||{}).fullTextKey).map(id=>id+((data.articles[id]||{}).batchName?String.fromCharCode(9)+data.articles[id].batchName:""));
@@ -20133,7 +20133,7 @@ function openReview(id){
 }
 document.addEventListener("keydown",e=>{if(!$("dialog").open||e.altKey||e.ctrlKey||e.metaKey)return;const t=e.target,tag=t&&t.tagName;if(tag==="INPUT"&&t.type!=="radio"&&t.type!=="checkbox"||tag==="TEXTAREA"||tag==="SELECT"||(t&&t.isContentEditable))return;
   if(e.key==="ArrowLeft"){e.preventDefault();rvStep(-1);}else if(e.key==="ArrowRight"){e.preventDefault();rvStep(1);}});
-document.addEventListener("toggle",ev=>{const d=ev.target;if(!d||!d.matches||!d.matches("details.ac-more")||!d.open)return;const box=d.querySelector("[data-absid]");if(!box||box.textContent.trim())return;const a=(data.assignments||[]).find(x=>x.id===box.dataset.absid);if(!a)return;box.innerHTML='<span class="sub">Loading the abstract…</span>';
+document.addEventListener("toggle",ev=>{const d=ev.target;if(!d||!d.matches||!d.matches("details.ac-more")||!d.open)return;const box=d.querySelector("[data-absid]");if(!box||box.textContent.trim())return;const a=asgById(box.dataset.absid);if(!a)return;box.innerHTML='<span class="sub">Loading the abstract…</span>';
   Promise.all([absLoad([a.pmid]),ftLoad([a.pmid])]).then(()=>{const it=data.articles[a.pmid]||{};box.innerHTML=ftHtml(a.pmid,a.molecules,(it.entities||{}).diseases,6000)||mark(absOf(it,a.pmid).slice(0,2500),a.molecules,(it.entities||{}).diseases);});},true);
 // Command palette (Ctrl+K): jump to a tab, a client, an article or a case, or run a quick action, all from the keyboard.
 const cmdState={q:"",i:0,items:[]};

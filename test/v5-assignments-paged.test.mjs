@@ -167,3 +167,13 @@ test("/api/assignments with an id gives only that row, within the viewer's acces
   assert.ok(html.includes("active=(await asgFresh(active.id))||active;"), "after a decision the row is read again");
   assert.ok(!html.includes("active=data.assignments.find("), "no one-article reader uses the full list directly");
 });
+
+test("every lookup of one assignment or one article's rows in the page goes through the one-row helpers", async () => {
+  const { readFileSync } = await import("node:fs"), read = f => readFileSync(new URL("../" + f, import.meta.url), "utf8");
+  const index = read("worker/index.js"), page = index.slice(index.indexOf("const html = `")).split("\n").filter(l => !/^\s*(async )?function asg/.test(l)).join("\n");
+  const code = [page, ...["assignments", "assistant", "screening"].map(m => read("worker/modules/" + m + "-client.js"))].join("\n");
+  const stray = code.match(/data\.assignments(\s*\|\|\s*\[\]\s*\))?\s*\.(find|some)\(\s*\(?\s*\w+\s*\)?\s*=>\s*\w+\.id\s*===/g) || [];
+  assert.deepEqual(stray, [], "look one row up with asgById or asgKnown");
+  const byPmid = code.match(/data\.assignments(\s*\|\|\s*\[\]\s*\))?\s*\.(find|filter)\(\s*\(?\s*\w+\s*\)?\s*=>\s*\w+\.pmid\s*===/g) || [];
+  assert.deepEqual(byPmid, [], "look one article's rows up with asgOfPmid");
+});
