@@ -154,3 +154,16 @@ test("My Queue's full list pages over the viewer's own assignments, with the new
   const html = await (await t.get(MANAGER, "/")).text();
   assert.ok(html.includes('tab === "My Queue" && mqState.view === "list"') && html.includes('scope:tab === "My Queue" ? "mine" : "all"'), "the page asks for the viewer's own rows in My Queue");
 });
+
+test("/api/assignments with an id gives only that row, within the viewer's access, and the page opens an article through it when the full list is not there", async () => {
+  const t = await setup(), state = await (await t.get(MANAGER, "/api/state")).json();
+  const m = (await t.call(MANAGER, "/api/assignments", { id:"b" })).body;
+  assert.deepEqual(m.rows, state.assignments.filter(a => a.id === "b"), "the same row as /api/state"); assert.ok(m.articles["2"]);
+  assert.deepEqual((await t.call(SCREENER, "/api/assignments", { id:"b" })).body.rows, [], "a screener does not get another client's row");
+  assert.deepEqual((await t.call(SCREENER, "/api/assignments", { id:"a" })).body.rows.map(r => r.id), ["a"]);
+  assert.deepEqual((await t.call(MANAGER, "/api/assignments", { id:"nope" })).body.rows, []);
+  const html = await (await t.get(MANAGER, "/")).text();
+  assert.ok(html.includes("active=asgById(id);if(!active){asgFetch({id})"), "opening an article falls back to the server");
+  assert.ok(html.includes("active=(await asgFresh(active.id))||active;"), "after a decision the row is read again");
+  assert.ok(!html.includes("active=data.assignments.find("), "no one-article reader uses the full list directly");
+});
