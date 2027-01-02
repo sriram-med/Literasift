@@ -1,7 +1,7 @@
 // Feature flags (enterprise release E1). Each flag has a safe default; a manager can switch it in Settings, and every change is audited.
 // Flags are stored in the operational state as settings.flags = { id: true|false }. An unknown id is ignored, so removing a flag later is safe.
 export const FLAGS = [
-  { id:"swift_engine", area:"Surveillance (pilot)", default:false,
+  { id:"swift_engine", area:"Surveillance (pilot)", default:true,
     label:"Swift Search & Pull",
     description:"Pulls run several molecules side by side within PubMed's request limit, show articles as they arrive, share identical searches and downloads, and can be paused, resumed or cancelled. Every pull still ends with a fresh PMID-by-PMID comparison with PubMed. Continuous discovery covers every molecule in each round, and look-back follows a nightly, weekly, monthly and quarterly calendar." },
   { id:"continuous_surveillance", area:"Surveillance", default:false,

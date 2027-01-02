@@ -74,6 +74,8 @@ test("truncated ESearch, a partial EFetch and a worker restart never silently dr
     const s = await t.state(); s.pullJobs = [{ id: "11111111-1111-1111-1111-111111111111", by: MANAGER, route: "/api/pull-client", body: { client: "sq", from: dAgo(5), to: dAgo(0), molecules: [key(watches[0])], searchMode: "precise" }, state: "running", heartbeat: Date.now() - 600000 }]; await t.BUCKET.put("bench.json", JSON.stringify(s));
     await t.BUCKET.put("jobs/pull/11111111-1111-1111-1111-111111111111.json", JSON.stringify({ by: MANAGER, state: "running", at: Date.now() - 600000 }));
     await withFetch(ncbi.handler, () => t.call(MANAGER, "/api/scheduled", {}));
+    // Swift resumes it beside the schedule, so it may finish just after the answer
+    await withFetch(ncbi.handler, async () => { for (let i = 0; i < 300 && (await t.state()).pullJobs[0].state !== "done"; i++) await new Promise(r => setTimeout(r, 10)); });
     const j = (await t.state()).pullJobs[0]; assert.equal(j.state, "done", JSON.stringify(j)); assert.equal(j.resumed, true);
     const p = (await t.call(MANAGER, "/api/pull-job", { id: j.id })).body; assert.equal(p.state, "done"); assert.ok(p.payload.results[0].complete); assert.ok((await t.state()).articles["8001"]); }
 });

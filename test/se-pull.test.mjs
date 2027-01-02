@@ -81,8 +81,8 @@ test("multi-date look-back (flag) finds an article by its MeSH or entry date and
   const b = (await t.state()).assignments.filter(x => x.pmid === "71"); assert.equal(b.length, 1); assert.equal(b[0].status, "Complete"); assert.equal(b[0].disposition.value, "potential_icsr");
 });
 
-test("continuous surveillance imports every new article: 500 a pass, the rest carried to the next pass, none dropped", async () => {
-  const t = await makeEnv({ clients:[{ id:"c1", name:"Acme" }], watches:[{ portfolio:"P", molecule:"m", query:'"m"[tiab]', client:"c1" }], settings:{ qcPotentialIcsr:true, pullWeek:"off", flags:{ continuous_surveillance:true, lookback_reconciliation:false } } });
+test("continuous surveillance imports every new article: with Swift off, 500 a pass, the rest carried to the next pass, none dropped", async () => {
+  const t = await makeEnv({ clients:[{ id:"c1", name:"Acme" }], watches:[{ portfolio:"P", molecule:"m", query:'"m"[tiab]', client:"c1" }], settings:{ qcPotentialIcsr:true, pullWeek:"off", flags:{ continuous_surveillance:true, swift_engine:false, lookback_reconciliation:false } } });
   const recs = Array.from({ length:1130 }, (_, i) => ({ pmid:String(46000000 + i), date:dAgo(i % 2) })), ncbi = fakeNcbi(recs);
   await withFetch(ncbi.handler, async () => {
     let c = (await t.call("", "/api/scheduled", { continuous:true }, AUTH)).body.continuous; assert.equal(c.added, 500); assert.ok(c.remaining >= 1, "the molecule is due again at once");
@@ -90,6 +90,15 @@ test("continuous surveillance imports every new article: 500 a pass, the rest ca
     c = (await t.call("", "/api/scheduled", { continuous:true }, AUTH)).body.continuous; assert.equal(c.added, 130);
     const s = await t.state(); assert.equal(new Set(s.assignments.map(a => a.pmid)).size, 1130);
     c = (await t.call("", "/api/scheduled", { continuous:true }, AUTH)).body.continuous; assert.equal(c.checked, 0, "then it waits for the next 15-minute slot");
+  });
+});
+
+test("continuous surveillance with Swift on: 2,000 a pass, the rest carried to the next pass, none dropped", async () => {
+  const t = await makeEnv({ clients:[{ id:"c1", name:"Acme" }], watches:[{ portfolio:"P", molecule:"m", query:'"m"[tiab]', client:"c1" }], settings:{ pullWeek:"off", flags:{ continuous_surveillance:true, lookback_reconciliation:false, swift_engine:true } } });
+  const ncbi = fakeNcbi(Array.from({ length:2130 }, (_, i) => ({ pmid:String(46000000 + i), date:dAgo(i % 2) }))), pass = async () => (await t.call("", "/api/scheduled", { continuous:true }, AUTH)).body.continuous;
+  await withFetch(ncbi.handler, async () => {
+    let c = await pass(); assert.equal(c.added, 2000); assert.ok(c.remaining >= 1, "the molecule is due again at once");
+    c = await pass(); assert.equal(c.added, 130); assert.equal(new Set((await t.state()).assignments.map(a => a.pmid)).size, 2130); c = await pass(); assert.equal(c.checked, 0);
   });
 });
 

@@ -103,7 +103,10 @@ test("run summary: exact search, basis and window, new versus already held, and 
   const r = (await t.call(MANAGER, "/api/run-summary", { runId: run.id })).body;
   assert.equal(r.client, "Acme Synthetic"); assert.equal(r.molecule, "zolmitriptan"); assert.ok(r.dateBasis && r.from && r.to && r.windows[0].term, "basis, dates and the exact executed term are shown");
   assert.match(r.dateBasis, /Either date: added to PubMed \[crdt\] or published \[dp\]/, "the basis is read from the executed search (which includes the publication date), not from the ledger label");
-  assert.equal(r.totals.expected, 4); assert.equal(r.totals.stored, 3); assert.equal(r.totals.alreadyHeld, 1, "the article another client already had is counted as held, not new"); assert.equal(r.totals.new, 2);
+  assert.equal(r.totals.expected, 4); assert.equal(r.totals.stored, 3); assert.equal(r.totals.alreadyHeld + r.totals.new, 3);
+  const both = await Promise.all(s.runs.map(x => t.call(MANAGER, "/api/run-summary", { runId: x.id }))); assert.equal(s.runs.length, 2);
+  assert.equal(both.reduce((n, x) => n + x.body.totals.new, 0), 2, "overlapping molecules may run side by side: each new article is new once, and the one another client already had is held, not new");
+  assert.ok(!s.articles["39000002"].firstRunId, "the article held before is never counted as new");
   assert.deepEqual(r.missing, ["39000004"]); assert.equal(r.totals.unexplained, 0, "expected = stored + missing + unavailable");
   assert.equal(r.actions.repair, true); assert.ok(r.explanation.some(l => /Retry missing PMIDs/.test(l)));
   assert.equal((await t.call(SCREENER, "/api/run-summary", { runId: run.id })).status, 200, "a screener of the client may read it");

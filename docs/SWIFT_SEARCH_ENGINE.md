@@ -2,7 +2,7 @@
 
 Discover swiftly. Retrieve completely. Verify independently. Never silently miss an article.
 
-Flag: `swift_engine` (Settings, "Swift Search & Pull"), **off by default**. With it off, pulls run as before.
+Flag: `swift_engine` (Settings, "Swift Search & Pull"), **on for everyone since 2 January 2027**. With it off, pulls run as before.
 
 ## What was slow
 1. Every save reads, writes and hashes the whole stored state. One window made 11 to 13 saves.
@@ -73,13 +73,13 @@ Run again: `node scripts/bench/swift-bench.mjs pull 10 swift 20000`.
 - Shared answers, waiting counts and request times live in memory and start again with the server.
 - The whole state is still one document. Saves are fewer and cheaper, but grow with the library.
 - Overlapping molecules run side by side, so an article both find counts as "new" under whichever stored it first. It counts as new once only.
-- With the flag on, three older tests differ by design: that "new" count, 2,000 instead of 500 articles per continuous round, and a cut-off pull resuming beside the schedule instead of holding it up.
+- A continuous round takes 2,000 new articles instead of 500, and a cut-off pull resumes beside the schedule instead of holding it up.
 - Not built here: new ICSR priority scoring, Excel trigger-list import. The existing priority, alert and comparison pages are unchanged.
-- Not tested: 100-molecule pulls, PubMed through an NCBI key, the live server with the flag on.
+- Not tested: 100-molecule pulls, PubMed through an NCBI key, speed on the live server.
 
 ## Roll out and back
-1. Deploy with the flag off. 2. Switch it on and pull one client. 3. Compare with PubMed (Search & Pull, "Compare with PubMed"). 4. Watch Background tasks for a week.
+1. Deployed with the flag off, then switched on for everyone. 2. Pull one client. 3. Compare with PubMed (Search & Pull, "Compare with PubMed"). 4. Watch Background tasks for a week.
 
-To go back, switch the flag off: no data change is needed. To remove the code, revert the merge commit. The only new data is `reconTiers` and a `cancelled` note on runs, which older code ignores.
+To go back, a manager switches it off in Settings: no data change is needed. To remove the code, revert the merge commit. The only new data is `reconTiers` and a `cancelled` note on runs, which older code ignores.
 
-Tests: `test/swift-engine.test.mjs`. `test/swift-on.mjs` runs any other test with the flag on.
+Tests: `test/swift-engine.test.mjs`. `test/swift-off.mjs` runs any other test with the flag off.
