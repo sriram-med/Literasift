@@ -72,6 +72,8 @@ Run again: `node scripts/bench/swift-bench.mjs pull 10 swift 20000`.
 - At 3 requests a second the limit itself is the ceiling for hundreds of molecules. A free NCBI key raises it to 10.
 - Shared answers, waiting counts and request times live in memory and start again with the server.
 - The whole state is still one document. Saves are fewer and cheaper, but grow with the library.
+- Overlapping molecules run side by side, so an article both find counts as "new" under whichever stored it first. It counts as new once only.
+- With the flag on, three older tests differ by design: that "new" count, 2,000 instead of 500 articles per continuous round, and a cut-off pull resuming beside the schedule instead of holding it up.
 - Not built here: new ICSR priority scoring, Excel trigger-list import. The existing priority, alert and comparison pages are unchanged.
 - Not tested: 100-molecule pulls, PubMed through an NCBI key, the live server with the flag on.
 
