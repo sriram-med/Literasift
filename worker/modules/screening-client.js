@@ -11,7 +11,7 @@ export function screeningClient() {
   // ---- One screening for several clients: the same article, still undecided, for another client that allows it, held by the same person.
   const picks = {}, drugs = a => (a.molecules || []).map(m => String(m).toLowerCase()).sort().join("|");
   const peersOf = a => { const c = clientOf(a), me = data.viewer.email, mgr = data.viewer.role === "manager"; if (!fast() || !c || !c.screenTogether || a.disposition) return [];
-    return (data.assignments || []).filter(x => x.pmid === a.pmid && x.id !== a.id && x.client !== a.client && undecided(x) && (x.reviewer === me || (mgr && !x.reviewer)) && (clientOf(x) || {}).screenTogether); };
+    return asgOfPmid(a.pmid).filter(x => x.id !== a.id && x.client !== a.client && undecided(x) && (x.reviewer === me || (mgr && !x.reviewer)) && (clientOf(x) || {}).screenTogether); };
   const pickOf = (a, p) => picks[a.id + "|" + p.id] || (picks[a.id + "|" + p.id] = { v:drugs(a) === drugs(p) ? SAME : LATER, reason:"" });
   function peersHtml(a) {
     const list = peersOf(a); if (!list.length) return "";
@@ -101,8 +101,8 @@ export function screeningClient() {
   }
   document.addEventListener("change", e => {
     const t = e.target, d = t.dataset || {}, a = fcState.list[fcState.i];
-    if (d.stog && a) { const p = (data.assignments || []).find(x => x.id === d.stog); if (p) { pickOf(a, p).v = t.value; fcRedraw('[data-stog="' + CSS.escape(p.id) + '"]'); } return; }
-    if (d.stogwhy && a) { const p = (data.assignments || []).find(x => x.id === d.stogwhy); if (p) pickOf(a, p).reason = t.value; return; }
+    if (d.stog && a) { const p = asgById(d.stog); if (p) { pickOf(a, p).v = t.value; fcRedraw('[data-stog="' + CSS.escape(p.id) + '"]'); } return; }
+    if (d.stogwhy && a) { const p = asgById(d.stogwhy); if (p) pickOf(a, p).reason = t.value; return; }
     if (d.sctogether) { t.disabled = true; api("client-auto", { client:d.sctogether, screenTogether:t.checked }).then(() => refresh()).then(() => message("Saved.")).catch(x => { t.disabled = false; t.checked = !t.checked; message(x.message, true); }); return; }
     if (d.ccfour) { t.disabled = true; api("client-auto", { client:d.ccfour, fourDates:t.checked }).then(() => refresh()).then(() => message(t.checked ? "Four-date look-back is on for this client. It runs with the next scheduled pass." : "Back to one date.")).catch(x => { t.disabled = false; t.checked = !t.checked; message(x.message, true); }); return; }
     if (d.mahfile) { const file = t.files && t.files[0]; if (file) pickMah(d.mahfile, file); return; }

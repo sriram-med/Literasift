@@ -69,7 +69,7 @@ export function assistantClient() {
     else if (a.kind === "csv") csv(r.ids); else if (a.kind === "review") review(a.id);
     else if (a.kind === "finder") { if (!curTabs.includes("Safety Finder")) return message("Safety Finder is switched off.", true); leave(); Object.assign(window.sfState, { q:a.q, client:a.client || "", goals:a.goals || [], mah:a.mah === true, from:a.from || "", to:a.to || "" }); tab = "Safety Finder"; render(); byId("sfgo").click(); }
     else if (a.kind === "screen") { const by = new Map((data.assignments || []).map(x => [x.id, x])), l = r.ids.map(i => by.get(i)).filter(x => x && x.reviewer === data.viewer.email && toScreen(x)); if (!l.length) return message("None of these is yours to screen.", true); leave(); fcOpen(l[0].id); fcState.list = l; fcState.i = 0; fcDraw(); } }
-  const review = id => { if (!(data.assignments || []).some(a => a.id === id)) return message("Reload the page to open this article.", true); leave(); openReview(id); };
+  const review = id => { if (!asgKnown(id)) return message("Reload the page to open this article.", true); leave(); openReview(id); };
   root.addEventListener("click", async e => {
     const t = e.target.closest("button"); if (!t) return; const d = t.dataset; e.stopPropagation();
     if (t.id === "pipbtn") return isOpen() ? close() : window.pipOpen(); if (d.pip === "close") return close(); if (d.pip === "new") { if (!own("pipknow").hidden) await showKnow(false); turn++; busy = false; mood(""); hello(); return own("pipq").focus(); }
