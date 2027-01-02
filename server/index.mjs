@@ -33,7 +33,7 @@ const useSqlite = existsSync(dataDir + "/state.db") && e.STORE !== "file";
 const bucket = useSqlite ? new SqliteBucket(dataDir + "/state.db", dataDir + "/objects") : new FileBucket(dataDir + "/objects");
 console.log("Operational store: " + (useSqlite ? "SQLite (transactional, versioned)" : "file store (run server/store-admin.mjs migrate to move to SQLite)"));
 const env = { BUCKET: bucket, RUN_TOKEN: runToken, SEND_MAIL: mailConfigured(e) ? message => sendMail(e, message) : undefined, PUBLIC_URL: publicUrl, NOTIFY_EMAIL: e.NOTIFY_EMAIL, SCHEDULE_MINUTES: e.SCHEDULE_MINUTES, UNPAYWALL_EMAIL: e.UNPAYWALL_EMAIL, CROSSREF_EMAIL: e.CROSSREF_EMAIL,
-  SCREENSHOT_ENDPOINT: e.SCREENSHOT_ENDPOINT, SCREENSHOT_TOKEN: e.SCREENSHOT_TOKEN, HOST_ACCOUNTS: true, DEFER_EVIDENCE: e.DEFER_EVIDENCE ?? "1", AUDIT_ANCHOR_KEY: e.AUDIT_ANCHOR_KEY || createHmac("sha256", secret).update("literasift-audit-anchor").digest("hex"), LIBRARY_PATH: dataDir + "/library" };
+  SCREENSHOT_ENDPOINT: e.SCREENSHOT_ENDPOINT, SCREENSHOT_TOKEN: e.SCREENSHOT_TOKEN, HOST_ACCOUNTS: true, BOOT_AT: Date.now(), DEFER_EVIDENCE: e.DEFER_EVIDENCE ?? "1", AUDIT_ANCHOR_KEY: e.AUDIT_ANCHOR_KEY || createHmac("sha256", secret).update("literasift-audit-anchor").digest("hex"), LIBRARY_PATH: dataDir + "/library" };
 
 env.PUBMED_TRANSPORT = await makeBioEntrez(e.BIOPYTHON_BIN);
 env.RANK_EVIDENCE = rankEvidence;
@@ -646,6 +646,10 @@ const probe = async () => {
   } catch (err) { console.error("Scheduler check:", err.message); }
 };
 setTimeout(tick, 120000); setInterval(probe, probeMs);
+// Pulls cut off by a restart are picked up again about 20 seconds after the start, not at the first full scheduled run two minutes later.
+setTimeout(() => worker.fetch(new Request("http://localhost/api/scheduled", { method: "POST", headers: { Authorization: "Bearer " + runToken }, body: JSON.stringify({ resume: true }) }), env)
+  .then(r => r.json()).then(d => { if ((d.resumed || []).length) console.log(JSON.stringify({ time: new Date().toISOString(), resumedPulls: d.resumed.length })); })
+  .catch(err => console.error("Resume after restart:", err.message)), Number(e.RESUME_AFTER_MS || 20000));
 setTimeout(drainEvidence, 45000); setInterval(drainEvidence, Math.max(60, Number(e.EVIDENCE_SECONDS || 120)) * 1000);
 // LiteraSift 4.0 agents: every 5 minutes, skipped while the PubMed schedule runs so a pull is never slowed. The worker runs only the agents
 // that are due and only when the intel_agents flag is on; with the flag off the call returns at once.

@@ -2165,7 +2165,10 @@ function swiftStatus(env, state, now = Date.now()) {
     shared:{ searches:sh.searches.stats().hits, citations:sh.citations.stats().shared, reused:sh.reused }, discovery:{ on, due:due.length, everyMinutes:surveillanceMinutes(state), oldestAt:oldest ? new Date(oldest).toISOString() : null }, openRuns:open.length, alerts };
 }
 async function resumePullJobs(env, { beside = false } = {}) {
-  const st = (await load(env)).state, stale = (st.pullJobs || []).filter(j => ["running", "resuming"].includes(j.state) && !pullJobs.has(j.id) && Date.now() - (j.heartbeat || 0) > 120000).slice(0, 3), done = [], swift = flagOn(st, "swift_engine");
+  // A pull is picked up again once it has not reported for two minutes, or at once when its last report is older than this server process (env.BOOT_AT, set only by
+  // the single-process host): nothing in this process is running it, so it was cut off by the restart.
+  const orphan = j => Date.now() - (j.heartbeat || 0) > 120000 || (Number(env.BOOT_AT) > 0 && (j.heartbeat || 0) < Number(env.BOOT_AT));
+  const st = (await load(env)).state, stale = (st.pullJobs || []).filter(j => ["running", "resuming"].includes(j.state) && !pullJobs.has(j.id) && orphan(j)).slice(0, 3), done = [], swift = flagOn(st, "swift_engine");
   const pick = async j => {
     await recordJob(env, { id:j.id, state:"resuming", resumedAt:new Date().toISOString() });
     if (swift) resumedPulls.set(j.id, await finishedOf(env, j.id));
@@ -2179,7 +2182,7 @@ async function resumePullJobs(env, { beside = false } = {}) {
   };
   // Swift: a resumed pull runs beside the schedule (it may be paused again, and the schedule must not wait for it).
   for (const j of stale) if (swift && beside) pick(j).catch(() => {}); else await pick(j);
-  return done;
+  return swift && beside ? stale.map(j => j.id) : done;   // beside: the pulls started again (they finish in the background)
 }
 const OPENAI_SHAPES = new Map();
 const openaiShapeFor = model => /^(o\d|gpt-5)/i.test(String(model)) ? { completion:true, noTemp:true } : {};
@@ -9045,7 +9048,7 @@ async function api(request, env, path) {
     if (!got.ok) return json({ results:[], remaining:0, skipped:"lease", job:leaseName, heldBy:got.heldBy ? "another server process" : "", until:got.expiresAt || null, note:"Another server process is running this job; it was not started twice." });
   }
   const response = await apiCore(request, env, path);
-  if (copy && response.ok && POOL_TRIGGERS.has(path) && !(path === "/api/scheduled" && (await copy.clone().json().catch(() => ({}))).probe)) await refillPool(env, "system").catch(error => console.error("Unassigned pool:", error.message));
+  if (copy && response.ok && POOL_TRIGGERS.has(path) && !(path === "/api/scheduled" && (b => b.probe || b.resume)(await copy.clone().json().catch(() => ({}))))) await refillPool(env, "system").catch(error => console.error("Unassigned pool:", error.message));
   if (leaseName) {
     let error = response.ok ? "" : "HTTP " + response.status;
     if (response.headers.get("content-type")?.includes("json")) { const b = await response.clone().json().catch(() => null); if (b?.error) error = String(b.error); }
@@ -11481,7 +11484,9 @@ async function apiCore(request, env, path) {
       if (saved && (saved.by === email || viewer.role === "manager")) {
         // A running pull seen from another server process: its last saved state. One not updated for 20 minutes was cut off by a restart.
         const rec = (state.pullJobs || []).find(x => x.id === id);
-        if (saved.state === "running" && rec && ["running", "resuming"].includes(rec.state)) return json({ state:"running", total:saved.total ?? 1, done:0, results:[], progress:[{ stage:rec.state === "resuming" ? "resuming" : "waiting" }], resumed:rec.state === "resuming" });
+        // The molecules it had finished before the restart are shown as finished while it waits to be picked up again; they are not pulled again.
+        if (saved.state === "running" && rec && ["running", "resuming"].includes(rec.state)) { const had = (saved.results || []).map(x => x || null);
+          return json({ state:"running", total:saved.total ?? had.length ?? 1, done:had.filter(Boolean).length, results:had, progress:(saved.progress || []).map(p => ({ ...p, stage:p.stage === "done" ? "done" : rec.state === "resuming" ? "resuming" : "waiting" })), resumed:rec.state === "resuming", interrupted:true }); }
         if (saved.state === "running" && Date.now() - (saved.at || 0) > 1200000) return json({ error:"The server restarted while this pull was running. Everything pulled so far is kept; press Pull again to finish it." }, 404);
         const res = saved.payload?.results || saved.results || []; return json({ state:saved.state, total:saved.total ?? res.length, done:res.filter(Boolean).length, results:res, progress:saved.progress || [], payload:saved.payload, error:saved.error || "" });
       }
@@ -11614,6 +11619,8 @@ async function apiCore(request, env, path) {
       if (!["paused", "running", "resuming"].includes(rec.state)) return json({ error:"This pull has already ended." }, 409);
       const next = action === "pause" ? "paused" : action === "cancel" ? "cancelled" : "running";
       await write(env, d => { const x = (d.pullJobs || []).find(y => y.id === id); if (x) Object.assign(x, { state:next, heartbeat:0 }); });
+      // Resumed: picked up now, beside the schedule, instead of at the scheduler's next look.
+      if (next === "running") resumePullJobs(env, { beside:true }).catch(() => {});
     }
     await audit(env, { by:email, action:"pull." + action, target:id, detail:{ molecules:(rec?.molecules || []).length } });
     return json({ id, state:job ? job.control.state : action === "pause" ? "paused" : action === "cancel" ? "cancelled" : "running" });
@@ -13348,6 +13355,8 @@ async function apiCore(request, env, path) {
   if (path === "/api/scheduled" && (service || manager)) {
     // One tick of the unattended scheduler. It needs no signed-in user: the run token is enough. Every tick leaves a heartbeat, so a silent scheduler is visible to the manager.
     // A quick check (the host asks every few minutes): is any client's scheduled slot waiting, or any window waiting for a retry? Nothing is written.
+    // Just after the host starts: pulls cut off by the restart are picked up again, without waiting for the first full scheduled run.
+    if (body.resume === true) return json({ resumed:await resumePullJobs(env, { beside:true }).catch(() => []) });
     if (body.probe === true) {
       const autoOn0 = state.settings?.autoPull !== false, slots0 = state.autoSlots || {}, due = [];
       if (autoOn0) for (const cid of new Set(state.watches.filter(w => w.molecule && w.auto !== false).map(w => w.client || ""))) {
