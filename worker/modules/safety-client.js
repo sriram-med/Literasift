@@ -81,9 +81,12 @@ export function safetyClient() {
   const seen = new Map();
   function card(host, id, where) {
     if (!host || !on() || host.querySelector(".sf-card")) return; const el = document.createElement("div"); el.className = "sf-card"; el.dataset.sfa = id; host.insertAdjacentElement(where, el); if (where !== "beforeend" && !el.isConnected) host.appendChild(el);
-    const show = r => { if (el.isConnected) el.innerHTML = '<details open><summary>What the text says <span class="sub">Title and abstract, language rules, to confirm</span></summary>' + sfFindings(r, 3) + "</details>"; };
+    // ICSR priority flags (flag icsr_flags): the priority and, for each flag, the sentence it came from. A sorting aid only.
+    const icsr = x => !x || !x.flags.length ? "" : '<div class="sf-b"><h4>ICSR priority: ' + esc(x.tier) + ' <span class="sub">to sort the queue; the reviewer decides</span></h4>' + (x.note ? '<div class="sub">' + esc(x.note) + "</div>" : "") +
+      x.flags.map(f => "<div><b>" + esc(f.label) + "</b>" + (f.detail ? " " + esc(f.detail) : "") + (f.quote ? "<blockquote>" + esc(f.quote) + ' <span class="sub">(' + esc(f.where) + ")</span></blockquote>" : "") + "</div>").join("") + "</div>";
+    const show = r => { if (el.isConnected) el.innerHTML = '<details open><summary>What the text says <span class="sub">Title and abstract, language rules, to confirm</span></summary>' + icsr(r.icsr) + sfFindings(r.reading, 3) + "</details>"; };
     if (seen.has(id)) return show(seen.get(id)); el.innerHTML = '<span class="sub">Reading the text…</span>';
-    api("safety-article", { id }).then(r => { if (seen.size > 300) seen.clear(); seen.set(id, r.reading); show(r.reading); }).catch(x => { if (el.isConnected) el.innerHTML = '<span class="sub">' + esc(x.message) + "</span>"; });
+    api("safety-article", { id }).then(r => { if (seen.size > 300) seen.clear(); seen.set(id, r); show(r); }).catch(x => { if (el.isConnected) el.innerHTML = '<span class="sub">' + esc(x.message) + "</span>"; });
   }
   const fcBase = window.fcDraw, dispoBase = window.renderDispo;
   window.fcDraw = function () { const out = fcBase.apply(this, arguments), a = fcState.list[fcState.i]; if (a) card(document.querySelector("#fcdlg .fcread"), a.id, "beforeend"); return out; };
