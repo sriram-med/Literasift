@@ -3,7 +3,7 @@ import { FLAGS, flagOn, flagList } from "./modules/flags.js";
 import { esummaryDates, completenessRows, completenessTotals, completenessCsv } from "./modules/completeness.js";
 import { articleClinical, caseClinical, combinationParts, routesIn, ttoBucket, TEMPORAL_CATEGORIES, ROUTE_TERMS } from "./modules/clinical-context.js";
 import { insightsOf } from "./modules/insights.js";
-import { uidPartition, discover, discoverStrategy, setDiff, lastCompleteSourceDay, ESEARCH_MAX } from "./modules/search-engine.js";
+import { uidPartition, discover, discoverStrategy, setDiff, lastCompleteSourceDay, ESEARCH_MAX, completeSearch } from "./modules/search-engine.js";
 import { inspectTranslation, branchDiagnostics, regressionCheck, validateQuery } from "./modules/query-compiler.js";
 import { OVERLAP_DEFAULTS, overlapDays, manifestOf, gzipJson, heatmap, gapIntervals, freshness, portfolioCoverage, classifyExternal, reconcileSummary, parseExternalList, dailyReport, DISCREPANCY, SPEC_CLASS } from "./modules/surveillance.js";
 import { controller as ncbiController, buildRequest as buildNcbiRequest, parseRetryAfter, NcbiError, backoffMs as ncbiBackoff } from "./modules/ncbi-controller.js";
@@ -187,6 +187,11 @@ const esearchIds = (env, term, { fresh = false, tries } = {}) => {
   const ask = () => withRetry(env, () => pubmed(env, "esearch", { term, retmode:"json", retmax:"9999" }), tries ? { tries } : {}).then(x => x.esearchresult);
   return env.SWIFT ? shareOf(env).searches.get(term, ask, { fresh:fresh || env.SWIFT_FRESH === true, since:env.SWIFT_SINCE || 0 }) : ask();
 };
+// Every PMID a search term finds, never a cut-off list: pages that check or compare PMID sets use this instead of one ESearch answer
+// with a fixed limit. { ids, count, complete, reason }; an incomplete answer is shown as incomplete, never counted as the whole set.
+const pubmedAll = (cfg, term, { tries = 3 } = {}) => completeSearch({ term, limit:Math.min(ESEARCH_MAX, Number(cfg.ESEARCH_LIMIT || ESEARCH_MAX)),
+  esearch:(t, { retmax }) => withRetry(cfg, () => pubmed(cfg, "esearch", { term:t, retmode:"json", retmax:String(retmax) }), { tries }).then(x => x.esearchresult) });
+const notWhole = all => "PubMed's list could not be read in full (" + all.ids.length + " of " + (all.count ?? "?") + " PMIDs: " + all.reason + "). These figures are not final; try again or use shorter dates.";
 async function writeOnce(env, mutate) {
   // Many writers can race on one object (scheduler ticks, imports, reviewers). Each retry re-reads and re-applies the change; a short random pause keeps one writer from losing every round.
   for (let attempt = 0; attempt < 14; attempt++) {
@@ -1102,7 +1107,7 @@ function replayWindowPlanCovers(run) {
 }
 
 // Re-query the saved exact terms, with a bounded request budget. Never call a cached union an independent check.
-async function independentPullSet(run, term, total, search, maxWindows = 24) {
+async function independentPullSet(run, term, total, search, maxWindows = 24, { searchAll = null } = {}) {
   const warnings = [];
   if (term && (total == null || total <= 9999)) {
     try { const ids = verifiedPmidSet(await search(term)); if (ids) return { ids, source:"PubMed search of the run's exact term", independent:true, warnings }; }
@@ -1119,6 +1124,11 @@ async function independentPullSet(run, term, total, search, maxWindows = 24) {
     if (complete) return { ids:[...all], source:"PubMed independent replay of saved window terms", independent:true, warnings };
     warnings.push("At least one saved window could not be independently verified.");
   } else warnings.push("Saved-window replay unavailable or exceeds the request budget.");
+  // A run too large for one answer and for its saved windows: the exact term is read in PMID ranges, each range checked against its own count.
+  if (term && searchAll) {
+    try { const all = await searchAll(term); if (all?.complete) return { ids:all.ids, source:"PubMed search of the run's exact term, read in " + all.parts + " PMID range(s)", independent:true, warnings }; warnings.push("Exact-term replay by PMID range incomplete: " + (all?.reason || "no answer") + "."); }
+    catch { warnings.push("Exact-term replay by PMID range failed."); }
+  }
   return { ids:uniq(windows.flatMap(w => w?.pmids || []).map(String)).filter(id => /^[1-9]\d*$/.test(id)), source:"union of the window searches (cached; not independently verified)", independent:false, warnings };
 }
 async function reconcileRun(env, runId, { term, total = null, fill = true } = {}) {
@@ -1126,7 +1136,7 @@ async function reconcileRun(env, runId, { term, total = null, fill = true } = {}
   term ||= run.snapshot?.term || "";
   const proof = await independentPullSet(run, term, total, async q => {
     return esearchIds(env, q, { fresh:true, tries:3 });   // never a shared or earlier answer: this is the proof
-  });
+  }, 24, { searchAll:q => pubmedAll(env, q) });
   const expected = proof.ids, source = proof.source;
   let filled = 0;
   const gapOf = () => { const have = new Set([...(run.ids || []).filter(id => st.articles[id]), ...(run.unavailable || [])]); return expected.filter(id => !have.has(id)); };
@@ -4811,16 +4821,13 @@ async function esearchInfo(env, term) {
   catch { return null; }
 }
 async function compareSavedSearch(env, before, after, from, to, basis, known) {
-  const limit = 500;
   const fetchSet = async query => {
-    const term = searchTerm(query,from,to,basis);
-    const { esearchresult:r } = await withRetry(env,()=>pubmed(env,"esearch",{ term,retmode:"json",retmax:String(limit) }));
-    const count = Number(r?.count), ids = uniq(r?.idlist || []);
-    return { term,count,ids,complete:r?.count !== undefined && Number.isSafeInteger(count) && count >= 0 && count <= limit && ids.length === count };
+    const term = searchTerm(query,from,to,basis), whole = await pubmedAll(env, term);
+    return { term,count:whole.count,ids:whole.ids,complete:whole.complete,reason:whole.reason };
   };
   const left = await fetchSet(before), right = before === after ? left : await fetchSet(after);
   const base = { from,to,basis:DATE_BASIS_LABEL[basis],before: left.term,after: right.term,beforeCount:left.count,afterCount:right.count,at:new Date().toISOString() };
-  if (!left.complete || !right.complete) return { ...base, complete:false, error:"PubMed did not return a complete set within 500 results per query. Try a shorter date range." };
+  if (!left.complete || !right.complete) return { ...base, complete:false, error:"PubMed did not return a complete set (" + (left.reason || right.reason) + "). Try again or use a shorter date range." };
   const previous = new Set(left.ids), proposed = new Set(right.ids);
   return { ...base, complete:true, added:right.ids.filter(id => !previous.has(id)), removed:left.ids.filter(id => !proposed.has(id)),
     known:known.map(id => ({ id,before:previous.has(id),after:proposed.has(id) })) };
@@ -4905,12 +4912,15 @@ function kbTargets(state) {
 // Lixplore (MIT, pryndor/Lixplore_cli): multi-source search (PubMed, Europe PMC, Crossref, DOAJ), de-duplication, BibTeX/RIS/CSV export, Unpaywall open-access links.
 // Open-access copies are only ever linked or retrieved through Unpaywall and the other legitimate sources the app already uses. Shadow libraries are not supported.
 // NCBI PubMed Central: the full-text archive. A drug named only in the body of a paper is found here and not in PubMed. Records that carry a PMID are fed back through the PubMed pipeline.
-async function pmcSearch(env, names, from, to, field, cap = 400) {
+async function pmcSearch(env, names, from, to, field, cap = Math.max(100, Number(env.PMC_CAP || 2000))) {
   const clean = [...new Set(names.map(n => String(n || "").replace(/["\[\]()*]/g, " ").replace(/\s+/g, " ").trim()).filter(x => x.length > 1))].slice(0, 20);
   if (!clean.length) return { count:0, pmids:[] };
   const term = "(" + clean.map(n => '"' + n + '"[All Fields]').join(" OR ") + ")", dt = field === "pdat" ? "pdat" : "edat";
-  const found = await withRetry(env, () => pubmed(env, "esearch", { db:"pmc", term, retmode:"json", retmax:String(cap), datetype:dt, mindate:from.replace(/-/g, "/"), maxdate:to.replace(/-/g, "/") }), { tries:5 });
-  const ids = found?.esearchresult?.idlist || [], pmids = [];
+  // Read page by page (400 at a time) up to the cap, so a busy period is checked in full instead of stopping at the first page. What is past the cap stays visible as "checked of found".
+  const ask = start => withRetry(env, () => pubmed(env, "esearch", { db:"pmc", term, retmode:"json", retmax:"400", retstart:String(start), datetype:dt, mindate:from.replace(/-/g, "/"), maxdate:to.replace(/-/g, "/") }), { tries:5 });
+  const found = await ask(0), total = Number(found?.esearchresult?.count || 0), seen = new Set((found?.esearchresult?.idlist || []).map(String));
+  for (let start = 400; start < Math.min(total, cap); start += 400) { const page = (await ask(start))?.esearchresult?.idlist || []; if (!page.length) break; page.forEach(id => seen.add(String(id))); }
+  const ids = [...seen].slice(0, cap), pmids = [];
   for (let i = 0; i < ids.length; i += 100) { const sum = await withRetry(env, () => pubmed(env, "esummary", { db:"pmc", id:ids.slice(i, i + 100).join(","), retmode:"json" }), { tries:5 }); for (const id of ids.slice(i, i + 100)) { const v = (sum?.result?.[id]?.articleids || []).find(a => a.idtype === "pmid")?.value; if (v && /^\d+$/.test(v)) pmids.push(v); } }
   return { count:Number(found?.esearchresult?.count || ids.length), checked:ids.length, pmids:[...new Set(pmids)] };
 }
@@ -7283,12 +7293,12 @@ async function reconcileWeekRows(env, state, c, from0, to0) {
     // PubMed is asked exactly what the alert asked (the e-mail's own search), not the molecule name.
     const own_q = searchSpec(state, w, {}).query, mailQ = String(mail?.search || "").trim();
     if (mail) { row.email.search = mailQ; row.appSearch = own_q; row.searchDiffers = Boolean(mailQ) && normQuery(mailQ) !== normQuery(own_q); }
-    try { const term = searchTerm(mailQ || own_q, from, to, basis), { esearchresult: r } = await withRetry(cfg, () => pubmed(cfg, "esearch", { term, retmode:"json", retmax:"10000" }));
-      const ids = uniq((r?.idlist || []).map(String)); row.pubmed = pubmedCount(r) ?? ids.length; row.term = term;
+    try { const term = searchTerm(mailQ || own_q, from, to, basis), whole = await pubmedAll(cfg, term);
+      const ids = uniq(whole.ids); row.pubmed = whole.count ?? ids.length; row.term = term; if (!whole.complete) row.incomplete = notWhole(whole);
       row.app = ids.filter(id => held.has(id)).length; row.notInApp = ids.filter(id => !held.has(id));
       if (mail) { const ps = new Set(ids); row.emailNotInPubmed = mail.pmids.filter(id => !ps.has(id)); row.emailNotInApp = mail.pmids.filter(id => !held.has(id)); row.pubmedNotInEmail = ids.filter(id => !mail.pmids.includes(id)); } }
     catch (error) { row.error = "PubMed did not answer: " + String(error.message || error).slice(0, 100); }
-    row.reasons = [];
+    row.reasons = []; if (row.incomplete) row.reasons.push(row.incomplete);
     if (own) row.reasons.push("This is " + own.basis + " (" + own.from + " to " + own.to + "), so PubMed and the app are counted over the e-mail's dates, not the week.");
     if (row.searchDiffers) row.reasons.push("The app searches " + JSON.stringify(row.appSearch.slice(0, 120)) + " but the alert searches " + JSON.stringify(mailQ.slice(0, 160)) + "; PubMed is counted with the alert's search. Upload the e-mail as a manager (or press Use the email search) so the app runs it too.");
     if (row.email?.capped) row.reasons.push("The email stops at 200 articles; PubMed's count is the real total.");
@@ -10144,8 +10154,8 @@ async function apiCore(request, env, path) {
         const days = Math.min(91, Math.max(7, Number(body.days) || 28)), to = isDate(body.to) && body.to < today ? body.to : addDays(today, -1), from = isDate(body.from) && body.from <= to ? body.from : addDays(to, -(days - 1));
         if (daysIn(from, to).length > 182) return json({ error:"Compare at most 26 weeks at a time." }, 400);
         const cfg = withSettings(env, state), field = queryFieldFor(state, w0), live = queryAt(w0, to), windows = [];
-        const search = async (q, a, b) => { try { const { esearchresult:r } = await withRetry(cfg, () => pubmed(cfg, "esearch", { term:searchTerm(q, a, b, field), retmode:"json", retmax:"9999" }), { tries:3 });
-          const ids = uniq((r?.idlist || []).map(String)), count = Number(r?.count ?? ids.length); return { count, ids, truncated:count > ids.length, translation:String(r?.querytranslation || "").slice(0, 2000) }; }
+        const search = async (q, a, b) => { try { const whole = await pubmedAll(cfg, searchTerm(q, a, b, field));
+          const ids = uniq(whole.ids), count = whole.count ?? ids.length; return { count, ids, truncated:!whole.complete, ...(whole.complete ? {} : { incomplete:whole.reason }), translation:whole.translation.slice(0, 2000) }; }
           catch (error) { return { count:null, ids:[], error:String(error.message || error).slice(0, 160) }; } };
         const cuts = liveVersions(w0).map(v => v.effectiveFrom).filter(x => typeof x === "string" && x > from && x <= to), pieces = [];
         // Identical windows for both searches; a window never spans a change of the current version (a midweek change is split at its effective date).
@@ -11550,9 +11560,9 @@ async function apiCore(request, env, path) {
             alertExtra = { found:extra.length, added, already:extra.length - notHeld.length, waiting:notHeld.length - fresh.length, incomplete:got0.unresolved.length, sample:extra.slice(0, 6) }; }
           catch (error) { alertExtra = { error:String(error.message || error).slice(0, 120) }; }
         }
-        if (body.includePmc === true || (depth?.pmc && !allDates)) { try { const hit = await pmcSearch(cfg, names, body.from, body.to, basis), have = new Set([...(run.ids || []), ...Object.keys(state.articles)]), fresh = hit.pmids.filter(id => !have.has(id)).slice(0, 400);
-          let imported = 0; if (fresh.length) { const got = await importPmidList(runEnv, fresh.map(pmid => ({ pmid })), w.portfolio, w.molecule, body.to, w.client || ""); imported = got.added.length; run.ids = [...new Set([...(run.ids || []), ...(got.run?.ids || [])])]; }
-          pmc = { found:hit.count, checked:hit.checked, withPmid:hit.pmids.length, added:imported }; } catch (error) { pmc = { error:String(error.message || error).slice(0, 120) }; } }
+        if (body.includePmc === true || (depth?.pmc && !allDates)) { try { const hit = await pmcSearch(cfg, names, body.from, body.to, basis), have = new Set([...(run.ids || []), ...Object.keys(state.articles)]), fresh = hit.pmids.filter(id => !have.has(id)), take = fresh.slice(0, Math.max(100, Number(cfg.PMC_CAP || 2000)));
+          let imported = 0; if (take.length) { const got = await importPmidList(runEnv, take.map(pmid => ({ pmid })), w.portfolio, w.molecule, body.to, w.client || ""); imported = got.added.length; run.ids = [...new Set([...(run.ids || []), ...(got.run?.ids || [])])]; }
+          pmc = { found:hit.count, checked:hit.checked, withPmid:hit.pmids.length, added:imported, ...(fresh.length > take.length ? { notImported:fresh.length - take.length } : {}) }; } catch (error) { pmc = { error:String(error.message || error).slice(0, 120) }; } }
         const site = broadQuery ? await countAny(cfg, termOf(broadQuery)) : null;
         results[slot] = { alertExtra, molecule:w.molecule, portfolio:w.portfolio, runId:run.id, watchId:spec.watchId, saved:!body.searchMode && !filters, mode:spec.mode, modeLabel:spec.modeLabel, dateBasis:basis, dateBasisLabel:DATE_BASIS_LABEL[basis], from:allDates ? "" : body.from, to:allDates ? "" : body.to, queryVersion:spec.queryVersion, translation:info?.translation || "", warnings:info?.warnings || [], recon:run.recon || null, pmc, siteCount:site, missing:wins.reduce((n, x) => n + ((x.missing || []).length), 0), failedWindows:wins.filter(x => x.state === "failed").length, names:full.added.length, count:run.count ?? 0, added:(run.ids || []).filter(id => !before.has(id)).length, expected, retrieved:got, coverage:run.coverage || run.status,
           idCheck:check.checked, filledByCheck:check.filled || 0, unavailable:(run.unavailable || []).length, notStored:check.recon ? check.recon.missing : Math.max(0, expected - got - (run.unavailable || []).length), missingSample:(check.recon?.sets?.missing || uniq(wins.flatMap(x => x.missing || []))).slice(0, 6),
@@ -13554,9 +13564,9 @@ async function apiCore(request, env, path) {
     const cfg = withSettings(env, state), rows = [], all = [];
     for (const w of watches) {
       const spec = searchSpec(state, w, {}), term = searchTerm(spec.query, body.from, body.to, "crdt");
-      try { const { esearchresult: r } = await withRetry(cfg, () => pubmed(cfg, "esearch", { term, retmode:"json", retmax:"500" }));
-        const ids = uniq((r?.idlist || []).map(String)), held = new Set(state.assignments.filter(a => samePf(w, a.portfolio) && (a.molecules || []).includes(w.molecule) && state.articles[a.pmid]).map(a => a.pmid));
-        rows.push({ key:encodeURIComponent(w.portfolio) + "|" + encodeURIComponent(w.molecule), molecule:w.molecule, count:pubmedCount(r) ?? ids.length, ids, stored:ids.filter(id => held.has(id)), query:spec.query, term });
+      try { const whole = await pubmedAll(cfg, term), r = { count:whole.count };
+        const ids = uniq(whole.ids), held = new Set(state.assignments.filter(a => samePf(w, a.portfolio) && (a.molecules || []).includes(w.molecule) && state.articles[a.pmid]).map(a => a.pmid));
+        rows.push({ key:encodeURIComponent(w.portfolio) + "|" + encodeURIComponent(w.molecule), molecule:w.molecule, count:pubmedCount(r) ?? ids.length, ids, stored:ids.filter(id => held.has(id)), query:spec.query, term, ...(whole.complete ? {} : { incomplete:notWhole(whole) }) });
         all.push(...ids); }
       catch (error) { rows.push({ key:encodeURIComponent(w.portfolio) + "|" + encodeURIComponent(w.molecule), molecule:w.molecule, error:"PubMed did not answer: " + String(error.message || error).slice(0, 100) }); }
     }
@@ -13582,7 +13592,7 @@ async function apiCore(request, env, path) {
       const w = state.watches.find(x => x.molecule && x.molecule.toLowerCase() === name.toLowerCase() && (!clientId || clientId === "all" || (clientId === "none" ? !x.client : x.client === clientId)));
       if (!w) { rows.push({ molecule:name, error:"No molecule with this name in the client.", client:given.length }); continue; }
       const spec = searchSpec(state, w, {}), term = asOfTerm(searchTerm(spec.query, body.from, body.to, basis), body.asOf);
-      let found = null; try { const { esearchresult: r } = await withRetry(cfg, () => pubmed(cfg, "esearch", { term, retmode:"json", retmax:"10000" })); found = new Set(uniq((r?.idlist || []).map(String))); }
+      let found = null; try { const whole = await pubmedAll(cfg, term); if (!whole.complete) { rows.push({ molecule:w.molecule, error:notWhole(whole) + " No article is classified until the whole list is read.", client:given.length }); continue; } found = new Set(uniq(whole.ids)); }
       catch (error) { rows.push({ molecule:w.molecule, error:"PubMed did not answer: " + String(error.message || error).slice(0, 100), client:given.length }); continue; }
       const stored = new Set(state.assignments.filter(a => samePf(w, a.portfolio) && (a.molecules || []).includes(w.molecule) && state.articles[a.pmid]).map(a => a.pmid));
       const app = [...found].filter(id => stored.has(id)), appSet = new Set(app);
@@ -13613,7 +13623,7 @@ async function apiCore(request, env, path) {
       if (parts && (onlyClient.length || app.length > given.length) && body.suggest !== false) {
         try {
           const scope = parts.drug + " AND " + asOfTerm(searchTerm("all[sb]", body.from, body.to, basis).replace(/^\(all\[sb\]\) AND /, ""), body.asOf);
-          const ids = async q => { const { esearchresult: r } = await withRetry(cfg, () => pubmed(cfg, "esearch", { term:q, retmode:"json", retmax:"10000" }), { tries:3 }); return new Set((r?.idlist || []).map(String)); };
+          const ids = async q => { const whole = await pubmedAll(cfg, q); if (!whole.complete) throw new Error(notWhole(whole)); return new Set(whole.ids); };
           const universe = await ids(scope), C = new Set(given.filter(id => universe.has(id))), candidates = uniq([...parts.terms, ...SUGGEST_WORDS.map(x => x.toUpperCase())]);
           const hits = new Map(); for (const term of candidates) hits.set(term, await ids(scope + ' AND "' + term + '"[All Fields]'));
           const covered = new Set(), extra = new Set(), chosen = [];
@@ -13655,8 +13665,8 @@ async function apiCore(request, env, path) {
       if (by !== "ird") {
         // PubMed's own PMID list for the drug's saved search in the week, matched with what is stored and linked to the drug here.
         const spec = searchSpec(state, w, {}), term = asOfTerm(searchTerm(spec.query, body.from, body.to, ownBasis(w)), body.asOf), held = new Set(linked.filter(a => state.articles[a.pmid]).map(a => a.pmid));
-        try { const { esearchresult: r } = await withRetry(cfg, () => pubmed(cfg, "esearch", { term, retmode:"json", retmax:"10000" }));
-          const ids = uniq((r?.idlist || []).map(String)); row._ids = ids.filter(id => held.has(id)); row._pm = ids; row.pulled = row._ids.length; row.pubmed = pubmedCount(r) ?? ids.length; row.notPulled = Math.max(0, row.pubmed - row.pulled); row.term = term; }
+        try { const whole = await pubmedAll(cfg, term);
+          const ids = uniq(whole.ids); row._ids = ids.filter(id => held.has(id)); row._pm = ids; row.pulled = row._ids.length; row.pubmed = whole.count ?? ids.length; row.notPulled = Math.max(0, row.pubmed - row.pulled); row.term = term; if (!whole.complete) row.incomplete = notWhole(whole); }
         catch (error) { row.pulled = null; row.error = String(error.message || error).slice(0, 120); }
       }
       if (body.pubmed === true) { const spec = searchSpec(state, w, {}), term = searchTerm(spec.query, body.from, body.to, by === "ird" ? basis : ownBasis(w)), info = await esearchInfo(cfg, term);
@@ -18485,7 +18495,7 @@ function alHtml(r){
   const link=id=>'<a href="https://pubmed.ncbi.nlm.nih.gov/'+esc(id)+'/" target="_blank" rel="noopener">PMID '+esc(id)+'</a>';
   return '<div class="purgesum"><b>'+esc(r.client)+': '+r.total+' new article'+(r.total===1?"":"s")+'</b><span class="sub">added to PubMed '+esc(r.from)+' to '+esc(r.to)+' · '+r.notStored+' not in the app yet</span>'+
     (r.notStored?'<button type="button" class="btn sm" data-alpull="1" style="margin-left:auto">Pull the new articles</button>':'<span style="margin-left:auto">'+badge("All in the app","green")+'</span>')+'</div>'+
-    r.rows.map(x=>'<div class="alrow"><div class="ss-top"><b>'+esc(x.molecule)+'</b> '+(x.error?'<span class="sub" style="color:var(--red)">'+esc(x.error)+'</span>':badge(String(x.count)+" new",x.count?"blue":""))+'</div>'+
+    r.rows.map(x=>'<div class="alrow"><div class="ss-top"><b>'+esc(x.molecule)+'</b> '+(x.error?'<span class="sub" style="color:var(--red)">'+esc(x.error)+'</span>':badge(String(x.count)+" new",x.count?"blue":""))+'</div>'+(x.incomplete?'<div class="sub" style="color:var(--red)">'+esc(x.incomplete)+'</div>':"")+
       (x.articles&&x.articles.length?'<ol class="allist">'+x.articles.map(a=>'<li>'+(a.title?esc(a.title):'<span class="sub">(title not available)</span>')+'<div class="sub">'+(a.journal?esc(a.journal)+" · ":"")+(a.pubdate?esc(a.pubdate)+" · ":"")+link(a.pmid)+" · "+(a.stored?badge("In the app","green"):badge("Not pulled yet","amber"))+'</div></li>').join("")+'</ol>':(x.error?"":'<div class="sub">Your search did not retrieve any items.</div>'))+'</div>').join("");
 }
 async function alCheck(btn){
@@ -18679,7 +18689,7 @@ async function runPullJobs(btn,list,bodyFor,route,done){
     table(["Molecule","PubMed matched","Citation stored","Linked to molecule","Unavailable","New this time","Check",""],list.map((it,i)=>{const x=rows[i];
       if(x)return ['<b>'+esc(x.molecule||it.name)+'</b>'+shareNote(x)+molLine(x)+(x.portfolio?'<div class="sub">'+esc(x.portfolio)+(x.names?' · +'+x.names+' approved name'+(x.names===1?"":"s"):"")+'</div>':"")+(x.modeLabel?'<div class="sub">'+esc(x.modeLabel)+' · '+esc(x.dateBasisLabel||"")+(x.from?' · '+esc(x.from)+' to '+esc(x.to)+' inclusive':' · all dates')+(x.queryVersion?' · query v'+esc(String(x.queryVersion)):"")+'</div>':"")+(x.term?'<details class="sub"><summary>Executed term</summary><code>'+esc(x.term)+'</code>'+(x.translation?'<div><b>PubMed read it as</b> <code>'+esc(x.translation)+'</code></div>':"")+'</details>':"")+(x.pubmedUrl?'<div class="sub"><a href="'+esc(x.pubmedUrl)+'" target="_blank" rel="noopener">Same search on PubMed</a></div>':""),
         x.error?"-":num(x.expected),x.error?"-":num(x.withCitation!=null?x.withCitation:x.retrieved),x.error?"-":num(x.linked),x.error?"-":num(x.unavailable),x.error?"-":String(x.added),
-        check(x)+(x.alertExtra?(x.alertExtra.error?'<div class="sub" style="color:var(--amber)">Alert check: '+esc(x.alertExtra.error)+'</div>':x.alertExtra.found?'<div class="sub" style="color:var(--blue)">Like PubMed alerts: '+x.alertExtra.found+' more added to PubMed in these dates ('+x.alertExtra.added+' pulled now'+(x.alertExtra.already?", "+x.alertExtra.already+" already in the app":"")+(x.alertExtra.waiting?", "+x.alertExtra.waiting+" more not pulled yet: run the pull again":"")+(x.alertExtra.incomplete?", "+x.alertExtra.incomplete+" part(s) of the check could not be verified":"")+')</div>':'<div class="sub">Like PubMed alerts: nothing more</div>'):"")+(x.pmc?(x.pmc.error?'<div class="sub" style="color:var(--amber)">PubMed Central: '+esc(x.pmc.error)+'</div>':'<div class="sub">PubMed Central: '+x.pmc.found+' found, '+x.pmc.added+' new'+(x.pmc.checked!=null&&x.pmc.checked<x.pmc.found?' (only the first '+x.pmc.checked+' were checked; narrow the dates for the rest)':'')+'</div>'):"")+(x.mode==="precise"&&x.siteCount!=null&&x.siteCount>(x.retrieved||0)*1.15?'<div class="sub" style="color:var(--amber)">PubMed default finds '+x.siteCount+'.</div>':""),
+        check(x)+(x.alertExtra?(x.alertExtra.error?'<div class="sub" style="color:var(--amber)">Alert check: '+esc(x.alertExtra.error)+'</div>':x.alertExtra.found?'<div class="sub" style="color:var(--blue)">Like PubMed alerts: '+x.alertExtra.found+' more added to PubMed in these dates ('+x.alertExtra.added+' pulled now'+(x.alertExtra.already?", "+x.alertExtra.already+" already in the app":"")+(x.alertExtra.waiting?", "+x.alertExtra.waiting+" more not pulled yet: run the pull again":"")+(x.alertExtra.incomplete?", "+x.alertExtra.incomplete+" part(s) of the check could not be verified":"")+')</div>':'<div class="sub">Like PubMed alerts: nothing more</div>'):"")+(x.pmc?(x.pmc.error?'<div class="sub" style="color:var(--amber)">PubMed Central: '+esc(x.pmc.error)+'</div>':'<div class="sub">PubMed Central: '+x.pmc.found+' found, '+x.pmc.added+' new'+(x.pmc.checked!=null&&x.pmc.checked<x.pmc.found?' (only the first '+x.pmc.checked+' were checked; narrow the dates for the rest)':'')+(x.pmc.notImported?' ('+x.pmc.notImported+' more with a PMID were not imported; narrow the dates for the rest)':'')+'</div>'):"")+(x.mode==="precise"&&x.siteCount!=null&&x.siteCount>(x.retrieved||0)*1.15?'<div class="sub" style="color:var(--amber)">PubMed default finds '+x.siteCount+'.</div>':""),
         x.error?'<button type="button" class="btn outline sm" data-cpretry="'+i+'">Try again</button>':(!x.complete&&x.runId?'<button type="button" class="btn outline sm" data-runrepair="'+esc(x.runId)+'" data-row="'+i+'">Retry missing PMIDs</button>':"")];
       const p=prog[i];const st=!p?"Starting…":p.stage==="names"?"Preparing the search…":p.stage==="counting"?"Asking PubMed how many…":p.stage==="checking"?"Comparing every PMID with PubMed…":p.stage==="finishing"?"Storing…":p.stage==="resuming"?"Resuming after a restart…":p.stage==="waiting"?"Waiting…":"Pulling: "+p.articles+" stored"+(p.windows?" · "+p.windowsDone+" of "+p.windows+" search windows":"");
       return ['<b>'+esc(it.name)+'</b>',p&&p.expected!=null?String(p.expected):'',p&&p.articles?String(p.articles):'','','','','<span class="sub">'+esc(st)+'</span>',''];}),"");
@@ -18919,7 +18929,7 @@ function drugWeekHtml(){
 function dwGroups(r){const out=[];for(const x of r.rows){let g=out.find(y=>y.client===x.client);if(!g)out.push(g={client:x.client,rows:[],total:0});g.rows.push(x);g.total+=x.pulled||0;}return out;}
 function dwTable(r){
   if(!r.rows.length)return '<div class="empty">No drugs for this client.</div>';
-  return '<div class="sub" style="margin-bottom:6px">'+esc(r.from)+' to '+esc(r.to)+' · '+(r.by==="ird"?"by the day articles reached the app":"by "+esc(r.dateBasisLabel))+(r.asOf?" · as PubMed was on "+esc(r.asOf):"")+'</div>'+dwGroups(r).map(g=>'<h4 style="margin:12px 0 4px">'+esc(g.client)+' <span class="badge">'+g.total+'</span></h4>'+table(["Drug","Articles"],g.rows.map(x=>[esc(x.molecule),x.pulled==null?'<span class="sub" style="color:var(--red)">PubMed did not answer: '+esc(x.error||"")+'</span>':String(x.pulled)+(x.notPulled?' <span class="sub" style="color:var(--amber)">('+x.notPulled+' more in PubMed, not pulled yet)</span>':"")]),"")).join("");
+  return '<div class="sub" style="margin-bottom:6px">'+esc(r.from)+' to '+esc(r.to)+' · '+(r.by==="ird"?"by the day articles reached the app":"by "+esc(r.dateBasisLabel))+(r.asOf?" · as PubMed was on "+esc(r.asOf):"")+'</div>'+dwGroups(r).map(g=>'<h4 style="margin:12px 0 4px">'+esc(g.client)+' <span class="badge">'+g.total+'</span></h4>'+table(["Drug","Articles"],g.rows.map(x=>[esc(x.molecule),x.pulled==null?'<span class="sub" style="color:var(--red)">PubMed did not answer: '+esc(x.error||"")+'</span>':String(x.pulled)+(x.notPulled?' <span class="sub" style="color:var(--amber)">('+x.notPulled+' more in PubMed, not pulled yet)</span>':"")+(x.incomplete?'<div class="sub" style="color:var(--red)">'+esc(x.incomplete)+'</div>':"")]),"")).join("");
 }
 async function dwXlsx(btn){
   const r=dwState.out;if(!r)return message("Build the table first.",true);btn.disabled=true;
