@@ -4,7 +4,7 @@
 // It reads what the local safety engine (modules/safety-engine.js) already finds and adds the seriousness words. It is a sorting aid only:
 // it never rejects, decides or assigns, a Low article is still screened, study data are never called an identifiable patient, and no patient,
 // reporter, cause or validity is inferred beyond what the text says. The medical reviewer confirms every case.
-export const ICSR_FLAGS_VERSION = 1;
+export const ICSR_FLAGS_VERSION = 2;
 
 const SERIOUS = [
   ["death", "Death", /\b(?:died|dies|death|deaths|fatal(?:ity|ly)?|deceased|passed away|autopsy)\b/i],
@@ -17,6 +17,11 @@ const SPECIAL = { "Overdose":"overdose", "Medication error":"error", "Misuse or 
 const REACTION = new Set(["attributed", "probable", "possible", "associated", "temporal"]);
 const NEGATED = /\b(?:no|not|without|denied|denies|never|absence of|free of|negative for|nor)\b[^.;,]{0,40}$/i;
 const BACKGROUND = /^(?:background|introduction|aims?|objectives?|purpose|context|importance)\s*:/i;
+// A condition the patients already had when they were diagnosed or enrolled, before the drug, is not a reaction to it ("presented with severe
+// infection", "had active infection at diagnosis"), unless the same sentence ties it to the drug ("presented with liver failure after amoxicillin").
+const BASELINE = /\b(?:present(?:ed|ing) with|at (?:diagnosis|presentation|baseline|admission|enrol?ment|study entry|inclusion)|before (?:treatment|therapy|starting|the first dose)|prior to (?:treatment|therapy|starting)|pre-?existing|pre-?treatment|history of|underlying)\b/i;
+const TIED = /\b(?:after|following|since starting|induced|caused|due to|secondary to|attributed|related to|developed|on day|during (?:treatment|therapy))\b/i;
+const baseline = q => BASELINE.test(q || "") && !TIED.test(q || "");
 const clip = s => { const t = String(s || "").replace(/\s+/g, " ").trim(); return t.length > 300 ? t.slice(0, 297) + "…" : t; };
 
 function sentences(article) {
@@ -34,10 +39,12 @@ export function icsrFlags(reading, article = {}) {
   const people = r.patients?.people || [], single = (r.patients?.groups || []).filter(g => g.single);
   if (people.length) add("patient", "Identifiable patient", people.map(p => p.label).slice(0, 3).join(", "), people[0].quote, people[0].where);
   else if (single.length) add("study_patient", "Single patient inside a study", "", single[0].quote, single[0].where);
-  const pairs = (r.pairs || []).filter(p => here(p) && REACTION.has(p.attribution));
+  const pairs = (r.pairs || []).filter(p => here(p) && REACTION.has(p.attribution) && !baseline(p.quote));
   if (pairs.length) add("reaction", "Adverse reaction", pairs.slice(0, 3).map(p => p.drug + ": " + p.event).join("; "), pairs[0].quote, pairs[0].where);
-  const suspect = (r.pairs || []).find(p => p.asked && p.from === "this article") || (r.loe || []).find(p => p.asked);
-  if (suspect) add("suspect", "Suspect drug named", suspect.drug, suspect.quote, suspect.where);
+  const asked = (r.pairs || []).filter(p => p.asked && p.from === "this article"), suspect = asked.find(p => !baseline(p.quote)) || asked[0] || (r.loe || []).find(p => p.asked);
+  // The sentence quoted for the suspect drug is one that names it: a baseline sentence that does not is replaced by the first that does.
+  const named = suspect && suspect.drug && sentences(article).find(s => s.text.toLowerCase().includes(String(suspect.drug).toLowerCase()));
+  if (suspect) add("suspect", "Suspect drug named", suspect.drug, baseline(suspect.quote) && named ? named.text : suspect.quote, baseline(suspect.quote) && named ? named.where : suspect.where);
   const loe = (r.loe || []).find(here); if (loe) add("loe", "Lack of efficacy", loe.drug || "", loe.quote, loe.where);
   const off = (r.offLabel || []).find(here); if (off) add("off_label", "Off-label use", off.use || "", off.quote, off.where);
   for (const o of r.other || []) if (SPECIAL[o.label]) add(SPECIAL[o.label], o.label, "", o.quote, o.where);

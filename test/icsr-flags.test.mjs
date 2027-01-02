@@ -65,3 +65,13 @@ test("articles stored before the flags existed get them from the stored text, an
   const r = await withFetch(async () => new Response("{}", { status:404 }), () => off.call(MANAGER, "/api/safety-article", { id:"x1" })); assert.equal(r.status, 200); assert.equal(r.body.icsr, undefined, "switched off: not shown");
   assert.ok(worker);
 });
+
+test("a condition the patients already had at diagnosis is not a reaction; one the same sentence ties to the drug still is", () => {
+  const aml = { title:"Decitabine plus venetoclax as induction in pediatric AML: a single-center experience", abstract:"METHODS: We retrospectively evaluated 26 consecutive patients who presented with severe active infection and were considered unfit for intensive chemotherapy. Patients received decitabine 20 mg/m2/day for 10 days. RESULTS: All 26 patients had active infection at diagnosis; bacterial sepsis was present in 15.", pubTypes:["Journal Article"] };
+  const f = flagsOf(aml, ["decitabine"]);
+  assert.ok(!ids(f).includes("reaction"), "a presenting condition is not an adverse reaction");
+  const s = f.flags.find(x => x.id === "suspect"); if (s) assert.match(s.quote, /decitabine/i, "the suspect drug's sentence names the drug");
+  assert.notEqual(f.tier, "High");
+  const rep = { title:"Acute liver failure after amoxicillin", abstract:"A 54-year-old woman presented with acute liver failure after taking amoxicillin for 5 days.", pubTypes:["Case Reports"] };
+  assert.ok(ids(flagsOf(rep, ["amoxicillin"])).includes("reaction"), "presented with ... after the drug is still a reaction");
+});
