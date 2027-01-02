@@ -83,3 +83,24 @@ Run again: `node scripts/bench/swift-bench.mjs pull 10 swift 20000`.
 To go back, a manager switches it off in Settings: no data change is needed. To remove the code, revert the merge commit. The only new data is `reconTiers` and a `cancelled` note on runs, which older code ignores.
 
 Tests: `test/swift-engine.test.mjs`. `test/swift-off.mjs` runs any other test with the flag off.
+
+## Exact PMID sets on the check pages (2 January 2027, second part)
+The pulls already split a search by date and by PMID range until every part fits. Nine checking and comparing paths still took one ESearch answer with a fixed limit and counted or classified whatever came back. They now read the whole list through one helper, `completeSearch()` in `worker/modules/search-engine.js` (called as `pubmedAll()` in `worker/index.js`): one answer when it holds every PMID, otherwise split by PMID range, each part checked against its own count. If the list still cannot be read in full, the page says so.
+
+| Path | Before | Now |
+|---|---|---|
+| New-article check (`/api/alerts-preview`) | first 500 PMIDs; "not in the app" counted from those | whole list; a short list is marked in red |
+| Client report comparison (`/api/report-compare`) | first 10,000 PMIDs; articles past them called "not found by the app's search" | whole list; with a short list no article is classified |
+| Suggested search words (same page) | first 10,000 PMIDs of the drug | whole list, or no suggestion |
+| Drug table by PubMed date (`/api/drug-week-stats`) | first 10,000 PMIDs | whole list; a short list is marked in red |
+| Alert e-mail reconciliation (`reconcileWeekRows`) | first 10,000 PMIDs, "not in the app" from those | whole list; a short list is the first reason shown |
+| Query change comparison (`/api/query-change`) | windows over 9,999 shown as "truncated" | read by PMID range; "truncated" only if that fails |
+| Saved search before/after (`compareSavedSearch`) | refused above 500 per query | whole list |
+| Independent proof of a run (`reconcileRun`) | runs over 9,999 with uncovered windows: unverified | exact term read by PMID range; independent when every range matches |
+| PubMed Central (Deep) | first 400 records checked, first 400 new PMIDs imported | 400 at a time up to 2,000 (`PMC_CAP`); what is past the cap is shown |
+
+Left as they are, on purpose: the pull's own search (callers split it), the Safety Finder (it says "the newest N of M"), and a check of at most 25 named PMIDs. A test (`test/swift-complete-sets.test.mjs`) fails if a new fixed-limit search is added.
+
+**Measured (simulated PubMed, `node scripts/bench/complete-sets-bench.mjs`):** 800 records: 500 found before, 800 now, still 1 request. 12,000 records: 9,999 before, 12,000 now, 28 requests (about 9 s at 3 a second, 3 s with an NCBI key). 40,000 records: 9,999 before, 40,000 now, 45 requests. Not measured against real PubMed: this container cannot reach it.
+
+No data changes and no new setting: it applies with or without `swift_engine`. To go back, revert the merge commit.

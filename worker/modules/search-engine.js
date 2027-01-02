@@ -160,3 +160,28 @@ export async function uidPartition({ esearch, term, limit = ESEARCH_MAX, maxUid 
   }
   return { ids:[...ids], parts, unresolved, complete:unresolved.length === 0, expected:parts.reduce((n, p) => n + (p.expected || 0), 0), calls };
 }
+
+// Every PMID one fixed search term finds, with proof that the list is whole, or a plain statement that it is not. One answer when it fits;
+// a term with more records than one ESearch answer can carry is split by PMID range (uidPartition). A cut-off or short answer is never returned
+// as complete: the caller shows "incomplete" and the reason instead of counting or classifying a partial list.
+export async function completeSearch({ esearch, term, limit = ESEARCH_MAX, maxUid = 99999999, maxParts = 400 }) {
+  const valid = list => (Array.isArray(list) ? list : []).map(String).filter(id => /^[1-9]\d*$/.test(id));
+  const first = await esearch(term, { retmax:limit }), count = countOf(first), translation = String(first?.querytranslation || "");
+  let calls = 1;
+  if (count === null) return { ids:[...new Set(valid(first?.idlist))], count:null, complete:false, calls, parts:0, translation, reason:"PubMed gave no count" };
+  const exact = exactIds(first);
+  if (exact) return { ids:exact, count, complete:true, calls, parts:1, translation, reason:"" };
+  if (count <= limit) {
+    // A short, padded or duplicated answer: asked again, and kept only when it matches its own count.
+    let best = [...new Set(valid(first.idlist))];
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const r = await esearch(term, { retmax:Math.min(limit, count + 50) }); calls++;
+      const again = exactIds(r); if (again && countOf(r) <= limit) return { ids:again, count:countOf(r), complete:true, calls, parts:1, translation, reason:"" };
+      const got = [...new Set(valid(r?.idlist))]; if (got.length > best.length) best = got;
+    }
+    return { ids:best, count, complete:false, calls, parts:0, translation, reason:"PubMed returned " + best.length + " of " + count + " PMIDs" };
+  }
+  const part = await uidPartition({ esearch, term, limit, maxUid, maxParts }); calls += part.calls;
+  return { ids:part.ids, count:part.complete ? part.ids.length : count, complete:part.complete, calls, parts:part.parts.length, translation,
+    reason:part.complete ? "" : part.unresolved.length + " PMID range(s) could not be read in full" };
+}
