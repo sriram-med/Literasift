@@ -131,3 +131,10 @@ Setting: "ICSR priority flags" (`icsr_flags`, on). Module: `worker/modules/icsr-
 - **Cost:** about 0.8 ms an article on one core, no network and no AI service.
 
 To go back, switch the setting off (the badges, order and sentences disappear; the short stored form is ignored), or revert the merge commit. Tests: `test/icsr-flags.test.mjs`.
+
+### ICSR priority flags, version 2 (conditions at diagnosis)
+
+A condition the patients already had when they were diagnosed, presented or enrolled ("presented with severe infection", "had active
+infection at diagnosis") is no longer flagged as an adverse reaction, unless the same sentence ties it to the drug ("presented with liver
+failure after amoxicillin"). The suspect-drug flag now quotes a sentence that names the drug. The version moved from 1 to 2, so the
+evidence backfill recomputes the stored flags of every article, 500 per run. Rollback: revert the commit; the backfill then recomputes to version 1.
