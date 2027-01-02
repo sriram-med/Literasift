@@ -137,7 +137,7 @@ export function assignmentsClient() {
       '<div class="av-e"><span class="badge ' + TONE[bucket(a)] + '">' + esc(step) + '</span><span class="av-w">' + (who ? esc(who) : "Nobody yet") + '</span><span class="av-d">' + late + '</span><button type="button" class="btn sm" data-review="' + esc(a.id) + '">Review</button></div></article>'; }
 
   // Ticked articles can be handed to a person (managers). The ordinary route checks the roles and writes the history.
-  function bar() { const b = document.getElementById("avpick"); if (!b) return; const ids = [...av.picked].filter(id => (data.assignments || []).some(a => a.id === id)); av.picked = new Set(ids); const have = b.querySelector("select"), keep = have ? have.value : "";
+  function bar() { const b = document.getElementById("avpick"); if (!b) return; const ids = [...av.picked].filter(id => asgKnown(id)); av.picked = new Set(ids); const have = b.querySelector("select"), keep = have ? have.value : "";
     b.innerHTML = ids.length ? '<div class="av-act"><b>' + ids.length + ' ticked</b><label>Assign to <select id="avto"><option value="">Choose a person</option>' + (data.profiles || []).filter(p => p.active !== false).map(p => '<option value="' + esc(p.email) + '"' + (p.email === keep ? " selected" : "") + ">" + esc(p.name || p.email) + '</option>').join("") + '</select></label><button type="button" class="btn sm" data-avact="assign">Assign</button><button type="button" class="linkbtn" data-avact="untick">Untick all</button></div>' : ""; }
   function views() { try { return JSON.parse(localStorage.getItem(KEY) || "[]").slice(0, 12); } catch (e) { return []; } }
   const store = v => { try { localStorage.setItem(KEY, JSON.stringify(v)); } catch (e) { /* private mode */ } };
