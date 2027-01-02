@@ -63,10 +63,13 @@ export function rowMatches(a, art, f, ctx) {
     && (!q || (a.pmid + " " + ((art || {}).title || "") + " " + (a.molecules || []).join(" ")).toLowerCase().includes(q))
     && specialOk(a, f, ctx) && clinOk(art, f);
 }
-// The order of the list: likely case reports first, newest or oldest PMID, folder number (numbers: PMID to number), or score (the default).
+// The order of the list: likely case reports first, ICSR priority first (High, Medium, Low, from modules/icsr-flags.js), newest or oldest PMID,
+// folder number (numbers: PMID to number), or score (the default).
+export function icsrRank(art) { const t = art && art.icsr && art.icsr.t; return t === "High" ? 2 : t === "Medium" ? 1 : 0; }
 export function rowOrder(f, artOf, numbers) {
   const pm = a => Number(a.pmid) || 0, num = a => numbers ? numbers[a.pmid] || 0 : 0;
   const base = f.sort === "number" && numbers ? (x, y) => num(x) - num(y) : f.sort === "newest" ? (x, y) => pm(y) - pm(x) : f.sort === "oldest" ? (x, y) => pm(x) - pm(y) : (x, y) => (y.score || 0) - (x.score || 0) || pm(y) - pm(x);
+  if (f.sort === "icsr") return (x, y) => icsrRank(artOf(y)) - icsrRank(artOf(x)) || Number(isLikely(artOf(y))) - Number(isLikely(artOf(x))) || (y.score || 0) - (x.score || 0) || pm(y) - pm(x);
   return f.sort === "likely" ? (x, y) => Number(isLikely(artOf(y))) - Number(isLikely(artOf(x))) || (y.score || 0) - (x.score || 0) : base;
 }
 // 5.0 Phase 2d: what the list header shows for a whole tab (not one page): the counts on the quick chips and the summary, and the
@@ -161,5 +164,5 @@ export function v2Picture(mine, ctx, artOf) {
     client:group(a => [a.client || "none"]), country:group(a => [artCountry(artOf(a) || {}) || ""]) };
 }
 export const FILTER_KEYS = ["client", "status", "portfolio", "molecule", "mols", "assignee", "due", "mah", "mahU", "oa", "ft", "source", "country", "ime", "q", "special", "route", "tto", "combo", "label", "timing", "sort"];
-export const QUEUE_FILTER_SRC = "(()=>{" + [isOpenItem, isLateItem, isUnassignedItem, isDoneItem, dueOk, mahOk, specialOk, indStatusOf, clinOk, isLikely, oaGroup, ftGroup, sourceOf, artCountry, articleOk, molsOk, rowMatches, rowOrder, queueSummary, v2Step, v2DueOf, v2Bucket, v2Count, v2PlusDays, v2Matches, v2DueOrder, v2Picture].map(String).join("") +
-  "return {isOpenItem,isLateItem,isUnassignedItem,isDoneItem,dueOk,mahOk,specialOk,indStatusOf,clinOk,isLikely,oaGroup,ftGroup,sourceOf,artCountry,articleOk,molsOk,rowMatches,rowOrder,queueSummary,V2_STEPS:" + JSON.stringify(V2_STEPS) + ",v2Step,v2DueOf,v2Bucket,v2Count,v2PlusDays,v2Matches,v2DueOrder,v2Picture};})()";
+export const QUEUE_FILTER_SRC = "(()=>{" + [isOpenItem, isLateItem, isUnassignedItem, isDoneItem, dueOk, mahOk, specialOk, indStatusOf, clinOk, isLikely, icsrRank, oaGroup, ftGroup, sourceOf, artCountry, articleOk, molsOk, rowMatches, rowOrder, queueSummary, v2Step, v2DueOf, v2Bucket, v2Count, v2PlusDays, v2Matches, v2DueOrder, v2Picture].map(String).join("") +
+  "return {isOpenItem,isLateItem,isUnassignedItem,isDoneItem,dueOk,mahOk,specialOk,indStatusOf,clinOk,isLikely,icsrRank,oaGroup,ftGroup,sourceOf,artCountry,articleOk,molsOk,rowMatches,rowOrder,queueSummary,V2_STEPS:" + JSON.stringify(V2_STEPS) + ",v2Step,v2DueOf,v2Bucket,v2Count,v2PlusDays,v2Matches,v2DueOrder,v2Picture};})()";

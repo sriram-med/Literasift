@@ -119,3 +119,15 @@ Measured on the real server (`server/index.mjs`) with a slow fake PubMed (150 ms
 What changed: the host records when it started (`BOOT_AT`) and, 20 seconds after starting, asks the app to pick up pulls (`/api/scheduled` with `resume:true`). A pull whose last report is older than the server process is known to have been cut off, so it does not have to wait two minutes of silence first. A paused pull stays paused after a restart. Tests: `test/swift-restart.test.mjs`.
 
 Still as before: a search window that was mid-way when the server died keeps its claim for about 3 minutes, then the next scheduled run finishes it. Until then Background tasks lists it under windows still to finish. The resumed pull searches that molecule again in a new run, so no article is missing and none is assigned twice, but those few PubMed requests are made twice.
+
+## ICSR priority flags (2 January 2027)
+Setting: "ICSR priority flags" (`icsr_flags`, on). Module: `worker/modules/icsr-flags.js`. It reads what the local safety engine (Safety Finder) already finds in the title and abstract, adds the seriousness words, and gives each article a priority.
+
+- **Flags:** identifiable patient, one patient inside a study, adverse reaction, suspect drug named, lack of efficacy, off-label use, overdose, medication error, misuse or abuse, pregnancy or breastfeeding, drug interaction, product quality, death, life-threatening, hospitalisation, disability, congenital anomaly.
+- **Priority:** High when an identifiable patient comes with a reaction, lack of efficacy, a special situation or a serious outcome. Medium for one patient inside a study with a finding, a patient alone, or a serious finding in study data. Low otherwise, and always for animal or laboratory studies.
+- **Rules:** study data are never called an identifiable patient. A negated sentence ("No deaths occurred") and a background sentence are not counted. Nothing is rejected, decided or assigned, and a Low article is screened like any other. The medical reviewer confirms every case.
+- **Where it shows:** a red or amber "ICSR priority" badge on High and Medium cards, "ICSR priority first" in the list order (All Assignments and the article list, also on the server's paged list), and the sentence behind each flag in "What the text says" when the article is opened.
+- **When it is worked out:** when an article's events are detected at ingestion, and for articles stored earlier, 500 at a time in the evidence queue. Only the priority and the flag names are stored (about 70 bytes an article); the sentences are read again when the article is opened.
+- **Cost:** about 0.8 ms an article on one core, no network and no AI service.
+
+To go back, switch the setting off (the badges, order and sentences disappear; the short stored form is ignored), or revert the merge commit. Tests: `test/icsr-flags.test.mjs`.
