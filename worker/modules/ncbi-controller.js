@@ -38,24 +38,40 @@ export function backoffMs(attempt, { base = 700, cap = 60000, retryAfterMs = 0, 
 }
 
 export function createController({ now = () => Date.now(), sleep = ms => new Promise(r => setTimeout(r, ms)) } = {}) {
-  const st = { next:0, failures:0, openUntil:0, opened:0, sent:0, throttled:0, lastStatus:0, lastError:"", lastAt:0, waitMs:0, pauseUntil:0 };
+  const blank = () => ({ next:0, failures:0, openUntil:0, opened:0, sent:0, throttled:0, throttledAt:0, lastStatus:0, lastError:"", lastAt:0, waitMs:0, pauseUntil:0 });
+  const st = blank(), queue = [], times = []; let pumping = false, turn = 0;
   const threshold = env => Math.max(2, Number(env.NCBI_CIRCUIT_FAILURES || 6)), coolMs = env => Math.max(1000, Number(env.NCBI_CIRCUIT_MS || 60000));
+  const circuit = env => { if (env.NCBI_CIRCUIT !== "off" && st.openUntil > now()) return new NcbiError("NCBI circuit open after repeated failures; retrying after " + Math.ceil((st.openUntil - now()) / 1000) + " s", { retryable:true, circuit:true, retryAfterMs:st.openUntil - now() }); return null; };
+  // One request leaves at a time. Someone waiting at the screen goes before background work, but every fourth turn goes to whoever has waited longest,
+  // so background surveillance is slowed by people and never stopped by them.
+  const pump = async () => {
+    if (pumping) return; pumping = true;
+    while (queue.length) {
+      const due = Math.max(st.next, st.pauseUntil), wait = due - now();
+      if (wait > 0) { st.waitMs += wait; await sleep(wait); if (st.pauseUntil > due) continue; }
+      const front = ++turn % 4 ? queue.findIndex(x => !x.background) : 0, x = queue.splice(Math.max(0, front), 1)[0], broken = circuit(x.env);
+      if (broken) { x.fail(broken); continue; }
+      st.next = Math.max(now(), st.next) + minGapMs(x.env); st.sent++; x.go();
+    }
+    pumping = false;
+  };
   return {
-    stats:() => ({ ...st, open:st.openUntil > now() }),
-    reset() { Object.assign(st, { next:0, failures:0, openUntil:0, opened:0, sent:0, throttled:0, lastStatus:0, lastError:"", lastAt:0, waitMs:0, pauseUntil:0 }); },
-    // Waits for this caller's turn. A server-requested pause (Retry-After) holds every caller, not only the one that was told.
+    stats:() => ({ ...st, open:st.openUntil > now(), waiting:queue.length, times:times.slice() }),
+    reset() { Object.assign(st, blank()); times.length = 0; },
+    // Waits for this caller's turn. A server-requested pause (Retry-After) holds every caller, not only the one that was told, including those already waiting.
     async gate(env = {}) {
-      if (env.NCBI_CIRCUIT !== "off" && st.openUntil > now()) throw new NcbiError("NCBI circuit open after repeated failures; retrying after " + Math.ceil((st.openUntil - now()) / 1000) + " s", { retryable:true, circuit:true, retryAfterMs:st.openUntil - now() });
-      const at = Math.max(now(), st.next, st.pauseUntil); st.next = at + minGapMs(env);
-      const wait = at - now(); if (wait > 0) { st.waitMs += wait; await sleep(wait); }
-      st.sent++;
+      const broken = circuit(env); if (broken) throw broken;
+      await new Promise((go, fail) => { queue.push({ env, go, fail, background:env.NCBI_BACKGROUND === true }); pump(); });
     },
+    // How many requests may be under way together: the full number normally, one while PubMed has lately asked for less, half after a failure.
+    lanes(max) { return now() - st.throttledAt < 60000 && st.throttledAt ? 1 : st.failures ? Math.max(1, Math.floor(max / 2)) : max; },
     // Records the outcome of one call. Server trouble (429, 5xx, cut-off answers) counts toward the breaker; any success closes it.
-    record(env = {}, { ok, status = 0, retryAfterMs = 0, error = "" } = {}) {
+    record(env = {}, { ok, status = 0, retryAfterMs = 0, error = "", ms = 0 } = {}) {
       st.lastAt = now(); st.lastStatus = status;
+      if (ms > 0) { times.push(ms); if (times.length > 300) times.shift(); }
       if (ok) { st.failures = 0; return; }
       st.lastError = String(error || "HTTP " + status).slice(0, 200);
-      if (status === 429) st.throttled++;
+      if (status === 429) { st.throttled++; st.throttledAt = now(); }
       if (retryAfterMs > 0) st.pauseUntil = Math.max(st.pauseUntil, now() + retryAfterMs);
       if (status === 429 || status >= 500 || /incomplete|timed? ?out|aborted|fetch failed|network/i.test(st.lastError)) {
         st.failures++;

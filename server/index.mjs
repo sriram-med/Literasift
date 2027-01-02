@@ -626,16 +626,22 @@ const tick = () => {
   const mine = runningSince;
   runScheduled().catch(err => console.error("Scheduler:", err.message)).finally(() => { if (runningSince === mine) running = false; mirror(); });
 };
+let discovering = false;
 const probe = async () => {
-  if (running && Date.now() - runningSince < 2 * 3600000) return;
-  if (Date.now() - lastFull >= everyMs) return tick();
+  const busy = running && Date.now() - runningSince < 2 * 3600000;
+  if (!busy && Date.now() - lastFull >= everyMs) return tick();
   try {
     const r = await worker.fetch(new Request("http://localhost/api/scheduled", { method: "POST", headers: { Authorization: "Bearer " + runToken }, body: JSON.stringify({ probe: true }) }), env);
-    const d = await r.json(); if (r.ok && ((d.due || []).length || d.retry)) return tick();
-    // Continuous surveillance (feature flag): a short discovery pass on its own, without the full scheduled run.
-    if (r.ok && d.continuous > 0) {
-      const c = await worker.fetch(new Request("http://localhost/api/scheduled", { method: "POST", headers: { Authorization: "Bearer " + runToken }, body: JSON.stringify({ continuous: true }) }), env);
-      const cd = await c.json().catch(() => ({})); if (cd.continuous?.added || cd.continuous?.errors?.length) console.log(JSON.stringify({ time: new Date().toISOString(), continuous: { checked: cd.continuous.checked, added: cd.continuous.added, errors: cd.continuous.errors.length } }));
+    const d = await r.json(); if (!busy && r.ok && ((d.due || []).length || d.retry)) tick();
+    // Continuous surveillance (feature flag): a short discovery pass on its own, without the full scheduled run. With Swift Search & Pull it also runs while a
+    // scheduled pull is under way (both share one request limit), so a long pull cannot hold discovery up; without it, it waits for the pull as before.
+    if (running && !d.swift) return;
+    if (r.ok && d.continuous > 0 && !discovering) {
+      discovering = true;
+      try {
+        const c = await worker.fetch(new Request("http://localhost/api/scheduled", { method: "POST", headers: { Authorization: "Bearer " + runToken }, body: JSON.stringify({ continuous: true }) }), env);
+        const cd = await c.json().catch(() => ({})); if (cd.continuous?.added || cd.continuous?.errors?.length) console.log(JSON.stringify({ time: new Date().toISOString(), continuous: { checked: cd.continuous.checked, added: cd.continuous.added, errors: cd.continuous.errors.length } }));
+      } finally { discovering = false; }
     }
   } catch (err) { console.error("Scheduler check:", err.message); }
 };

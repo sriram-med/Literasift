@@ -58,13 +58,14 @@ export function exactIds(r) {
 // Adaptive partitioned discovery for one query, one date field and one date range.
 // esearch(term, { retmax }) must return PubMed's esearchresult. Returns every PMID found, one record per executed part, and the parts that could not be
 // verified (never dropped silently). Options: limit (records per part), maxUid (top of the PMID range used for single-day splitting), maxParts.
-export async function discover({ esearch, query, field, from, to, limit = ESEARCH_MAX, maxUid = 99999999, maxParts = 4000, onPart = null, termFor = null }) {
+export async function discover({ esearch, query, field, from, to, limit = ESEARCH_MAX, maxUid = 99999999, maxParts = 4000, onPart = null, termFor = null, oneCall = false }) {
   const ids = new Set(), parts = [], unresolved = []; let calls = 0;
   const stack = [{ from, to, uid:null }];
   while (stack.length) {
     if (parts.length + unresolved.length >= maxParts) { for (const p of stack.splice(0)) unresolved.push({ ...p, field, reason:"Too many parts in one discovery; resume from here" }); break; }
     const p = stack.shift(), term = termFor ? termFor(p.from, p.to, p.uid) : windowTerm(query, { field, from:p.from, to:p.to, uid:p.uid });
-    const pre = await esearch(term, { retmax:0 }); calls++;
+    // oneCall: the count and the identifiers are asked for together, and the count in the same answer is what they are checked against.
+    const pre = await esearch(term, { retmax:oneCall ? limit : 0 }); calls++;
     const expected = countOf(pre);
     if (expected === null) { unresolved.push({ ...p, field, term, reason:"PubMed gave no count" }); continue; }
     const info = { translation:String(pre.querytranslation || ""), warnings:pre.warninglist || null, errors:pre.errorlist || null };
@@ -75,8 +76,8 @@ export async function discover({ esearch, query, field, from, to, limit = ESEARC
       if (hi > lo) { const m = Math.floor((lo + hi) / 2); stack.unshift({ from:p.from, to:p.to, uid:[lo, m] }, { from:p.from, to:p.to, uid:[m + 1, hi] }); continue; }
       unresolved.push({ ...p, field, term, expected, reason:"One PMID range still exceeds the ESearch limit" }); continue;
     }
-    let got = [], verified = expected === 0;
-    if (expected > 0) {
+    let got = oneCall && expected > 0 ? exactIds(pre) || [] : [], verified = expected === 0 || got.length > 0;
+    if (!verified) {
       // Retrieve, then ask for the count again: a count that moved during retrieval (records added meanwhile) means the part is searched once more.
       for (let attempt = 0; attempt < 3 && !verified; attempt++) {
         const r = await esearch(term, { retmax:Math.min(limit, expected + 50) }); calls++;

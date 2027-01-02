@@ -7,6 +7,7 @@ import { uidPartition, discover, discoverStrategy, setDiff, lastCompleteSourceDa
 import { inspectTranslation, branchDiagnostics, regressionCheck, validateQuery } from "./modules/query-compiler.js";
 import { OVERLAP_DEFAULTS, overlapDays, manifestOf, gzipJson, heatmap, gapIntervals, freshness, portfolioCoverage, classifyExternal, reconcileSummary, parseExternalList, dailyReport, DISCREPANCY, SPEC_CLASS } from "./modules/surveillance.js";
 import { controller as ncbiController, buildRequest as buildNcbiRequest, parseRetryAfter, NcbiError, backoffMs as ncbiBackoff } from "./modules/ncbi-controller.js";
+import * as SW from "./modules/swift-engine.js";
 import { labelIndicationCheck, indicationsIn, bestStatus, IND_STATUS } from "./modules/indication.js";
 import { citationRow, citationSearchFields, citationMatches, citationFacets, citationTable, CITATION_PREFIXES } from "./modules/citation-fields.js";
 import { QUEUE_FILTER_SRC, rowMatches as qfRowMatches, rowOrder as qfRowOrder, queueFacets as qfFacets, queueSummary as qfSummary, V2_STEPS as QF_V2_STEPS, v2Step as qfV2Step, v2Count as qfV2Count, v2Matches as qfV2Matches, v2DueOrder as qfV2DueOrder, v2Picture as qfV2Picture, FILTER_KEYS as QF_KEYS, molsOk as qfMolsOk } from "./modules/queue-filter.js";
@@ -151,6 +152,41 @@ function write(env, mutate) {
   writeQueues.set(env.BUCKET, run.catch(() => {}));
   return run;
 }
+// Swift: saves that are waiting for the one under way are made together, in the order they were asked for. Each save rewrites the whole state, so ten
+// molecules finishing together cost one rewrite and not ten. If one change fails, all of them are applied again one by one, so it cannot take the others down.
+const sharedWrites = new WeakMap();
+function writeShared(env, mutate) {
+  const q = sharedWrites.get(env.BUCKET) || { waiting:[], busy:false }; sharedWrites.set(env.BUCKET, q);
+  return new Promise((ok, fail) => { q.waiting.push({ env, mutate, ok, fail }); if (!q.busy) { q.busy = true; flushShared(q); } });
+}
+async function flushShared(q) {
+  await null;
+  while (q.waiting.length) {
+    // Waiting about as long as the last save took lets the other lanes join this one, so the processor is never busy with saving alone.
+    if (q.took) await sleep(Math.min(600, q.took));
+    const batch = q.waiting.splice(0, 60), began = Date.now(), timed = () => { q.took = batch[0].env.SWIFT_LINGER === "0" ? 0 : Date.now() - began; };
+    try { const out = await write(batch[0].env, data => batch.map(x => x.mutate(data))); timed(); batch.forEach((x, i) => x.ok(out[i])); }
+    catch (error) { if (batch.length === 1) batch[0].fail(error); else for (const x of batch) await write(x.env, x.mutate).then(x.ok, x.fail); }
+  }
+  q.busy = false;
+}
+const save = (env, mutate) => env.SWIFT ? writeShared(env, mutate) : write(env, mutate);
+// Swift: a parsed copy of the state for reading only, kept while nobody has saved since. Never change what it returns; changes go through save().
+const readCopies = new WeakMap();
+async function readState(env) {
+  if (!env.SWIFT) return (await load(env)).state;
+  const held = readCopies.get(env.BUCKET), tag = held && textCacheOn(env) ? (await env.BUCKET.head(KEY).catch(() => null))?.etag : "";
+  const kept = tag && held.etag === tag ? held.ref.deref() : null; if (kept) return kept;
+  const got = await load(env); if (got.object?.etag) readCopies.set(env.BUCKET, { etag:got.object.etag, ref:new WeakRef(got.state) });
+  return got.state;
+}
+// Identical searches and identical downloads are shared across molecules and clients for a few minutes (see modules/swift-engine.js).
+const shares = new WeakMap();
+const shareOf = env => { let x = shares.get(env.BUCKET); if (!x) shares.set(env.BUCKET, x = { searches:SW.createShare(), citations:SW.createCitationPool(), reused:0 }); return x; };
+const esearchIds = (env, term, { fresh = false, tries } = {}) => {
+  const ask = () => withRetry(env, () => pubmed(env, "esearch", { term, retmode:"json", retmax:"9999" }), tries ? { tries } : {}).then(x => x.esearchresult);
+  return env.SWIFT ? shareOf(env).searches.get(term, ask, { fresh:fresh || env.SWIFT_FRESH === true, since:env.SWIFT_SINCE || 0 }) : ask();
+};
 async function writeOnce(env, mutate) {
   // Many writers can race on one object (scheduler ticks, imports, reviewers). Each retry re-reads and re-applies the change; a short random pause keeps one writer from losing every round.
   for (let attempt = 0; attempt < 14; attempt++) {
@@ -158,12 +194,15 @@ async function writeOnce(env, mutate) {
     // 3.0: the workflow state of every review item and case before the change, so the change can be recorded as lifecycle events.
     const track = flagOn(state, "lifecycle_events"), before = track ? lifecycleSnapshot(state) : null;
     const value = mutate(state);
-    const text = JSON.stringify(state);
+    // The document is built part by part, so the store can keep its version history without reading the whole text apart again. Same bytes as before.
+    const parts = Object.keys(state).map(k => [k, JSON.stringify(state[k])]).filter(x => x[1] !== undefined), text = "{" + parts.map(([k, t]) => JSON.stringify(k) + ":" + t).join(",") + "}";
     const saved = await env.BUCKET.put(KEY, text, {
+      parts,
       onlyIf: object ? { etagMatches: object.etag } : { etagDoesNotMatch: "*" }
     });
     if (saved) {
       if (saved.etag && textCacheOn(env)) stateTexts.set(env.BUCKET, { etag:saved.etag, text });
+      if (saved.etag && env.SWIFT) readCopies.set(env.BUCKET, { etag:saved.etag, ref:new WeakRef(state) });   // the next reader needs no parse; the next writer still parses its own copy
       if (track) { try { const events = diffLifecycle(before, state); if (events.length) { const flushed = queueLifecycleEvents(env.BUCKET, events); if (env.LIFECYCLE_SYNC) await flushed; } } catch { /* recording never blocks the write */ } }
       return value;
     }
@@ -182,16 +221,17 @@ const ncbiParams = env => {
   return params;
 };
 const withSettings = (base, state) => Object.assign(Object.create(base), {
+  SWIFT:base.SWIFT ?? flagOn(state, "swift_engine"),
   UNPAYWALL_EMAIL:base.UNPAYWALL_EMAIL || state.settings?.unpaywallEmail || "", ALLOW_RESTRICTED:state.settings?.storeRestricted !== false,
   NCBI_EMAIL:base.NCBI_EMAIL || state.settings?.ncbiEmail || "", NCBI_API_KEY:base.NCBI_API_KEY || state.settings?.ncbiApiKey || "",
   CORE_API_KEY:base.CORE_API_KEY || state.settings?.coreApiKey || "", SPRINGER_API_KEY:base.SPRINGER_API_KEY || state.settings?.springerApiKey || "", WILEY_TDM_TOKEN:base.WILEY_TDM_TOKEN || state.settings?.wileyTdmToken || "",
   ELSEVIER_API_KEY:base.ELSEVIER_API_KEY || state.settings?.elsevierApiKey || "", ELSEVIER_INSTTOKEN:base.ELSEVIER_INSTTOKEN || state.settings?.elsevierInsttoken || "" });
 async function pubmedText(env, operation, params, timeout = 20000) {
   await ncbiThrottle(env);
-  const query = { db:"pubmed", ...ncbiParams(env), ...params };
+  const sentAt = Date.now(), query = { db:"pubmed", ...ncbiParams(env), ...params };
   if (env.PUBMED_TRANSPORT) {
     // The server's Bio.Entrez bridge: its answers and HTTP failures feed the same controller, so pauses and the circuit breaker also hold there.
-    try { const text = await env.PUBMED_TRANSPORT(operation, query, timeout); ncbiController.record(env, { ok:true, status:200 }); return text; }
+    try { const text = await env.PUBMED_TRANSPORT(operation, query, timeout); ncbiController.record(env, { ok:true, status:200, ms:Date.now() - sentAt }); return text; }
     catch (error) { const status = Number(/HTTP (\d{3})/.exec(String(error.message))?.[1]) || 0; ncbiController.record(env, { ok:false, status, error:error.message });
       if (status) throw new NcbiError("PubMed returned HTTP " + status, { status, retryable:status === 429 || status >= 500 }); throw error; }
   }
@@ -206,7 +246,7 @@ async function pubmedText(env, operation, params, timeout = 20000) {
     throw new NcbiError("PubMed returned HTTP " + response.status, { status:response.status, retryAfterMs, retryable:response.status === 429 || response.status >= 500 });
   }
   const text = await response.text();
-  ncbiController.record(env, { ok:true, status:response.status });
+  ncbiController.record(env, { ok:true, status:response.status, ms:Date.now() - sentAt });
   return text;
 }
 async function pubmed(env, operation, params) {
@@ -586,10 +626,12 @@ function moleculesFor(state, portfolio, article) {
   }
   return out;
 }
+// The review item of each PMID in one client, found at once instead of by reading the whole list for every PMID. The first item wins, as before.
+function assignmentIndex(data, portfolio) { const m = new Map(); for (const a of data.assignments || []) if (a.portfolio === portfolio && !m.has(a.pmid)) m.set(a.pmid, a); return m; }
 async function importPmidList(env, list, portfolio, molecule, windowTo = "", clientId = "") {
   env = withSettings(env, (await load(env)).state);
   // An article the app already holds is never fetched, rewritten or re-dated: it is only linked to this client (and molecule) when it is not yet. Only the PMIDs the app has never seen are new.
-  const have = new Set(Object.keys((await load(env)).state.articles)), seen = new Set(), unique = [];
+  const have = new Set(Object.keys((await readState(env)).articles)), seen = new Set(), unique = [];
   for (const x of list) { const id = String(x.pmid); if (!seen.has(id)) { seen.add(id); unique.push({ ...x, pmid:id }); } }
   const heldIds = unique.filter(x => have.has(x.pmid)).map(x => x.pmid), fresh = unique.filter(x => !have.has(x.pmid));
   // The same retrieval as a scheduled pull: summaries in batches of 100, a record the summary leaves without a title is read from its full record,
@@ -599,21 +641,21 @@ async function importPmidList(env, list, portfolio, molecule, windowTo = "", cli
   const articles = {}, missing = [...fetched.missing], unavailable = [...fetched.unavailable];
   for (const [id, art] of Object.entries(fetched.articles)) articles[id] = { ...art, ...(names.get(id) ? { batchName:names.get(id) } : {}), ...(stored[id] ? { evidence:{ efetch:stored[id] } } : {}) };
   const today = day(), newIds = Object.keys(articles), ids = [...heldIds, ...newIds], moved = [];
-  const run = await write(env, state => {
+  const run = await save(env, state => {
     moved.length = 0;
     for (const [id, article] of Object.entries(articles)) if (!state.articles[id]) state.articles[id] = { ...article, pullQuery:"PMID list (" + list.length + ")", pullRange:today, pullAt:new Date().toISOString() };
-    const placedIds = [], place = allocator(state);
+    const placedIds = [], place = allocator(state), known = assignmentIndex(state, portfolio);
     for (const id of ids) {
       if (!state.articles[id]) continue;
-      const existing = state.assignments.find(a => a.pmid === id && a.portfolio === portfolio);
+      const existing = known.get(id);
       if (existing) { if (molecule && !(existing.molecules || []).includes(molecule)) (existing.molecules ||= []).push(molecule); if (!molecule && !(existing.molecules || []).length) existing.molecules = moleculesFor(state, portfolio, state.articles[id]); if (clientId && !existing.client) existing.client = clientId; continue; }
       // An article that sits under "No client" and has not been worked on is moved to the client instead of being added a second time.
       const orphan = portfolio !== NO_CLIENT && state.assignments.find(a => a.pmid === id && a.portfolio === NO_CLIENT && !a.disposition && !a.qc);
-      if (orphan) { orphan.portfolio = portfolio; if (clientId) orphan.client = clientId; if (molecule && !(orphan.molecules || []).includes(molecule)) (orphan.molecules ||= []).push(molecule); if (!molecule && !(orphan.molecules || []).length) orphan.molecules = moleculesFor(state, portfolio, state.articles[id]); moved.push(id); placedIds.push(id); continue; }
+      if (orphan) { orphan.portfolio = portfolio; if (clientId) orphan.client = clientId; if (molecule && !(orphan.molecules || []).includes(molecule)) (orphan.molecules ||= []).push(molecule); if (!molecule && !(orphan.molecules || []).length) orphan.molecules = moleculesFor(state, portfolio, state.articles[id]); known.set(id, orphan); moved.push(id); placedIds.push(id); continue; }
       const item = { id:crypto.randomUUID(), pmid:id, portfolio, ...(clientId ? { client:clientId } : {}), molecules:molecule ? [molecule] : moleculesFor(state, portfolio, state.articles[id]), reviewer:"", status:"Pending" };
       const rIrd = receiptIrd(state, portfolio, molecule || "", windowTo); if (rIrd) item.ird = rIrd;
       place(item);
-      state.assignments.push(item); placedIds.push(id);
+      state.assignments.push(item); known.set(id, item); placedIds.push(id);
     }
     // The batch lists only what is new to this client: an article it already held keeps its place in its folder instead of appearing again under today's range.
     const made = { id:crypto.randomUUID(), source:"PubMed", portfolio, molecule, from:today, to:today, count:placedIds.length, ids:placedIds, requested:list.length, newCount:newIds.length, heldCount:heldIds.length, time:new Date().toISOString(), mode:"pmids", query:"PMID list (" + list.length + " requested)", status:"Imported" };
@@ -779,33 +821,69 @@ function runLedger(run) {
     missingFromSearch:short, duplicatesReturned:ws.reduce((n, w) => n + (w.duplicates || 0), 0), queryVersions:uniq(ws.map(w => w.queryVersion).filter(v => v != null)), dateBasis:run.dateField || "",
     from:run.from || "", to:run.to || "", durationMs:done && started ? Math.max(0, Date.parse(done) - Date.parse(started)) : null, windows:ws.length, windowsOpen:(run.gaps || []).length };
 }
-async function fetchCitations(env, ids) {
-  const articles = {}, missing = [], xml = {}, unavailable = [];
-  // 100 per request: small answers are less likely to be cut off by a busy PubMed.
-  for (let offset = 0; offset < ids.length; offset += 100) {
-    const chunk = ids.slice(offset, offset + 100);
-    const { result: summary } = await withRetry(env, () => pubmed(env, "esummary", { id:chunk.join(","), retmode:"json" }));
-    const found = [];
-    for (const id of chunk) {
-      const citation = summary?.[id];
-      if (citation?.error) { unavailable.push(id); continue; }   // withdrawn, merged or not yet released: PubMed lists the PMID but has no record for it
-      const title = citation?.title || citation?.booktitle || citation?.vernaculartitle || citation?.sorttitle;
-      if (!title) { missing.push(id); continue; }
-      if (!citation.title) citation.title = title;
-      found.push(id);
-      articles[id] = { id, source:"PubMed", title:citation.title, journal:citation.fulljournalname, date:citation.pubdate, doi:citation.articleids?.find(a => a.idtype === "doi")?.value || "", pmcid:citation.articleids?.find(a => a.idtype === "pmc")?.value || "",
-        pubmedRetracted:(citation.pubtype || []).includes("Retracted Publication"), url:"https://pubmed.ncbi.nlm.nih.gov/" + id + "/", ...esummaryDates(citation) };
-    }
-    const raw = {};
-    const details0 = found.length ? await withRetry(env, () => fetchPubmedDetails(env, found, raw)).catch(error => ({ __error:error.message })) : {};
-    // A batch answer is checked against the PMIDs asked for: any record it left out is asked for again on its own (up to 25 per batch).
-    const details = details0.__error ? details0 : { ...details0 };
-    if (!details.__error) for (const id of found.filter(x => !raw[x]).slice(0, 25)) { try { Object.assign(details, await withRetry(env, () => fetchPubmedDetails(env, [id], raw), { tries:3 })); } catch { /* stays pending; the citation itself is stored */ } }
-    for (const id of found) {
-      if (details[id]) Object.assign(articles[id], details[id], { abstractSource:details[id].abstract ? "PubMed" : "", abstractCheckedAt:new Date().toISOString() });
-      if (raw[id]) xml[id] = raw[id]; else articles[id].citationXmlStatus = details.__error ? "Failed: " + details.__error.slice(0, 120) : "Missing from the EFetch response";
-    }
+// The citations of up to a few hundred PMIDs: PubMed's summary of each and its full record, whose original XML is kept as evidence.
+async function citationChunk(env, chunk, { articles, missing, xml, unavailable }) {
+  // Swift asks for the summaries and the full records side by side; otherwise one after the other, as before.
+  const raw = {}, detailsOf = list => withRetry(env, () => fetchPubmedDetails(env, list, raw), env.SWIFT ? { tries:chunk.length > 50 ? 3 : 7 } : {}).catch(error => ({ __error:error.message }));
+  const ahead = env.SWIFT ? detailsOf(chunk) : null;
+  const { result: summary } = await withRetry(env, () => pubmed(env, "esummary", { id:chunk.join(","), retmode:"json" }));
+  const found = [];
+  for (const id of chunk) {
+    const citation = summary?.[id];
+    if (citation?.error) { unavailable.push(id); continue; }   // withdrawn, merged or not yet released: PubMed lists the PMID but has no record for it
+    const title = citation?.title || citation?.booktitle || citation?.vernaculartitle || citation?.sorttitle;
+    if (!title) { missing.push(id); continue; }
+    if (!citation.title) citation.title = title;
+    found.push(id);
+    articles[id] = { id, source:"PubMed", title:citation.title, journal:citation.fulljournalname, date:citation.pubdate, doi:citation.articleids?.find(a => a.idtype === "doi")?.value || "", pmcid:citation.articleids?.find(a => a.idtype === "pmc")?.value || "",
+      pubmedRetracted:(citation.pubtype || []).includes("Retracted Publication"), url:"https://pubmed.ncbi.nlm.nih.gov/" + id + "/", ...esummaryDates(citation) };
   }
+  let details0 = ahead ? await ahead : found.length ? await detailsOf(found) : {};
+  // Swift: a large answer that keeps arriving cut off is asked for again in quarters, and the records a whole answer left out together in one request.
+  if (env.SWIFT && found.length) {
+    const again = details0.__error ? SW.chunksOf(found, Math.max(1, Math.ceil(found.length / 4))) : found.some(id => !raw[id]) ? [found.filter(id => !raw[id])] : [];
+    for (const part of again) { const got = await detailsOf(part); if (!got.__error) details0 = { ...(details0.__error ? {} : details0), ...got }; }
+  }
+  // A batch answer is checked against the PMIDs asked for: any record it left out is asked for again on its own (up to 25 per batch).
+  const details = details0.__error ? details0 : { ...details0 };
+  if (!details.__error) for (const id of found.filter(x => !raw[x]).slice(0, 25)) { try { Object.assign(details, await withRetry(env, () => fetchPubmedDetails(env, [id], raw), { tries:3 })); } catch { /* stays pending; the citation itself is stored */ } }
+  for (const id of found) {
+    if (details[id]) Object.assign(articles[id], details[id], { abstractSource:details[id].abstract ? "PubMed" : "", abstractCheckedAt:new Date().toISOString() });
+    if (raw[id]) xml[id] = raw[id]; else articles[id].citationXmlStatus = details.__error ? "Failed: " + details.__error.slice(0, 120) : "Missing from the EFetch response";
+  }
+}
+async function fetchCitations(env, ids, onPart = null) {
+  if (env.SWIFT) return fetchCitationsSwift(env, ids, onPart);
+  const out = { articles:{}, missing:[], xml:{}, unavailable:[] };
+  // 100 per request: small answers are less likely to be cut off by a busy PubMed.
+  for (const chunk of SW.chunksOf(ids, 100)) await citationChunk(env, chunk, out);
+  await readFromRecords(env, out);
+  return out;
+}
+// Swift: several parts under way together within the one shared request limit, each handed over (onPart) as soon as it is complete, and a PMID another
+// molecule is fetching at this moment is not fetched twice. A failed part does not lose the others; its PMIDs are reported as missing and tried again.
+async function fetchCitationsSwift(env, ids, onPart) {
+  const citationPool = shareOf(env).citations, all = { articles:{}, missing:[], xml:{}, unavailable:[] }, claimed = env.SWIFT_FRESH === true ? { shared:[], mine:ids } : citationPool.claim(ids);
+  const keep = async part => { Object.assign(all.articles, part.articles); Object.assign(all.xml, part.xml); all.missing.push(...part.missing); all.unavailable.push(...part.unavailable); if (onPart) await onPart(part); };
+  // The first part is small, so the first articles appear quickly.
+  const size = Math.max(20, Math.min(200, Number(env.CITATION_BATCH || 200))), first = claimed.mine.length > 50 ? 50 : 0;
+  const chunks = [...(first ? [claimed.mine.slice(0, first)] : []), ...SW.chunksOf(claimed.mine.slice(first), size)];
+  const done = await SW.runLanes(chunks, ncbiController.lanes(Math.max(1, Math.min(6, Number(env.CITATION_LANES || 4)))), async chunk => {
+    const part = { articles:{}, missing:[], xml:{}, unavailable:[] };
+    try { await citationChunk(env, chunk, part); await readFromRecords(env, part); }
+    finally { for (const id of chunk) citationPool.settle(id, part.articles[id] && part.xml[id] ? { article:part.articles[id], xml:part.xml[id] } : null); }
+    await keep(part);
+  });
+  // PMIDs another pull was fetching: its copy is used, and one it could not get is asked for here.
+  const part = { articles:{}, missing:[], xml:{}, unavailable:[] }, left = [];
+  for (const x of claimed.shared) { const got = await x.promise; if (got) { part.articles[x.id] = structuredClone(got.article); part.xml[x.id] = got.xml; } else left.push(x.id); }
+  for (const chunk of SW.chunksOf(left, 100)) await citationChunk(env, chunk, part);
+  if (left.length) await readFromRecords(env, part);
+  if (claimed.shared.length) await keep(part);
+  const failed = done.find(x => !x.ok); if (failed) throw failed.error;
+  return all;
+}
+async function readFromRecords(env, { articles, missing, xml }) {
   // A PMID the summary service does not describe (it answers without a title, or leaves it out) is read from the full record instead: its title, journal and date come from the
   // EFetch XML, which is stored as evidence as usual. A PMID with no record anywhere stays missing and visible as a gap.
   for (let off = 0; off < missing.length;) {
@@ -822,7 +900,6 @@ async function fetchCitations(env, ids) {
     for (const id of group.filter(id => articles[id])) missing.splice(missing.indexOf(id), 1);
     off += group.filter(id => !articles[id]).length; // a PMID with no record anywhere stays missing, so the gap stays visible
   }
-  return { articles, missing, xml, unavailable };
 }
 // One-off, idempotent: gives legacy citation XML a hash and a proper evidence record without moving the file.
 async function adoptLegacyEvidence(env) {
@@ -835,25 +912,26 @@ async function adoptLegacyEvidence(env) {
 }
 const sha256Hex = async data => [...new Uint8Array(await crypto.subtle.digest("SHA-256", typeof data === "string" ? new TextEncoder().encode(data) : data))].map(b => b.toString(16).padStart(2, "0")).join("");
 async function storeEfetch(env, xmlById) {
-  const evidence = {};
-  for (const [id, xml] of Object.entries(xmlById)) {
+  const evidence = {}, one = async ([id, xml]) => {
     const key = "evidence/" + id + "/efetch.xml", hash = await sha256Hex(xml);
     await env.BUCKET.put(key, xml, { httpMetadata:{ contentType:"application/xml" } });
     evidence[id] = { key, sha256:hash, bytes:xml.length, source:"NCBI EFetch (PubMed)", license:"NLM data; abstracts remain the property of their publishers", retrievedAt:new Date().toISOString(), parser:"efetch-parser/1" };
-  }
+  };
+  for (const part of SW.chunksOf(Object.entries(xmlById), env.SWIFT ? 8 : 1)) await Promise.all(part.map(one));
   return evidence;
 }
 async function processWindow(env, runId, index) {
-  const { state } = await load(env), run = state.runs.find(r => r.id === runId), win = run?.windows?.[index];
+  const state = await readState(env), run = state.runs.find(r => r.id === runId), win = run?.windows?.[index];
   if (!win) return null;
   // Several windows run at once and one of them may be split in two, so a window is found by its dates, never by its position.
   const at = r => r.windows.findIndex(x => x.from === win.from && x.to === win.to), winOf = r => r.windows[at(r)];
   const claim = crypto.randomUUID();
-  const mark = patch => write(env, data => { const r = data.runs.find(x => x.id === runId), w = r && winOf(r); if (!w || w.claim !== claim) return; Object.assign(w,patch,{ claim:undefined }); summarizeRun(r); });
+  let foundIds = null;   // kept with a failure, so PMIDs already found are never lost when their download fails
+  const mark = patch => save(env, data => { const r = data.runs.find(x => x.id === runId), w = r && winOf(r); if (!w || w.claim !== claim) return; Object.assign(w,patch,{ claim:undefined }); summarizeRun(r); });
   try {
     // Claim the window atomically; an overlapping worker skips a window that another one is processing.
     const now = new Date().toISOString();
-    const claimed = await write(env,data => {
+    const claimed = await save(env,data => {
       const r = data.runs.find(x => x.id === runId), w = r && winOf(r);
       if (!w || ["reconciled","zero_results"].includes(w.state) || (w.state === "running" && w.claimUntil > now)) return false;
       Object.assign(w,{ state:"running", claim, claimUntil:new Date(Date.now()+180000).toISOString(), attempts:(w.attempts || 0)+1, lastAttemptAt:now, error:"" });
@@ -861,14 +939,15 @@ async function processWindow(env, runId, index) {
       return true;
     });
     if (!claimed) return { busy:true };
-    const { esearchresult: result } = await withRetry(env, () => pubmed(env, "esearch", { term:win.term, retmode:"json", retmax:"9999" }));
+    const result = await esearchIds(env, win.term);
     if (!Array.isArray(result?.idlist) || pubmedCount(result) === null) throw new Error("PubMed search answer incomplete.");
     // PubMed's own reading of the query. A field tag it does not know, or a field it could not find, means part of a validated search was dropped
     // silently: the window is kept as a visible query defect, not counted as reconciled and not retried until the search is corrected.
     const insp = inspectTranslation(win.query || "", result, { mode:"pubmed" }), errs = result.errorlist || {}, warns = result.warninglist || {};
     const dropped = (errs.phrasesnotfound || []).length + (warns.quotedphrasesnotfound || []).length;
     const defect = insp.issues.filter(i => i.kind === "field not found" || (i.kind === "invalid field tag" && dropped > 0)).map(i => i.kind + ": " + i.detail);
-    await write(env, data => { const r = data.runs.find(x => x.id === runId), w = r && winOf(r); if (w) { w.translation = String(result.querytranslation || ""); w.warnings = warnList(result); w.queryIssues = insp.issues.filter(i => i.severity !== "info").slice(0, 20); } });
+    const noteSearch = w => { w.translation = String(result.querytranslation || ""); w.warnings = warnList(result); w.queryIssues = insp.issues.filter(i => i.severity !== "info").slice(0, 20); };
+    if (!env.SWIFT) await write(env, data => { const r = data.runs.find(x => x.id === runId), w = r && winOf(r); if (w) noteSearch(w); });
     let expected = pubmedCount(result), ids = uniq(result.idlist.map(String)).filter(id => /^\d+$/.test(id)), partitions = 0;
     // Duplicate PMIDs in PubMed's own answer are counted, not silently dropped (spec 13: duplicate PMIDs are part of the run ledger).
     let duplicates = Math.max(0, result.idlist.length - uniq(result.idlist.map(String)).length);
@@ -878,8 +957,8 @@ async function processWindow(env, runId, index) {
     if ((expected > ids.length || ids.length > fetchMax) && win.from < win.to) {
       // More records than one search can return: split the window in two. Both halves keep the same query version.
       const middle = addDays(win.from, Math.floor((Date.parse(win.to) - Date.parse(win.from)) / 86400000 / 2));
-      await write(env, data => { const r = data.runs.find(x => x.id === runId), i = r ? at(r) : -1, w = r?.windows[i];
-        if (w?.claim !== claim) return;
+      await save(env, data => { const r = data.runs.find(x => x.id === runId), i = r ? at(r) : -1, w = r?.windows[i];
+        if (w?.claim !== claim) return; noteSearch(w);
         const left = { ...w, claim:undefined, claimUntil:undefined, to:middle, state:"pending", attempts:0, term:searchTerm(w.query, w.from, middle, run.dateField) }, right = { ...w, claim:undefined, claimUntil:undefined, from:addDays(middle, 1), state:"pending", attempts:0, term:searchTerm(w.query, addDays(middle, 1), w.to, run.dateField) };
         r.windows.splice(i, 1, left, right); summarizeRun(r); });
       return { split:true };
@@ -893,44 +972,64 @@ async function processWindow(env, runId, index) {
       duplicates = Number(part.duplicates) || 0;
     }
     // Stage one is durable: the PMIDs PubMed returned are saved before any citation is fetched, so an interrupted or failed fetch never loses what was found.
-    await write(env, data => { const r = data.runs.find(x => x.id === runId), w = r && winOf(r); if (!w || w.claim !== claim) return; w.discovered = ids; w.discoveredAt = new Date().toISOString(); w.countAtStart = countAtStart; if (partitions) w.partitions = partitions; r.discovered = uniq([...(r.discovered || []), ...ids]); });
+    const claimMs = 180000 + ids.length * 600;
+    if (!env.SWIFT || ids.length > 50) await save(env, data => { const r = data.runs.find(x => x.id === runId), w = r && winOf(r); if (!w || w.claim !== claim) return; if (env.SWIFT) { noteSearch(w); w.claimUntil = new Date(Date.now() + claimMs).toISOString(); } w.discovered = ids; w.discoveredAt = new Date().toISOString(); w.countAtStart = countAtStart; if (partitions) w.partitions = partitions; r.discovered = uniq([...(r.discovered || []), ...ids]); });
     // The claim lasts as long as fetching this many citations can take (two PubMed calls per hundred, with the pause between calls).
-    if (ids.length > 200) await write(env, data => { const r = data.runs.find(x => x.id === runId), w = r && winOf(r); if (w && w.claim === claim) w.claimUntil = new Date(Date.now() + 180000 + ids.length * 600).toISOString(); });
-    const fetched = ids.length ? await fetchCitations(env, ids) : { articles:{}, missing:[], xml:{}, unavailable:[] };
+    if (!env.SWIFT && ids.length > 200) await write(env, data => { const r = data.runs.find(x => x.id === runId), w = r && winOf(r); if (w && w.claim === claim) w.claimUntil = new Date(Date.now() + claimMs).toISOString(); });
+    // Stores citations and their review items for this window. Returns how many articles the app had never held. Swift also calls it for every part that
+    // arrives, so the first articles can be read while the rest are still coming.
+    const commit = (data, r, w, articles, evidence, list) => {
+      const watch = data.watches.find(x => x.portfolio === r.portfolio && (x.molecule || "") === (r.molecule || "")) || { portfolio:r.portfolio, molecule:r.molecule };
+      const source = () => ({ pullQuery:w.query, pullRange:w.from + " to " + w.to, pullAt:new Date().toISOString(), pullDateField:DATE_FIELDS[r.dateField].label, pullQueryVersion:w.queryVersion });
+      let imported = 0;
+      for (const [id, article] of Object.entries(articles)) {
+        const firstTime = !data.articles[id]; if (firstTime) imported++;
+        data.articles[id] = { ...data.articles[id], ...article, ...(firstTime ? { firstRunId:r.id, firstSeenAt:new Date().toISOString() } : {}), ...source(),
+          evidence:{ ...(data.articles[id]?.evidence || {}), ...(evidence[id] ? { efetch:evidence[id] } : {}) } };
+      }
+      // A stored citation used again keeps everything it has; only the search that found it now is noted, as when it is downloaded.
+      for (const id of reused) if (list.includes(id) && data.articles[id] && !articles[id]) Object.assign(data.articles[id], source());
+      const place = allocator(data), known = assignmentIndex(data, r.portfolio);
+      for (const id of list) {
+        if (!data.articles[id]) continue;
+        const existing = known.get(id);
+        if (existing) { if (watch.molecule && !(existing.molecules || []).includes(watch.molecule)) (existing.molecules ||= []).push(watch.molecule); continue; }
+        const item = { id:crypto.randomUUID(), pmid:id, portfolio:r.portfolio, molecules:watch.molecule ? [watch.molecule] : [], reviewer:"", status:"Pending" };
+        const rIrd = receiptIrd(data, r.portfolio, watch.molecule || "", w.to); if (rIrd) item.ird = rIrd;
+        place(item); data.assignments.push(item); known.set(id, item);
+      }
+      r.ids = uniq([...(r.ids || []), ...list.filter(id => data.articles[id])]);
+      return imported;
+    };
+    // Swift does not download again a citation it read from PubMed in the last days. The completeness check never relies on this.
+    const held = env.SWIFT && env.SWIFT_FRESH !== true && ids.length ? (await readState(env)).articles : null;
+    const reused = new Set(held ? ids.filter(id => SW.reusableCitation(held[id])) : []), toFetch = ids.filter(id => !reused.has(id)); if (reused.size) shareOf(env).reused += reused.size;
+    foundIds = ids; let early = 0; const evidence = {}, inParts = env.SWIFT && toFetch.length > 50;
+    const onPart = inParts ? async part => {
+      const ev = await storeEfetch(env, part.xml); Object.assign(evidence, ev);
+      early += await save(env, data => { const r = data.runs.find(x => x.id === runId), w = r && winOf(r); if (w?.claim !== claim) return 0; const n = commit(data, r, w, part.articles, ev, Object.keys(part.articles)); r.count = r.ids.length; return n; });
+    } : null;
+    const fetched = toFetch.length ? await fetchCitations(env, toFetch, onPart) : { articles:{}, missing:[], xml:{}, unavailable:[] };
     // Original EFetch XML, one object per PMID with its hash, kept apart from full texts and screenshots.
-    const evidence = await storeEfetch(env, fetched.xml);
+    if (!inParts) Object.assign(evidence, await storeEfetch(env, fetched.xml));
     // A PMID that PubMed lists but has no record for (withdrawn, merged, not yet released) is asked for again on the next try; if it is still unavailable
     // then, it is recorded as such and no longer holds the window open: the search is complete, minus what PubMed itself cannot supply.
     const unavailable = uniq(fetched.unavailable || []), settled = unavailable.length > 0 && unavailable.every(id => (win.unavailable || []).includes(id));
     // Missing means no citation at all. A citation stored without its detail XML is complete for the pull; the XML is evidence, tracked and retried separately.
     const missing = uniq([...fetched.missing, ...(settled ? [] : unavailable)]);
     const reconciled = ids.length === expected && missing.length === 0;
-    await write(env, data => {
+    await save(env, data => {
       const r = data.runs.find(x => x.id === runId), w = r && winOf(r);
       if (w?.claim !== claim) return;
-      const watch = data.watches.find(x => x.portfolio === r.portfolio && (x.molecule || "") === (r.molecule || "")) || { portfolio:r.portfolio, molecule:r.molecule };
-      let imported = 0;
-      for (const [id, article] of Object.entries(fetched.articles)) {
-        const firstTime = !data.articles[id]; if (firstTime) imported++;
-        data.articles[id] = { ...data.articles[id], ...article, ...(firstTime ? { firstRunId:r.id, firstSeenAt:new Date().toISOString() } : {}), pullQuery:w.query, pullRange:w.from + " to " + w.to, pullAt:new Date().toISOString(), pullDateField:DATE_FIELDS[r.dateField].label, pullQueryVersion:w.queryVersion,
-          evidence:{ ...(data.articles[id]?.evidence || {}), ...(evidence[id] ? { efetch:evidence[id] } : {}) } };
-      }
-      const place = allocator(data);
-      for (const id of ids) {
-        if (!data.articles[id]) continue;
-        const existing = data.assignments.find(a => a.pmid === id && a.portfolio === r.portfolio);
-        if (existing) { if (watch.molecule && !(existing.molecules || []).includes(watch.molecule)) (existing.molecules ||= []).push(watch.molecule); continue; }
-        const item = { id:crypto.randomUUID(), pmid:id, portfolio:r.portfolio, molecules:watch.molecule ? [watch.molecule] : [], reviewer:"", status:"Pending" };
-        const rIrd = receiptIrd(data, r.portfolio, watch.molecule || "", w.to); if (rIrd) item.ird = rIrd;
-        place(item); data.assignments.push(item);
-      }
-      r.ids = uniq([...(r.ids || []), ...ids.filter(id => data.articles[id])]);
+      if (env.SWIFT) noteSearch(w);
+      const imported = early + commit(data, r, w, inParts ? {} : fetched.articles, evidence, ids);
+      if (env.SWIFT) { w.discovered = ids; w.discoveredAt ||= new Date().toISOString(); w.countAtStart = countAtStart; if (partitions) w.partitions = partitions; r.discovered = uniq([...(r.discovered || []), ...ids]); linkWatch(data, r, ids); }
       Object.assign(w, { expected, retrieved:ids.length, pmids:ids, imported, missing, unavailable, duplicates, state:defect.length ? "query_defect" : expected === 0 ? "zero_results" : reconciled ? "reconciled" : "partial", error:defect.length ? "Query defect: " + defect.join("; ").slice(0, 260) : "", claim:undefined, claimUntil:undefined, completedAt:new Date().toISOString() });
       summarizeRun(r);
     });
     return { done:true };
   } catch (error) {
-    await mark({ state:"failed", claimUntil:undefined, error:String(error.message).slice(0, 300) });
+    await mark({ state:"failed", claimUntil:undefined, error:String(error.message).slice(0, 300), ...(env.SWIFT && foundIds ? { discovered:foundIds } : {}) });
     return { failed:true };
   }
 }
@@ -948,7 +1047,7 @@ const windowRetryable = (w, { ignoreBackoff = false } = {}) => (w.state === "fai
 async function storeAndLink(env, runId, ids, term) {
   const fetched = ids.length ? await fetchCitations(withSettings(env, (await load(env)).state), ids) : { articles:{}, xml:{}, unavailable:[], missing:[] };
   const evidence = await storeEfetch(env, fetched.xml);
-  await write(env, data => {
+  await save(env, data => {
     const r2 = data.runs.find(x => x.id === runId); if (!r2) return;
     for (const [id, article] of Object.entries(fetched.articles)) data.articles[id] = { ...data.articles[id], ...article, pullQuery:term, pullAt:data.articles[id]?.pullAt || new Date().toISOString(), evidence:{ ...(data.articles[id]?.evidence || {}), ...(evidence[id] ? { efetch:evidence[id] } : {}) } };
     r2.ids = uniq([...(r2.ids || []), ...Object.keys(fetched.articles)]);
@@ -957,16 +1056,17 @@ async function storeAndLink(env, runId, ids, term) {
   });
   return { stored:Object.keys(fetched.articles), unavailable:fetched.unavailable || [], missing:fetched.missing || [] };
 }
+function linkWatch(data, run, ids) { const wid = run.watchId || run.snapshot?.watchId || ""; if (wid) for (const id of ids) { const a = data.articles[id]; if (a && !(a.watchIds || []).includes(wid)) a.watchIds = [...(a.watchIds || []), wid].slice(-50); } }
 // Every stored PMID of a run is linked to its portfolio queue, its molecule and its watch. Nothing is reset.
 function linkRun(data, run) {
   const molecule = run.molecule || "", wid = run.watchId || run.snapshot?.watchId || "";
-  const place = allocator(data);
+  const place = allocator(data), known = assignmentIndex(data, run.portfolio);
   for (const id of run.ids || []) {
     if (!data.articles[id]) continue;
     if (wid) { const a = data.articles[id]; if (!(a.watchIds || []).includes(wid)) a.watchIds = [...(a.watchIds || []), wid].slice(-50); }
-    const existing = data.assignments.find(a => a.pmid === id && a.portfolio === run.portfolio);
+    const existing = known.get(id);
     if (existing) { if (molecule && !(existing.molecules || []).includes(molecule)) (existing.molecules ||= []).push(molecule); continue; }
-    const item = { id:crypto.randomUUID(), pmid:id, portfolio:run.portfolio, molecules:molecule ? [molecule] : [], reviewer:"", status:"Pending" }; const rIrd = receiptIrd(data, run.portfolio, molecule || "", run.to); if (rIrd) item.ird = rIrd; place(item); data.assignments.push(item);
+    const item = { id:crypto.randomUUID(), pmid:id, portfolio:run.portfolio, molecules:molecule ? [molecule] : [], reviewer:"", status:"Pending" }; const rIrd = receiptIrd(data, run.portfolio, molecule || "", run.to); if (rIrd) item.ird = rIrd; place(item); data.assignments.push(item); known.set(id, item);
   }
 }
 const isLinked = (state, run, id) => state.assignments.some(a => a.pmid === id && a.portfolio === run.portfolio && (!run.molecule || (a.molecules || []).includes(run.molecule)));
@@ -1022,25 +1122,27 @@ async function independentPullSet(run, term, total, search, maxWindows = 24) {
   return { ids:uniq(windows.flatMap(w => w?.pmids || []).map(String)).filter(id => /^[1-9]\d*$/.test(id)), source:"union of the window searches (cached; not independently verified)", independent:false, warnings };
 }
 async function reconcileRun(env, runId, { term, total = null, fill = true } = {}) {
-  let st = (await load(env)).state, run = st.runs.find(x => x.id === runId); if (!run) return null;
+  let st = await readState(env), run = st.runs.find(x => x.id === runId); if (!run) return null;
   term ||= run.snapshot?.term || "";
   const proof = await independentPullSet(run, term, total, async q => {
-    const { esearchresult:r } = await withRetry(env, () => pubmed(env, "esearch", { term:q, retmode:"json", retmax:"9999" }), { tries:3 });
-    return r;
+    return esearchIds(env, q, { fresh:true, tries:3 });   // never a shared or earlier answer: this is the proof
   });
   const expected = proof.ids, source = proof.source;
   let filled = 0;
   const gapOf = () => { const have = new Set([...(run.ids || []).filter(id => st.articles[id]), ...(run.unavailable || [])]); return expected.filter(id => !have.has(id)); };
   if (fill && gapOf().length) { const done = await storeAndLink(env, runId, gapOf(), term); filled = done.stored.length; }
   // links of PMIDs already stored are repaired too
-  await write(env, data => { const r2 = data.runs.find(x => x.id === runId); if (r2) linkRun(data, r2); });
-  st = (await load(env)).state; run = st.runs.find(x => x.id === runId);
+  st = await readState(env); run = st.runs.find(x => x.id === runId) || run;
+  const linkedIn = (x, r) => { const all = new Set(); for (const a of x.assignments) if (a.portfolio === r.portfolio && (!r.molecule || (a.molecules || []).includes(r.molecule))) all.add(a.pmid); return all; };
+  const wid = run.watchId || run.snapshot?.watchId || "", before = env.SWIFT ? linkedIn(st, run) : null;
+  if (!before || (run.ids || []).some(id => st.articles[id] && (!before.has(id) || (wid && !(st.articles[id].watchIds || []).includes(wid))))) await save(env, data => { const r2 = data.runs.find(x => x.id === runId); if (r2) linkRun(data, r2); });
+  st = await readState(env); run = st.runs.find(x => x.id === runId);
   const stored = uniq(run.ids || []), exp = new Set(expected), unavailable = uniq(run.unavailable || []), withCitation = stored.filter(id => st.articles[id]);
-  const linked = withCitation.filter(id => isLinked(st, run, id)), missing = expected.filter(id => !withCitation.includes(id) && !unavailable.includes(id)), unexpected = proof.independent ? stored.filter(id => !exp.has(id)) : [];
-  const sets = { runId, term, expectedSource:source, independent:proof.independent, warnings:proof.warnings, unlinked:withCitation.filter(id => !linked.includes(id)), expected, stored, withCitation, linked, missing, unexpected, unavailable, checkedAt:new Date().toISOString() };
+  const linkSet = linkedIn(st, run), citedSet = new Set(withCitation), goneSet = new Set(unavailable), linked = withCitation.filter(id => linkSet.has(id)), missing = expected.filter(id => !citedSet.has(id) && !goneSet.has(id)), unexpected = proof.independent ? stored.filter(id => !exp.has(id)) : [];
+  const sets = { runId, term, expectedSource:source, independent:proof.independent, warnings:proof.warnings, unlinked:withCitation.filter(id => !linkSet.has(id)), expected, stored, withCitation, linked, missing, unexpected, unavailable, checkedAt:new Date().toISOString() };
   await env.BUCKET.put("runs/" + runId + "/recon.json", JSON.stringify(sets), { httpMetadata:{ contentType:"application/json" } }).catch(() => {});
   const counts = { expected:expected.length, stored:stored.length, withCitation:withCitation.length, linked:linked.length, missing:missing.length, unexpected:unexpected.length, unavailable:unavailable.length, unlinked:sets.unlinked.length, independent:proof.independent, warnings:proof.warnings, filled, expectedSource:source, checkedAt:sets.checkedAt };
-  await write(env, data => { const r2 = data.runs.find(x => x.id === runId); if (r2) {
+  await save(env, data => { const r2 = data.runs.find(x => x.id === runId); if (r2) {
     r2.recon = counts;
     if (!replayWindowPlanCovers(r2) && ["reconciled", "zero_results"].includes(r2.coverage)) r2.coverage = "partial";
   } });
@@ -1051,14 +1153,14 @@ async function verifyIds(env, runId, term, total) {
   return r ? { checked:r.expectedSource.startsWith("PubMed"), filled:r.filled, recon:r } : { checked:false, filled:0 };
 }
 async function completeRun(env, runId, { total = null, rounds = 6 } = {}) {
-  let run = (await load(env)).state.runs.find(r => r.id === runId);
+  let run = (await readState(env)).runs.find(r => r.id === runId);
   for (let round = 1; round <= rounds && run && !["reconciled", "zero_results"].includes(run.coverage); round++) {
-    await write(env, data => { const r = data.runs.find(x => x.id === runId); for (const w of r.windows || []) if (!["reconciled", "zero_results", "running"].includes(w.state)) Object.assign(w, { state:"pending", attempts:0, error:"", claimUntil:undefined }); summarizeRun(r); });
+    await env.PULL_HOLD?.(); await save(env, data => { const r = data.runs.find(x => x.id === runId); for (const w of r.windows || []) if (!["reconciled", "zero_results", "running"].includes(w.state)) Object.assign(w, { state:"pending", attempts:0, error:"", claimUntil:undefined }); summarizeRun(r); });
     await sleep(Number(env.RETRY_BASE_MS ?? 700) * round);
     run = await runImport(env, runId, 600);
   }
   if (run && total != null && run.retrieved + (run.unavailable || []).length < total) {
-    await write(env, data => { const r = data.runs.find(x => x.id === runId); for (const w of r.windows || []) Object.assign(w, { state:"pending", attempts:0, error:"", claimUntil:undefined }); summarizeRun(r); });
+    await env.PULL_HOLD?.(); await save(env, data => { const r = data.runs.find(x => x.id === runId); for (const w of r.windows || []) Object.assign(w, { state:"pending", attempts:0, error:"", claimUntil:undefined }); summarizeRun(r); });
     run = await runImport(env, runId, 600);
     for (let round = 1; round <= 3 && run && !["reconciled", "zero_results"].includes(run.coverage); round++) { await sleep(Number(env.RETRY_BASE_MS ?? 700) * round); run = await completeRun(env, runId, { rounds:1 }); }
   }
@@ -1135,22 +1237,25 @@ async function monitoringCentre(env, state, { now = Date.now() } = {}) {
   if (ftFailed) dead.push({ kind:"full texts", job:"fulltext", what:ftFailed + " articles", runId:"", attempts:null, error:"Retry needed", since:"", open:"Batches" });
   return { at:iso(now), services:out, deadLetters:dead.slice(0, 200), deadLetterCount:dead.length, leases:[...leases.values()], cadenceMinutes:surveillanceMinutes(state) };
 }
+// Swift: every molecule that is due is searched in the same pass, a few side by side, as background work that lets people at the screen go first.
 async function continuousPass(env, { limit = 10 } = {}) {
-  const { state } = await load(env), due = continuousDue(state).slice(0, limit), cfg = withSettings(env, state), today = day(), out = [];
-  for (const w of due) {
+  const { state } = await load(env), cfg = withSettings(Object.assign(Object.create(env), { NCBI_BACKGROUND:true }), state), swift = cfg.SWIFT, due = continuousDue(state).slice(0, swift ? 2000 : limit), today = day(), out = [];
+  const began = Date.now(), one = async w => {
+    if (swift && Date.now() - began > 4 * 60000) return;   // the rest stays due and goes first in the next pass
     const k = watchKey(w), at = new Date().toISOString();
     try {
       const rng = pullRange(state, w), from = [addDays(today, -2), rng.from].filter(isDate).sort().pop(), to = rng.until && rng.until < today ? rng.until : today;
-      if (from > to) { out.push({ k, w, at, found:0, added:0, skipped:true }); continue; }
+      if (from > to) { out.push({ k, w, at, found:0, added:0, skipped:true }); return; }
       // Every PMID the search finds (split so nothing is cut at 10,000); 500 are imported per pass and the rest stay due for the next pass.
       const spec = searchSpec(state, w, {}), got = await findAllIds(cfg, spec.query, queryFieldFor(state, w), from, to), names = spec.mode === "pubmed" ? looseNames(spec, got.warnings) : [];
-      if (names.length) { out.push({ k, w, at, found:0, added:0, error:looseError(names).slice(0, 200) }); continue; }
-      const cur = (await load(env)).state, held = new Set(cur.assignments.filter(a => samePf(w, a.portfolio) && (a.molecules || []).includes(w.molecule) && cur.articles[a.pmid]).map(a => a.pmid));
-      const all = got.ids.filter(id => /^\d+$/.test(id) && !held.has(id)), fresh = all.slice(0, 500);
-      let added = 0; if (fresh.length) { const imp = await importPmidList(env, fresh.map(pmid => ({ pmid })), w.portfolio, w.molecule, "", w.client || ""); added = imp.added.length; }
+      if (names.length) { out.push({ k, w, at, found:0, added:0, error:looseError(names).slice(0, 200) }); return; }
+      const cur = await readState(cfg), held = new Set(cur.assignments.filter(a => samePf(w, a.portfolio) && (a.molecules || []).includes(w.molecule) && cur.articles[a.pmid]).map(a => a.pmid));
+      const all = got.ids.filter(id => /^\d+$/.test(id) && !held.has(id)), fresh = all.slice(0, swift ? 2000 : 500);
+      let added = 0; if (fresh.length) { const imp = await importPmidList(swift ? cfg : env, fresh.map(pmid => ({ pmid })), w.portfolio, w.molecule, "", w.client || ""); added = imp.added.length; }
       out.push({ k, w, at, found:all.length, added, from, to, remaining:all.length - fresh.length, incomplete:got.unresolved.length });
     } catch (error) { out.push({ k, w, at, found:0, added:0, error:String(error.message || error).slice(0, 200) }); }
-  }
+  };
+  await SW.runLanes(due, swift ? ncbiController.lanes(Math.max(1, Math.min(8, Number(env.SWIFT_LANES || 6)))) : 1, one);
   if (out.length) await write(env, data => {
     // A pass that left PMIDs to import (or a part it could not verify) is not stamped as done, so the molecule is due again at once.
     data.continuous ||= {}; for (const x of out) data.continuous[x.k] = { at:x.remaining || x.incomplete ? new Date(Date.parse(x.at) - continuousEveryMs(data)).toISOString() : x.at, found:x.found, added:x.added, ...(x.remaining ? { remaining:x.remaining } : {}), ...(x.incomplete ? { incomplete:x.incomplete } : {}), ...(x.error ? { error:x.error } : {}) };
@@ -1164,13 +1269,13 @@ async function continuousPass(env, { limit = 10 } = {}) {
 async function findAllIds(cfg, query, field, from, to) {
   const esearch = (term, { retmax }) => withRetry(cfg, () => pubmed(cfg, "esearch", { term, retmode:"json", retmax:String(retmax) })).then(x => x.esearchresult);
   const termFor = (a, b, uid) => searchTerm(query, a, b, field) + (uid ? " AND (" + uid[0] + ":" + uid[1] + "[uid])" : "");
-  const r = await discover({ esearch, termFor, from, to, field, limit:Math.min(ESEARCH_MAX, Number(cfg.ESEARCH_LIMIT || ESEARCH_MAX)) });
+  const r = await discover({ esearch, termFor, from, to, field, oneCall:cfg.SWIFT === true, limit:Math.min(ESEARCH_MAX, Number(cfg.ESEARCH_LIMIT || ESEARCH_MAX)) });
   return { ids:r.ids, unresolved:r.unresolved, parts:r.parts, warnings:uniq(r.parts.concat(r.unresolved).flatMap(p => warnList({ warninglist:p.warnings || {}, errorlist:p.errors || {} }))) };
 }
 const LOOKBACK_FIELDS = ["crdt", "edat", "mhda", "pdat"];
-async function lookbackSweep(env, cfg, st, w, through) {
+async function lookbackSweep(env, cfg, st, w, through, atLeast = 0) {
   const c = (st.clients || []).find(x => x.id === w.client), every = flagOn(st, "continuous_surveillance") ? "continuous" : scheduleOf(groupSchedule(st, w.client || "")).every;
-  const own = queryFieldFor(st, w), days = Math.max(own === AUTO_FIELD ? SWEEP_DAYS : 0, Number(c?.lookbackDays) || overlapDays({ overlap:st.settings?.lookback }, every));
+  const own = queryFieldFor(st, w), days = Math.max(atLeast, own === AUTO_FIELD ? SWEEP_DAYS : 0, Number(c?.lookbackDays) || overlapDays({ overlap:st.settings?.lookback }, every));
   const rng = pullRange(st, w), from = [addDays(through, -days), rng.from].filter(isDate).sort().pop(), to = rng.until && rng.until < through ? rng.until : through;
   if (from > to) return { from, to, found:0, added:0 };
   const spec = searchSpec(st, w, {}), fields = flagOn(st, "multi_date_lookback") || c?.lookbackDates === "all" ? uniq([own, ...LOOKBACK_FIELDS].filter(f => DATE_FIELDS[f] || f === "any")) : [own];
@@ -1181,15 +1286,15 @@ async function lookbackSweep(env, cfg, st, w, through) {
     incomplete += got.unresolved.length;
     for (const id of got.ids) (routes.get(id) || routes.set(id, []).get(id)).push(f);
   }
-  const cur = (await load(env)).state, held = new Set(cur.assignments.filter(a => samePf(w, a.portfolio) && (a.molecules || []).includes(w.molecule) && cur.articles[a.pmid]).map(a => a.pmid));
+  const cur = await readState(cfg), held = new Set(cur.assignments.filter(a => samePf(w, a.portfolio) && (a.molecules || []).includes(w.molecule) && cur.articles[a.pmid]).map(a => a.pmid));
   // A PMID a run of this molecule already discovered is on that run's ledger (and its retry list if metadata failed), so it is not imported twice.
   for (const r of cur.runs || []) if (samePf(w, r.portfolio) && r.molecule === w.molecule) for (const id of r.discovered || []) held.add(String(id));
   const fresh = [...routes.keys()].filter(id => /^\d+$/.test(id) && !held.has(id)), batch = fresh.slice(0, Number(env.LOOKBACK_BATCH || 500));
   let added = 0, recovered = [];
   if (batch.length) {
-    const got = await importPmidList(env, batch.map(pmid => ({ pmid })), w.portfolio, w.molecule, "", w.client || ""); added = got.added.length; recovered = batch;
+    const got = await importPmidList(cfg.SWIFT ? cfg : env, batch.map(pmid => ({ pmid })), w.portfolio, w.molecule, "", w.client || ""); added = got.added.length; recovered = batch;
     // Which date field found each recovered article, kept on the article for the coverage report.
-    await write(env, data => { for (const id of batch) { const a = data.articles[id]; if (!a) continue; a.discovery = { routes:uniq([...(a.discovery?.routes || []), ...(routes.get(id) || [])]), by:"lookback", at:new Date().toISOString(), window:from + " to " + to }; } });
+    await save(cfg, data => { for (const id of batch) { const a = data.articles[id]; if (!a) continue; a.discovery = { routes:uniq([...(a.discovery?.routes || []), ...(routes.get(id) || [])]), by:"lookback", at:new Date().toISOString(), window:from + " to " + to }; } });
   }
   // What the other dates alone found: the figure the four-date pilot is judged by.
   const otherDates = fresh.filter(id => !(routes.get(id) || []).includes(own)).length;
@@ -1344,10 +1449,11 @@ async function writeManifests(env, limit = 20) {
   return done.length;
 }
 async function runImport(env, runId, budget = 12, { respectBackoff = false } = {}) {
-  env = withSettings(env, (await load(env)).state);
-  const tried = new Map(), lanes = Math.max(1, Math.min(6, Number(env.IMPORT_LANES ?? 1)));
+  env = withSettings(env, await readState(env));
+  const tried = new Map(), lanes = Math.max(1, Math.min(6, Number(env.IMPORT_LANES ?? (env.SWIFT ? 2 : 1))));
   for (let used = 0; used < budget;) {
-    const { state } = await load(env), run = state.runs.find(r => r.id === runId), now = new Date().toISOString();
+    await env.PULL_HOLD?.();   // a paused pull waits here, between two windows
+    const state = await readState(env), run = state.runs.find(r => r.id === runId), now = new Date().toISOString();
     const eligible = (run?.windows || []).map((w, i) => ({ w, i })).filter(({ w }) => (tried.get(w.from + "|" + w.to) || 0) < 2 && (w.state === "pending" || (w.state === "running" && !(w.claimUntil && w.claimUntil > now)) || windowRetryable(w, { ignoreBackoff:!respectBackoff }))).slice(0, Math.min(lanes, budget - used));
     if (!eligible.length) break;
     for (const { w } of eligible) tried.set(w.from + "|" + w.to, (tried.get(w.from + "|" + w.to) || 0) + 1);
@@ -1355,7 +1461,7 @@ async function runImport(env, runId, budget = 12, { respectBackoff = false } = {
     // The shared NCBI gate still spaces the requests, so running windows side by side hides the waiting without exceeding the allowed rate.
     await Promise.all(eligible.map(({ i }) => processWindow(env, runId, i)));
   }
-  return (await load(env)).state.runs.find(r => r.id === runId);
+  return (await readState(env)).runs.find(r => r.id === runId);
 }
 // ---- The ledger of search windows. Coverage is tracked per watchlist, per day and per date field, from the windows that actually ran: a later success never hides an earlier failed or missing day. ----
 const daysIn = (from, to) => { const out = []; for (let d = from; d <= to && out.length < 3700; d = addDays(d, 1)) out.push(d); return out; };
@@ -1465,18 +1571,18 @@ function missedWindows(state, watch, through, field = AUTO_FIELD) {
   return out.map(m => ({ ...m, exhausted:m.attempts >= MAX_WINDOW_ATTEMPTS && ["failed", "partial"].includes(m.state) }));
 }
 async function execute(env, watch, from, to, { mode = "monitor", dateField, force = false, windowDays = 0, onRun = null, budget = 12, snapshot = null } = {}) {
-  env = withSettings(env, (await load(env)).state);
-  const field = DATE_FIELDS[dateField] ? dateField : mode === "backfill" ? "pdat" : AUTO_FIELD, qField = mode === "monitor" ? queryFieldFor((await load(env)).state, watch) : field, windows = makeWindows(watch, from, to, windowDays || (mode === "backfill" ? 14 : 7), qField);
+  env = withSettings(env, await readState(env));
+  const field = DATE_FIELDS[dateField] ? dateField : mode === "backfill" ? "pdat" : AUTO_FIELD, qField = mode === "monitor" ? queryFieldFor(await readState(env), watch) : field, windows = makeWindows(watch, from, to, windowDays || (mode === "backfill" ? 14 : 7), qField);
   const key = [watchKey(watch), mode, field, from, to, await sha256Hex(JSON.stringify(windows.map(w => [w.queryVersion,w.term])))].join("|");
   const run = { id:crypto.randomUUID(), source:"PubMed", portfolio:watch.portfolio, molecule:watch.molecule || "", from, to, mode, ...(snapshot ? { snapshot, watchId:snapshot.watchId || "" } : {}), dateField:field, dateFieldLabel:DATE_FIELDS[field].label, windows, ids:[], count:0, time:new Date().toISOString(), searchedAt:new Date().toISOString(),
     query:windows[windows.length - 1].query, queryVersions:uniq(windows.map(w => w.queryVersion)), executedQueries:uniq(windows.map(w => w.term)).slice(0, 50), idem:key, status:"Running", coverage:"running" };
   // The check and the insert happen in one transaction, so overlapping callers share a single run instead of creating twins.
   let target = run.id, reused = null;
-  await write(env, data => { const ex = data.runs.find(r => r.idem === key); if (ex && !force) { target = ex.id; reused = ex; return; } data.runs.unshift(run); });
+  await save(env, data => { const ex = data.runs.find(r => r.idem === key); if (ex && !force) { target = ex.id; reused = ex; return; } data.runs.unshift(run); });
   // A repeat of a finished import is a replay, unless its articles have since been cleared: then it fetches them again.
   const cleared = reused && (reused.ids || []).length < (reused.windows || []).reduce((n, w) => n + (w.retrieved || 0), 0);
   if (reused && !cleared && ["reconciled", "zero_results"].includes(reused.coverage)) return { ...reused, replayed:true };
-  if (cleared) { await write(env, data => { const r = data.runs.find(x => x.id === target); for (const w of r.windows || []) Object.assign(w, { state:"pending", attempts:0, error:"", claimUntil:undefined }); summarizeRun(r); }); }
+  if (cleared) { await save(env, data => { const r = data.runs.find(x => x.id === target); for (const w of r.windows || []) Object.assign(w, { state:"pending", attempts:0, error:"", claimUntil:undefined }); summarizeRun(r); }); }
   if (onRun) try { onRun(target); } catch { /* progress only */ }
   return runImport(env, target, budget);
 }
@@ -2028,18 +2134,41 @@ function schedMol(watch) { const k = watchKey(watch); let m = schedSession.mols.
 function schedEnd(remaining, leaving = false) { const now = Date.now(); schedSession.lastAt = now; if (leaving) schedSession.active = Math.max(0, schedSession.active - 1);
   if (!remaining && !schedSession.active) { schedSession.state = [...schedSession.mols.values()].some(m => m.error) ? "failed" : "done"; schedSession.finishedAt = now; } }
 // Pull jobs are recorded in the state as well as in memory, with the request that started them, so a pull cut off by a restart is picked up again by the scheduler.
-async function recordJob(env, rec) { await write(env, data => { const list = (data.pullJobs ||= []), i = list.findIndex(x => x.id === rec.id); if (i >= 0) list[i] = { ...list[i], ...rec, heartbeat:Date.now() }; else list.unshift({ ...rec, heartbeat:Date.now() }); data.pullJobs = list.slice(0, 100); }).catch(() => {}); }
-async function resumePullJobs(env) {
-  const st = (await load(env)).state, stale = (st.pullJobs || []).filter(j => ["running", "resuming"].includes(j.state) && !pullJobs.has(j.id) && Date.now() - (j.heartbeat || 0) > 120000).slice(0, 3), done = [];
-  for (const j of stale) {
+async function recordJob(env, rec) { await save(env, data => { const list = (data.pullJobs ||= []), i = list.findIndex(x => x.id === rec.id); if (i >= 0) list[i] = { ...list[i], ...rec, heartbeat:Date.now() }; else list.unshift({ ...rec, heartbeat:Date.now() }); data.pullJobs = list.slice(0, 100); }).catch(() => {}); }
+// The molecules a pull had finished before a restart, kept only while the scheduler picks that pull up again. A page cannot fill this in.
+const resumedPulls = new Map();
+const finishedOf = async (env, id) => { try { const o = await env.BUCKET.get("jobs/pull/" + id + ".json"), x = o ? JSON.parse(await o.text()) : null; return (x?.results || []).filter(r => r && !r.error); } catch { return []; } };
+// A cancelled pull keeps what it stored. Its unsearched windows are closed as visible gaps, so they are neither retried by themselves nor taken for done.
+async function closeCancelled(env, runIds, by) {
+  const ids = new Set(runIds); if (!ids.size) return;
+  await write(env, d => { for (const r of d.runs || []) if (ids.has(r.id) && !["reconciled", "zero_results"].includes(r.coverage)) {
+    for (const w of r.windows || []) if (["pending", "running"].includes(w.state)) Object.assign(w, { state:"failed", attempts:MAX_WINDOW_ATTEMPTS, claim:undefined, claimUntil:undefined, error:"Cancelled by " + by }); r.cancelled = { by, at:new Date().toISOString() }; summarizeRun(r); } });
+}
+// How the engine is doing: request times, waiting, shared downloads and how far behind surveillance is. Figures of this process since it started; no article text.
+function swiftStatus(env, state, now = Date.now()) {
+  const n = ncbiController.stats(), sh = shareOf(env), t = SW.quantiles(n.times), on = flagOn(state, "continuous_surveillance"), last = Object.values(state.continuous || {}), due = continuousDue(state, now);
+  const open = (state.runs || []).filter(r => (r.windows || []).some(w => ["pending", "failed", "partial"].includes(w.state))), oldest = last.map(x => Date.parse(x.at || 0)).filter(Boolean).sort((a, b) => a - b)[0] || 0;
+  const alerts = [n.open && "PubMed requests are paused after repeated failures.", now - n.throttledAt < 600000 && n.throttledAt && "PubMed asked for fewer requests in the last 10 minutes.",
+    on && due.length && oldest && now - oldest > 2 * continuousEveryMs(state) && "Continuous discovery is more than one round behind: " + due.length + " molecule" + (due.length === 1 ? "" : "s") + " waiting.",
+    last.some(x => x.incomplete) && "Some searches could not be verified PMID by PMID; they are searched again.", open.length && open.length + " pull" + (open.length === 1 ? " has" : "s have") + " windows still to finish or retry."].filter(Boolean);
+  return { on:flagOn(state, "swift_engine"), at:new Date(now).toISOString(), ncbi:{ sent:n.sent, waiting:n.waiting, throttled:n.throttled, paused:n.open, medianMs:t.median, p95Ms:t.p95, measured:t.n, perSecond:env.NCBI_API_KEY || state.settings?.ncbiApiKey ? 10 : 3 },
+    shared:{ searches:sh.searches.stats().hits, citations:sh.citations.stats().shared, reused:sh.reused }, discovery:{ on, due:due.length, everyMinutes:surveillanceMinutes(state), oldestAt:oldest ? new Date(oldest).toISOString() : null }, openRuns:open.length, alerts };
+}
+async function resumePullJobs(env, { beside = false } = {}) {
+  const st = (await load(env)).state, stale = (st.pullJobs || []).filter(j => ["running", "resuming"].includes(j.state) && !pullJobs.has(j.id) && Date.now() - (j.heartbeat || 0) > 120000).slice(0, 3), done = [], swift = flagOn(st, "swift_engine");
+  const pick = async j => {
     await recordJob(env, { id:j.id, state:"resuming", resumedAt:new Date().toISOString() });
+    if (swift) resumedPulls.set(j.id, await finishedOf(env, j.id));
     try {
-      const res = await api(new Request("http://localhost" + j.route, { method:"POST", headers:{ "oai-authenticated-user-email":j.by, "Content-Type":"application/json" }, body:JSON.stringify({ ...j.body, background:false }) }), env, j.route);
+      const res = await api(new Request("http://localhost" + j.route, { method:"POST", headers:{ "oai-authenticated-user-email":j.by, "Content-Type":"application/json" }, body:JSON.stringify({ ...j.body, background:false, ...(swift ? { resumeOf:j.id } : {}) }) }), env, j.route);
       const payload = await res.json().catch(() => null), ok = res.ok && payload && !payload.error;
-      await env.BUCKET.put("jobs/pull/" + j.id + ".json", JSON.stringify({ by:j.by, state:ok ? "done" : "failed", payload:ok ? payload : null, error:ok ? "" : (payload?.error || "HTTP " + res.status), resumed:true, at:Date.now() })).catch(() => {});
-      await recordJob(env, { id:j.id, state:ok ? "done" : "failed", finishedAt:new Date().toISOString(), resumed:true }); done.push(j.id);
+      await env.BUCKET.put("jobs/pull/" + j.id + ".json", JSON.stringify({ by:j.by, state:ok ? (payload.cancelled ? "cancelled" : "done") : "failed", payload:ok ? payload : null, error:ok ? "" : (payload?.error || "HTTP " + res.status), resumed:true, at:Date.now() })).catch(() => {});
+      await recordJob(env, { id:j.id, state:ok ? (payload.cancelled ? "cancelled" : "done") : "failed", finishedAt:new Date().toISOString(), resumed:true }); done.push(j.id);
     } catch (error) { await recordJob(env, { id:j.id, state:"failed", error:String(error.message || error).slice(0, 200) }); }
-  }
+    finally { resumedPulls.delete(j.id); }
+  };
+  // Swift: a resumed pull runs beside the schedule (it may be paused again, and the schedule must not wait for it).
+  for (const j of stale) if (swift && beside) pick(j).catch(() => {}); else await pick(j);
   return done;
 }
 const OPENAI_SHAPES = new Map();
@@ -3086,7 +3215,10 @@ async function enrichMetadata(env, article, coreOnce) {
   const fields = {}, errors = [];
   let got = false;
   try {
-    const details = (await fetchPubmedDetails(env, [article.id]))[article.id];
+    // Swift: the pull has just read this very record from PubMed, so it is not asked for a second time, article by article.
+    const read = env.SWIFT && SW.reusableCitation(article, { days:1 });
+    if (read) { got = true; for (const k of ["abstract", "abstractSource", "keywords", "meshTerms"]) if (article[k]?.length) fields[k] = article[k]; }
+    const details = read ? null : (await fetchPubmedDetails(env, [article.id]))[article.id];
     if (details) { got = true; Object.assign(fields, details); if (details.abstract) fields.abstractSource = "PubMed"; }
   } catch (error) { errors.push(error.message); }
   const core = await coreOnce();
@@ -4674,7 +4806,8 @@ function spellingVariants(name) {
 // PubMed's own reading of a search: the count, its translation of the query, and any warnings (phrases ignored or not found). An answer without a count is not an answer.
 const warnList = r => { const w = r?.warninglist || {}, e = r?.errorlist || {}; return uniq([...(w.phrasesignored || []).map(x => "Phrase ignored: " + x), ...(w.quotedphrasesnotfound || []).map(x => "Quoted phrase not found: " + x), ...(w.outputmessages || []), ...(e.phrasesnotfound || []).map(x => "Not found in PubMed: " + x), ...(e.fieldsnotfound || []).map(x => "Field not found: " + x)]).slice(0, 12); };
 async function esearchInfo(env, term) {
-  try { const { esearchresult: r } = await withRetry(env, () => pubmed(env, "esearch", { term, retmode:"json", retmax:"0" })); const c = Number(r?.count); if (r?.count === undefined || !Number.isFinite(c)) return null; return { count:c, translation:String(r.querytranslation || ""), warnings:warnList(r) }; }
+  // Swift asks for the list as well as the count: the search window that follows uses the same answer, which saves a request.
+  try { const r = env.SWIFT ? await esearchIds(env, term) : (await withRetry(env, () => pubmed(env, "esearch", { term, retmode:"json", retmax:"0" }))).esearchresult; const c = Number(r?.count); if (r?.count === undefined || !Number.isFinite(c)) return null; return { count:c, translation:String(r.querytranslation || ""), warnings:warnList(r) }; }
   catch { return null; }
 }
 async function compareSavedSearch(env, before, after, from, to, basis, known) {
@@ -7429,6 +7562,7 @@ async function collectEvidence(baseEnv, ids, opts = {}) {
   if (!ids && [...pullJobs.values()].some(j => j.state === "running")) return { processed:0, queued:1, paused:true };
   const {state} = await load(baseEnv);
   const env = withSettings(baseEnv, state);
+  if (env.SWIFT) env.NCBI_BACKGROUND = true;   // full texts never hold up a search or a citation
   const ime = await loadIme(baseEnv), promotions = state.settings?.imePromotions || [];
   const moleculesOf = id => [...new Set(state.assignments.filter(a => a.pmid === id).flatMap(a => a.molecules || []))];
   const articles = ids ? ids.map(id=>state.articles[id]).filter(Boolean) : Object.values(state.articles);
@@ -9092,7 +9226,9 @@ async function apiCore(request, env, path) {
     const id = (await sha256Hex("literasift-cache-id|" + email)).slice(0, 24);
     return Response.json({ on:true, id, key:btoa(String.fromCharCode(...raw)) }, { headers:noStore });
   }
-  const { object:stateObject, state } = await load(env);
+  // The live progress is asked for every few seconds and changes nothing: while Swift keeps a parsed copy it is read from there instead of parsed again.
+  const polled = (path === "/api/pull-job" || path === "/api/pulls-live") && readCopies.has(env.BUCKET) ? await readState(Object.assign(Object.create(env), { SWIFT:true })) : null;
+  const { object:stateObject, state } = polled ? { object:null, state:polled } : await load(env);
   // The owner initializes the first profile while the Site is owner-private.
   if (email && state.profiles.length === 0) {
     await write(env, data => {
@@ -11300,12 +11436,12 @@ async function apiCore(request, env, path) {
     const mine = isMgr ? null : new Set(myPortfolios(state, viewer));
     for (const job of pullJobs.values()) {
       if (job.by !== email && !isMgr) continue;
-      if (job.state !== "running" && now - (job.finishedAt || job.startedAt) > 600000) continue;
+      if (!["running", "paused"].includes(job.state) && now - (job.finishedAt || job.startedAt) > 600000) continue;
       const mols = (job.progress || []).map((p, i) => { const r = p.runId && runs.get(p.runId), res = job.results[i]; if (p.runId) seen.add(p.runId);
         return { molecule:p.molecule || "", stage:res ? (res.error ? "failed" : "done") : p.stage || "waiting", articles:res ? Number(res.count ?? res.retrieved ?? 0) : r ? (r.ids || []).length : 0, added:res && !res.error ? Number(res.added || 0) : null,
           expected:p.expected ?? res?.expected ?? null, windowsDone:winsDone(r), windows:(r?.windows || []).length, error:res?.error ? String(res.error).slice(0, 160) : "", note:!res && job.state === "running" && p.stage && p.stage !== "waiting" ? retrying() : "" }; });
       const cid = job.client || clientOf(job.progress?.[0]?.portfolio, job.progress?.[0]?.molecule);
-      out.push({ id:job.id, kind:"manual", by:job.by, client:cid, clientName:cname(cid), state:job.state, startedAt:new Date(job.startedAt).toISOString(), total:job.total, done:job.results.filter(Boolean).length, molecules:mols, error:job.error || "" });
+      out.push({ id:job.id, kind:"manual", by:job.by, client:cid, clientName:cname(cid), state:job.state, canControl:Boolean(job.control) && flagOn(state, "swift_engine"), startedAt:new Date(job.startedAt).toISOString(), total:job.total, done:job.results.filter(Boolean).length, molecules:mols, error:job.error || "" });
     }
     // The scheduled pull now (or in the last ten minutes), per client, from the first batch to the last.
     const ss = schedSession, ssLive = ss.state === "running" && now - ss.lastAt < 5 * 60000, ssKeys = new Set();
@@ -11326,7 +11462,7 @@ async function apiCore(request, env, path) {
     }
     for (const [k, mols] of auto) { const [kind, cid] = k.split("|"); out.push({ id:"run-" + k, kind, by:kind === "auto" ? "scheduler" : "", client:cid, clientName:cname(cid), state:busy ? "running" : "failed", startedAt:"", total:mols.length, done:0, molecules:mols, error:"" }); }
     out.sort((a, b) => (a.state === "running" ? 0 : 1) - (b.state === "running" ? 0 : 1) || String(b.startedAt).localeCompare(String(a.startedAt)));
-    return json({ pulls:out, running:out.filter(x => x.state === "running").length, at:new Date().toISOString() });
+    return json({ pulls:out, running:out.filter(x => x.state === "running" || x.state === "paused").length, at:new Date().toISOString() });
   }
   if (path === "/api/pull-job" && viewer) {
     const id = String(body.id || ""), job = pullJobs.get(id);
@@ -11343,7 +11479,7 @@ async function apiCore(request, env, path) {
     }
     if (job.by !== email && viewer.role !== "manager") return json({ error:"That pull belongs to someone else." }, 404);
     const runs = new Map((state.runs || []).map(r => [r.id, r]));
-    const live = (job.progress || []).map(p => { const r = p.runId && runs.get(p.runId), wins = r?.windows || []; return { molecule:p.molecule, stage:p.stage, articles:r ? (r.ids || []).length : 0, windowsDone:wins.filter(w => ["reconciled", "zero_results", "partial", "failed"].includes(w.state)).length, windows:wins.length, expected:p.expected ?? null }; });
+    const live = (job.progress || []).map(p => { const r = p.runId && runs.get(p.runId), wins = r?.windows || []; return { molecule:p.molecule, portfolio:p.portfolio, stage:p.stage, articles:r ? (r.ids || []).length : 0, windowsDone:wins.filter(w => ["reconciled", "zero_results", "partial", "failed"].includes(w.state)).length, windows:wins.length, expected:p.expected ?? null }; });
     return json({ state:job.state, total:job.total, done:job.results.filter(Boolean).length, results:job.results.map(x => x || null), progress:live, payload:job.payload || null, error:job.error || "" });
   }
   if (path === "/api/pull-client" && viewer) {
@@ -11361,10 +11497,11 @@ async function apiCore(request, env, path) {
     const only = new Set((Array.isArray(body.molecules) ? body.molecules : []).map(String));
     let watches = state.watches.filter(w => (clientId === "none" ? !w.client : w.client === clientId) && w.molecule && (isMgr || allowed.includes(w.portfolio)) && (!only.size || (only.has(encodeURIComponent(w.portfolio) + "|" + encodeURIComponent(w.molecule || "")) || (w.formerPortfolio && only.has(encodeURIComponent(w.formerPortfolio) + "|" + encodeURIComponent(w.molecule || ""))))));
     if (!watches.length) return json({ error:isMgr ? "This client has no molecules yet. Add one on the Clients page." : "This client has no molecules that you work on." }, 400);
-    if (watches.length > 25) return json({ error:"A client pull covers up to 25 molecules at a time. Choose fewer." }, 400);
+    const swift = flagOn(state, "swift_engine"), depth = swift ? SW.DEPTHS[body.depth] || SW.DEPTHS.swift : null, maxMols = swift ? 500 : 25, control = SW.createControl();
+    if (watches.length > maxMols) return json({ error:"A client pull covers up to " + maxMols + " molecules at a time. Choose fewer." }, 400);
     let jobHook = null; const results = new Array(watches.length), progress = watches.map(w => ({ molecule:w.molecule, portfolio:w.portfolio, stage:"waiting", runId:"" })), work = async () => {
     const narrow = [body.humans === true && "humans[mh]", body.caseReports === true && '"case reports"[pt]', body.english === true && "english[lang]"].filter(Boolean);
-    const cfg = withSettings(env, state), aligned = new Map(), basis = clientBasis(state, clientId, body.dateField);
+    const cfg = withSettings(Object.assign(Object.create(env), { SWIFT_SINCE:Date.now(), PULL_HOLD:() => control.hold(), SWIFT_FRESH:Boolean(depth?.refetch) }), state), runEnv = swift ? cfg : env, toSettle = [], aligned = new Map(), basis = clientBasis(state, clientId, body.dateField);
     const filters = requestFilters(body);
     const one = async (w, slot) => {
       progress[slot].stage = "names";
@@ -11387,32 +11524,34 @@ async function apiCore(request, env, path) {
         progress[slot].stage = "pulling";
         // Wide windows (a quarter at a time, or everything at once without dates) mean few searches; a window that holds more than PubMed returns in one go is split automatically.
         const snapshot = { saved:!body.searchMode && !filters, mode:spec.mode, modeLabel:spec.modeLabel, query, term, names, filters:spec.filters, queryVersion:spec.queryVersion, watchId:spec.watchId, client:w.client || "", dateBasis:basis, dateBasisLabel:DATE_BASIS_LABEL[basis], from:allDates ? "" : body.from, to:allDates ? "" : body.to, allDates, by:email, at:new Date().toISOString() };
-        let run = await execute(env, { portfolio:w.portfolio, molecule:w.molecule, query }, body.from, body.to, { mode:"backfill", dateField:basis, force:true, windowDays:allDates ? 40000 : 92, budget:600, snapshot, onRun:id => { progress[slot].runId = id; } });
+        let run = await execute(runEnv, { portfolio:w.portfolio, molecule:w.molecule, query }, body.from, body.to, { mode:"backfill", dateField:basis, force:true, windowDays:allDates ? 40000 : 92, budget:600, snapshot, onRun:id => { progress[slot].runId = id; } });
         // Nothing may be missed: a window that did not reconcile (PubMed's count against what came back) is run again before the answer is given, and it stays on the retry list if it still has gaps.
-        if (!allDates) info = await esearchInfo(cfg, term);
+        if (!allDates) info = await esearchInfo(cfg, term);   // Swift reuses the answer the search began with; the comparison below is always asked afresh
         const pubmedTotal = info?.count ?? null; progress[slot].expected = pubmedTotal;
-        run = await completeRun(env, run.id, { total:pubmedTotal });
+        run = await completeRun(runEnv, run.id, { total:pubmedTotal });
         progress[slot].stage = "checking"; const check = await verifyIds(cfg, run.id, term, pubmedTotal).catch(() => ({ checked:false, filled:0 }));
-        run = (await load(env)).state.runs.find(x => x.id === run.id) || run;
+        run = (await readState(runEnv)).runs.find(x => x.id === run.id) || run;
         if (!isMgr) await write(env, d => { for (const a of d.assignments) if (a.portfolio === w.portfolio && (run.ids || []).includes(a.pmid) && !state.assignments.some(x => x.id === a.id)) { a.reviewer = email; a.pulledBy = email; } });
-        progress[slot].stage = "finishing"; await settleEvidence(env, run.ids);
+        progress[slot].stage = "finishing"; if (swift) toSettle.push(...(run.ids || [])); else await settleEvidence(env, run.ids);   // Swift: full texts wait until every molecule of the pull has its citations
         const wins = run.windows || [], got = uniq(run.ids || []).length, expected = check.listed ?? pubmedTotal ?? run.expected ?? wins.reduce((n, x) => n + (x.expected || 0), 0);
         let pmc = null;
         // Like the PubMed alerts: a publication-date pull also asks for the articles added to PubMed in the same dates. Any the publication-date search
         // did not find (an article whose publication date lies elsewhere) is pulled too and reported apart, so nothing an alert email lists is left out.
         let alertExtra = null;
-        if (!allDates && basis === "pdat" && body.alertCheck !== false) {
+        if (!allDates && ((basis === "pdat" && body.alertCheck !== false) || depth?.allDates)) {
           // 5.0: every PMID of the dates (split, never cut at 2,000); 500 are imported now and the rest are counted as waiting, not as "already held".
-          try { const got0 = await findAllIds(cfg, query, "crdt", body.from, body.to);
-            const cur = (await load(env)).state, have = new Set([...(run.ids || []), ...cur.assignments.filter(a => samePf(w, a.portfolio) && (a.molecules || []).includes(w.molecule) && cur.articles[a.pmid]).map(a => a.pmid)]);
+          try { const got0 = { ids:[], unresolved:[] };
+            // Deep and Audit also search by the other PubMed dates; each part of every one is checked against PubMed's own count.
+            for (const fld of depth?.allDates ? ["crdt", "edat", "mhda", "pdat"].filter(x => x !== basis) : ["crdt"]) { const g = await findAllIds(cfg, query, fld, body.from, body.to); got0.ids.push(...g.ids); got0.unresolved.push(...g.unresolved); }
+            const cur = await readState(cfg), have = new Set([...(run.ids || []), ...cur.assignments.filter(a => samePf(w, a.portfolio) && (a.molecules || []).includes(w.molecule) && cur.articles[a.pmid]).map(a => a.pmid)]);
             const extra = uniq(got0.ids.map(String)).filter(id => /^\d+$/.test(id) && !(run.ids || []).includes(id));
-            const notHeld = extra.filter(id => !have.has(id)), fresh = notHeld.slice(0, 500); let added = 0;
-            if (fresh.length) { const got = await importPmidList(env, fresh.map(pmid => ({ pmid })), w.portfolio, w.molecule, body.to, w.client || ""); added = got.added.length; }
+            const notHeld = extra.filter(id => !have.has(id)), fresh = notHeld.slice(0, swift ? 5000 : 500); let added = 0;
+            if (fresh.length) { const got = await importPmidList(runEnv, fresh.map(pmid => ({ pmid })), w.portfolio, w.molecule, body.to, w.client || ""); added = got.added.length; }
             alertExtra = { found:extra.length, added, already:extra.length - notHeld.length, waiting:notHeld.length - fresh.length, incomplete:got0.unresolved.length, sample:extra.slice(0, 6) }; }
           catch (error) { alertExtra = { error:String(error.message || error).slice(0, 120) }; }
         }
-        if (body.includePmc === true) { try { const hit = await pmcSearch(cfg, names, body.from, body.to, basis), have = new Set([...(run.ids || []), ...Object.keys(state.articles)]), fresh = hit.pmids.filter(id => !have.has(id)).slice(0, 400);
-          let imported = 0; if (fresh.length) { const got = await importPmidList(env, fresh.map(pmid => ({ pmid })), w.portfolio, w.molecule, body.to, w.client || ""); imported = got.added.length; run.ids = [...new Set([...(run.ids || []), ...(got.run?.ids || [])])]; }
+        if (body.includePmc === true || (depth?.pmc && !allDates)) { try { const hit = await pmcSearch(cfg, names, body.from, body.to, basis), have = new Set([...(run.ids || []), ...Object.keys(state.articles)]), fresh = hit.pmids.filter(id => !have.has(id)).slice(0, 400);
+          let imported = 0; if (fresh.length) { const got = await importPmidList(runEnv, fresh.map(pmid => ({ pmid })), w.portfolio, w.molecule, body.to, w.client || ""); imported = got.added.length; run.ids = [...new Set([...(run.ids || []), ...(got.run?.ids || [])])]; }
           pmc = { found:hit.count, checked:hit.checked, withPmid:hit.pmids.length, added:imported }; } catch (error) { pmc = { error:String(error.message || error).slice(0, 120) }; } }
         const site = broadQuery ? await countAny(cfg, termOf(broadQuery)) : null;
         results[slot] = { alertExtra, molecule:w.molecule, portfolio:w.portfolio, runId:run.id, watchId:spec.watchId, saved:!body.searchMode && !filters, mode:spec.mode, modeLabel:spec.modeLabel, dateBasis:basis, dateBasisLabel:DATE_BASIS_LABEL[basis], from:allDates ? "" : body.from, to:allDates ? "" : body.to, queryVersion:spec.queryVersion, translation:info?.translation || "", warnings:info?.warnings || [], recon:run.recon || null, pmc, siteCount:site, missing:wins.reduce((n, x) => n + ((x.missing || []).length), 0), failedWindows:wins.filter(x => x.state === "failed").length, names:full.added.length, count:run.count ?? 0, added:(run.ids || []).filter(id => !before.has(id)).length, expected, retrieved:got, coverage:run.coverage || run.status,
@@ -11420,31 +11559,58 @@ async function apiCore(request, env, path) {
           unexpected:check.recon ? check.recon.unexpected : 0, unexpectedSample:(check.recon?.sets?.unexpected || []).slice(0, 6), linked:check.recon ? check.recon.linked : null, withCitation:check.recon ? check.recon.withCitation : null, expectedSource:check.recon?.expectedSource || "",
           storedIds:got <= 5000 ? uniq(run.ids || []) : null, term, pubmedUrl:"https://pubmed.ncbi.nlm.nih.gov/?term=" + encodeURIComponent(term),
           complete:["reconciled", "zero_results"].includes(run.coverage) && (pubmedTotal == null || got + (run.unavailable || []).length >= pubmedTotal) && !(run.recon && run.recon.missing), gaps:(run.gaps || []).length };
-      } catch (error) { results[slot] = { molecule:w.molecule, portfolio:w.portfolio, error:String(error.message || error).slice(0, 160) }; }
+      } catch (error) { results[slot] = { molecule:w.molecule, portfolio:w.portfolio, ...(error.cancelled ? { cancelled:true } : {}), ...(progress[slot].runId ? { runId:progress[slot].runId } : {}), error:String(error.message || error).slice(0, 160) }; }
     };
     // A few molecules at a time; the shared NCBI gate keeps the request rate within the allowed limit.
-    let nextSlot = 0; await Promise.all(Array.from({ length:Math.min(Math.max(1, Number(env.PULL_LANES ?? 1)), watches.length) }, async () => { while (nextSlot < watches.length) { const slot = nextSlot++; await one(watches[slot], slot); if (jobHook) await jobHook(); } }));
+    await SW.runLanes(watches, swift ? Math.max(1, Math.min(8, Number(env.SWIFT_LANES || 6))) : Math.max(1, Number(env.PULL_LANES ?? 1)), async (w, slot) => {
+      try { await control.hold(); } catch { results[slot] = { molecule:w.molecule, portfolio:w.portfolio, cancelled:true, error:"Cancelled before it started." }; return; }
+      // A pull picked up after a restart keeps the molecules it had already finished.
+      const kept = (resumedPulls.get(String(body.resumeOf || "")) || []).find(r => r && !r.error && r.portfolio === w.portfolio && r.molecule === w.molecule); if (swift && kept) { results[slot] = kept; return; }
+      await one(w, slot); if (jobHook) await jobHook(); });
+    if (control.state === "cancelled") await closeCancelled(env, progress.map(p => p.runId).filter(Boolean), email);
+    if (toSettle.length) await settleEvidence(env, uniq(toSettle));
     if (aligned.size) await write(env, data => { for (const [k, q] of aligned) { const cur = data.watches.find(x => watchKey(x) === k); if (cur && cur.query !== q && q.length <= 1500) commitWatch(data, { ...cur, query:q }, email, "search uses the molecule and its own names only"); } }).catch(() => {});
     const name = clientId === "none" ? "No client" : state.clients.find(c => c.id === clientId).name;
     // Overlapping searches: an article two drugs found is stored and screened once; the per-drug figure follows the client's setting.
     const overlap = overlapOf(state, clientId), oc = overlapCounts(results.filter(r => r && r.storedIds).map(r => ({ molecule:r.molecule, ids:r.storedIds })), m => molOverlap(state, clientId, m));
     for (const r of results) { const o = r && oc.per.get(r.molecule); if (!o) continue; r.shared = o.shared; r.sharedWith = o.sharedWith; r.counted = o.counted; }
     await audit(env, { by:email, action:"pull.client", target:name, detail:{ from:body.from, to:body.to, molecules:results.length, articles:results.reduce((n, r) => n + (r.count || 0), 0), failed:results.filter(r => r.error).length } });
-    return ({ client:name, overlap, overlapLabel:OVERLAP_LABEL[overlap], unique:oc.unique, from:allDates ? "" : body.from, to:allDates ? "" : body.to, allDates, results, complete:results.every(r => r.complete), total:results.reduce((n, r) => n + (r.count || 0), 0), added:results.reduce((n, r) => n + (r.added || 0), 0) });
+    return ({ ...(control.state === "cancelled" ? { cancelled:true } : {}), ...(depth ? { depth:body.depth && SW.DEPTHS[body.depth] ? body.depth : "swift" } : {}), client:name, overlap, overlapLabel:OVERLAP_LABEL[overlap], unique:oc.unique, from:allDates ? "" : body.from, to:allDates ? "" : body.to, allDates, results, complete:results.every(r => r.complete), total:results.reduce((n, r) => n + (r.count || 0), 0), added:results.reduce((n, r) => n + (r.added || 0), 0) });
     };
     if (body.background === true && env.DEFER_EVIDENCE === "1") {
-      const id = crypto.randomUUID(), job = { id, by:email, client:clientId, state:"running", total:watches.length, results, progress, startedAt:Date.now() }; pullJobs.set(id, job);
+      const id = crypto.randomUUID(), job = { id, by:email, client:clientId, state:"running", total:watches.length, results, progress, control, startedAt:Date.now() }; pullJobs.set(id, job);
       for (const [k0, v0] of pullJobs) if (Date.now() - v0.startedAt > 3600000) pullJobs.delete(k0);
       const keep = () => env.BUCKET.put("jobs/pull/" + id + ".json", JSON.stringify({ by:email, state:job.state, total:job.total, results:job.results.map(x => x || null), progress:(job.progress || []).map(p => ({ molecule:p.molecule, stage:p.stage, expected:p.expected ?? null })), payload:job.payload || null, error:job.error || "", at:Date.now() })).catch(() => {});
-      jobHook = async () => { await keep(); await recordJob(env, { id, state:"running" }); }; await keep();
+      let noted = Date.now(); jobHook = async () => { await keep(); if (swift && Date.now() - noted < 30000) return; noted = Date.now(); await recordJob(env, { id, state:control.state === "paused" ? "paused" : "running" }); }; await keep();
       await recordJob(env, { id, by:email, route:"/api/pull-client", body:{ ...body, background:false }, state:"running", startedAt:new Date().toISOString(), molecules:watches.map(w => w.molecule) });
-      work().then(async payload => { job.payload = payload; job.state = "done"; job.finishedAt = Date.now(); await keep(); await recordJob(env, { id, state:"done", finishedAt:new Date().toISOString() }); }).catch(async error => { job.state = "failed"; job.finishedAt = Date.now(); job.error = String(error.message || error).slice(0, 200); await keep(); await recordJob(env, { id, state:"failed", error:job.error }); });
+      work().then(async payload => { job.payload = payload; job.state = control.state === "cancelled" ? "cancelled" : "done"; job.finishedAt = Date.now(); await keep(); await recordJob(env, { id, state:job.state, finishedAt:new Date().toISOString() }); }).catch(async error => { job.state = "failed"; job.finishedAt = Date.now(); job.error = String(error.message || error).slice(0, 200); await keep(); await recordJob(env, { id, state:"failed", error:job.error }); });
       return json({ job:id, total:watches.length });
     }
     // A pull that answers when it ends is listed too, so the Watchlists "Pulling now" card shows it while it runs.
-    const sid = crypto.randomUUID(), sjob = { id:sid, by:email, client:clientId, state:"running", total:watches.length, results, progress, startedAt:Date.now() }; pullJobs.set(sid, sjob); for (const [k0, v0] of pullJobs) if (v0.state !== "running" && Date.now() - v0.startedAt > 3600000) pullJobs.delete(k0);
-    try { const payload = await work(); sjob.state = "done"; sjob.finishedAt = Date.now(); return json(payload); }
+    const sid = resumedPulls.has(String(body.resumeOf || "")) ? String(body.resumeOf) : crypto.randomUUID(), sjob = { id:sid, by:email, client:clientId, state:"running", total:watches.length, results, progress, control, startedAt:Date.now() }; pullJobs.set(sid, sjob); for (const [k0, v0] of pullJobs) if (v0.state !== "running" && Date.now() - v0.startedAt > 3600000) pullJobs.delete(k0);
+    try { const payload = await work(); sjob.payload = payload; sjob.state = payload.cancelled ? "cancelled" : "done"; sjob.finishedAt = Date.now(); return json(payload); }
     catch (error) { sjob.state = "failed"; sjob.error = String(error.message || error).slice(0, 200); sjob.finishedAt = Date.now(); throw error; }
+  }
+  if (path === "/api/pull-control" && viewer) {
+    // Pause, resume or cancel a pull. Takes effect between molecules and between search windows: the part in hand is finished and kept.
+    const id = String(body.id || ""), action = String(body.action || ""), job = pullJobs.get(id), rec = (state.pullJobs || []).find(x => x.id === id), owner = job?.by || rec?.by;
+    if (!["pause", "resume", "cancel"].includes(action)) return json({ error:"Choose pause, resume or cancel." }, 400);
+    if (!flagOn(state, "swift_engine")) return json({ error:"Pausing and cancelling need Swift Search & Pull, which is off." }, 400);
+    if (!owner || (owner !== email && viewer.role !== "manager")) return json({ error:"No such pull." }, 404);
+    if (job && (!job.control || !["running", "paused"].includes(job.state))) return json({ error:"This pull can no longer be changed." }, 409);
+    if (job) { job.control[action](); if (job.control.state !== "cancelled") job.state = job.control.state; await recordJob(env, { id, state:job.control.state === "cancelled" ? "cancelled" : job.control.state }); }
+    else {
+      // The server restarted since: a paused pull is handed to the scheduler, which picks it up on its next round.
+      if (!["paused", "running", "resuming"].includes(rec.state)) return json({ error:"This pull has already ended." }, 409);
+      const next = action === "pause" ? "paused" : action === "cancel" ? "cancelled" : "running";
+      await write(env, d => { const x = (d.pullJobs || []).find(y => y.id === id); if (x) Object.assign(x, { state:next, heartbeat:0 }); });
+    }
+    await audit(env, { by:email, action:"pull." + action, target:id, detail:{ molecules:(rec?.molecules || []).length } });
+    return json({ id, state:job ? job.control.state : action === "pause" ? "paused" : action === "cancel" ? "cancelled" : "running" });
+  }
+  if (path === "/api/swift-status" && viewer) {
+    if (viewer.role !== "manager") return json({ error:"Managers only." }, 403);
+    return json(swiftStatus(env, state));
   }
   if (path === "/api/pull-mine" && viewer) {
     // Data-entry and QC people search PubMed for a molecule and pull the articles into their own queue, in a portfolio they work in. No watchlist is created and nobody else's work is touched.
@@ -12898,7 +13064,7 @@ async function apiCore(request, env, path) {
     const recent = (state.runs || []).filter(r => !mine || mine.has(r.portfolio)).slice(0, 400).sort((a, b) => String(b.time).localeCompare(String(a.time))).slice(0, 60).map(r => { const cid = watchClient.get(r.portfolio + "|" + (r.molecule || "")) || "";
       return { id:r.id, time:r.time || "", client:((state.clients || []).find(c => c.id === cid) || {}).name || "No client", molecule:r.molecule || r.portfolio, mode:r.mode === "monitor" || !r.mode ? "automatic" : "manual", from:r.from, to:r.to, articles:(r.ids || []).length, status:r.coverage === "running" ? (busy ? "running" : "stopped") : r.status === "Failed" || r.coverage === "failed" ? "failed" : !runCompleted(r) ? "partial" : "done", outcome:r.outcome || "", ledger:r.ledger || null, error:String(r.error || "").slice(0, 160) }; });
     const sumOf = k => clients.reduce((n, c) => n + c[k], 0);
-    return json({ at:new Date().toISOString(), ...(viewer.role === "manager" ? { services:await monitoringCentre(env, state) } : {}), continuous:{ on:flagOn(state, "continuous_surveillance"), everyMinutes:surveillanceMinutes(state), last:(state.continuousLog || [])[0] || null, due:continuousDue(state).length, addedToday:(state.continuousLog || []).filter(x => String(x.at).slice(0, 10) === day()).reduce((n, x) => n + (x.added || 0), 0) }, scheduler:{ lastBeatAt:h.lastBeatAt || null, lastFinishedAt:h.lastFinishedAt || null, running:schedLive(h) || scheduledBg.running, lastError:h.lastError || "", autoPull:state.settings?.autoPull !== false, lastCheckAt:probeLog.at || null, checkDue:probeLog.due.length, weekMode:weekMode(state), pulls:(h.pulls || []).slice(0, 12) }, through,
+    return json({ at:new Date().toISOString(), ...(viewer.role === "manager" ? { services:await monitoringCentre(env, state), ...(flagOn(state, "swift_engine") ? { swift:swiftStatus(env, state) } : {}) } : {}), continuous:{ on:flagOn(state, "continuous_surveillance"), everyMinutes:surveillanceMinutes(state), last:(state.continuousLog || [])[0] || null, due:continuousDue(state).length, addedToday:(state.continuousLog || []).filter(x => String(x.at).slice(0, 10) === day()).reduce((n, x) => n + (x.added || 0), 0) }, scheduler:{ lastBeatAt:h.lastBeatAt || null, lastFinishedAt:h.lastFinishedAt || null, running:schedLive(h) || scheduledBg.running, lastError:h.lastError || "", autoPull:state.settings?.autoPull !== false, lastCheckAt:probeLog.at || null, checkDue:probeLog.due.length, weekMode:weekMode(state), pulls:(h.pulls || []).slice(0, 12) }, through,
       totals:{ clients:clients.length, molecules:sumOf("molecules"), done:sumOf("done"), pending:sumOf("pending"), running:sumOf("running"), failed:sumOf("failed"), off:sumOf("off"), pulled:sumOf("pulled"), added:sumOf("added") }, clients, recent });
   }
   if ((path === "/api/scheduler-status" || path === "/api/missed-retry") && viewer) {
@@ -13183,7 +13349,7 @@ async function apiCore(request, env, path) {
       const retry = (state.runs || []).some(r => r.windows?.some(w => w.state === "pending" || windowRetryable(w, { ignoreBackoff:false })));
       const continuous = continuousDue(state).length;
       Object.assign(probeLog, { at:new Date().toISOString(), due, retry, continuous });
-      return json({ due, retry, continuous });
+      return json({ due, retry, continuous, swift:flagOn(state, "swift_engine") });
     }
     if (body.continuous === true && (manager || service)) return json({ results:[], remaining:0, continuous:await continuousPass(env) });
     if (body.background === true && manager) {
@@ -13230,24 +13396,26 @@ async function apiCore(request, env, path) {
     if (plan.length) { schedBegin(body.force === true ? "manual" : "auto");
       for (const { watch, m } of plan) { const e = schedMol(watch); if (e.stage === "done" || e.stage === "failed") { e.stage = "waiting"; } e.windows = e.windowsDone + plan.filter(x => x.watch === watch).length; if (!e.from || m.from < e.from) e.from = m.from; if (!e.to || m.to > e.to) e.to = m.to; }
       for (const { watch } of plan.slice(0, maxWatchesPerRun)) schedMol(watch).stage = "pulling"; }
-    for (const { watch, m } of plan.slice(0, maxWatchesPerRun)) {
+    // Swift takes several molecules side by side (never the same one twice at once); otherwise one after the other, as before.
+    const swiftEnv = withSettings(Object.assign(Object.create(env), { NCBI_BACKGROUND:body.force !== true, SWIFT_SINCE:Date.now() }), st), pullEnv = swiftEnv.SWIFT ? swiftEnv : env, schedLanes = swiftEnv.SWIFT ? Math.max(1, Math.min(8, Number(env.SWIFT_LANES || 6))) : 1;
+    await SW.runLanes(plan.slice(0, maxWatchesPerRun), schedLanes, async ({ watch, m }) => {
       const se = schedMol(watch); schedSession.current = se.key;
       try {
         // The daily pull runs the molecule's saved search exactly as a manual pull does.
         const dspec = watch.molecule ? searchSpec(st, watch, {}) : null, daily = dspec ? dspec.query : "", broad = daily && daily !== watch.query && daily.length <= 1500 ? daily : "";
-        if (dspec && dspec.mode === "pubmed") { const pre = await esearchInfo(withSettings(env, st), searchTerm(daily, m.from, m.to, queryFieldFor(st, watch))), loose = looseNames(dspec, pre?.warnings);
-          if (loose.length) { results.push({ portfolio:watch.portfolio, molecule:watch.molecule || "", from:m.from, to:m.to, error:looseError(loose) }); tries.set(watchKey(watch), looseError(loose)); se.windowsDone++; se.error = looseError(loose).slice(0, 160); continue; } }
+        if (dspec && dspec.mode === "pubmed") { const pre = await esearchInfo(withSettings(pullEnv, st), searchTerm(daily, m.from, m.to, queryFieldFor(st, watch))), loose = looseNames(dspec, pre?.warnings);
+          if (loose.length) { results.push({ portfolio:watch.portfolio, molecule:watch.molecule || "", from:m.from, to:m.to, error:looseError(loose) }); tries.set(watchKey(watch), looseError(loose)); se.windowsDone++; se.error = looseError(loose).slice(0, 160); return; } }
         const current = queryAt(watch,through);
         const effective = broad && current.query === watch.query ? { ...watch, query:broad,
           versions:(watch.versions || [current]).map(v => v.version === current.version ? { ...v, query:broad, derivedFrom:v.query, derivation:"saved search (names, mode and filters) of version " + v.version } : v) } : watch;
-        const held0 = new Set((await load(env)).state.assignments.filter(a => samePf(watch, a.portfolio) && (a.molecules || []).includes(watch.molecule)).map(a => a.pmid));
-        const run0 = await execute(env,effective,m.from,m.to,{ mode:"monitor", dateField:fieldFor(st, watch) }), done0 = slim(run0); results.push(done0);
+        const held0 = new Set((await readState(pullEnv)).assignments.filter(a => samePf(watch, a.portfolio) && (a.molecules || []).includes(watch.molecule)).map(a => a.pmid));
+        const run0 = await execute(pullEnv,effective,m.from,m.to,{ mode:"monitor", dateField:fieldFor(st, watch) }), done0 = slim(run0); results.push(done0);
         tries.set(watchKey(watch), done0.error ? done0.error : "");
         schedSession.lastAt = Date.now(); se.windowsDone++; se.articles += Number(done0.retrieved) || 0; se.added += uniq((run0?.ids || []).map(String)).filter(id => !held0.has(id)).length;
         if (se.windowsDone >= se.windows) se.stage = se.error ? "failed" : "done"; if (done0.error) se.error = String(done0.error).slice(0, 160);
       }
       catch (error) { results.push({ portfolio:watch.portfolio, molecule:watch.molecule || "", from:m.from, to:m.to, error:error.message }); tries.set(watchKey(watch), String(error.message || error)); se.windowsDone++; se.error = String(error.message || error).slice(0, 160); }
-    }
+    }, { keyOf:x => watchKey(x.watch) });
     // Look-back reconciliation, once a day per molecule (flag lookback_reconciliation; before it, only publication-date clients had a 60-day sweep).
     // The saved search is run again over a look-back window on the client's own date basis, split by date and PMID range so no answer is cut at
     // 10,000, and every PMID not stored and linked to the molecule yet is imported. Articles PubMed dates late (crdt clients included) are still pulled.
@@ -13255,15 +13423,19 @@ async function apiCore(request, env, path) {
     if (autoOn) {
       const today = day(), cfgS = withSettings(env, st), done = { ...(st.sweeps || {}) }, swept = [], lookback = flagOn(st, "lookback_reconciliation");
       const due = st.watches.filter(w => w.molecule && isDue(clientOf(w)) && !(only && (only === "none" ? clientOf(w) : clientOf(w) !== only)) && !((w.auto === false || clientPaused(w)) && body.force !== true) && done[watchKey(w)] !== today && (lookback || fieldFor(st, w) === AUTO_FIELD)).slice(0, Number(env.SWEEP_PER_TICK || 25));
-      for (const w of due) {
+      // Swift: nightly 7 days, and 14, 30 or 90 days on the first run of a week, month or quarter; a tier is only marked done when nothing was left over.
+      const tiers = {}, cfgL = Object.assign(Object.create(cfgS), { NCBI_BACKGROUND:body.force !== true });
+      await SW.runLanes(due, cfgS.SWIFT ? schedLanes : 1, async w => {
         try {
-          const r0 = await lookbackSweep(env, cfgS, st, w, through);
+          const tier = cfgS.SWIFT && lookback ? SW.reconTier(st.reconTiers?.[watchKey(w)], today) : { tier:"", days:0 };
+          const r0 = await lookbackSweep(env, cfgL, st, w, through, tier.days);
+          if (tier.tier && !r0.remaining && !r0.incomplete && !r0.error) tiers[watchKey(w)] = SW.reconDone(st.reconTiers?.[watchKey(w)], tier.tier, today);
           // 5.0: a sweep with PMIDs left, a part PubMed could not verify, or an error is not stamped as done: it is due again on the next tick.
           if (!r0.remaining && !r0.incomplete && !r0.error) done[watchKey(w)] = today;
           swept.push({ molecule:w.molecule, portfolio:w.portfolio, ...r0 });
         } catch (error) { swept.push({ molecule:w.molecule, portfolio:w.portfolio, error:String(error.message || error).slice(0, 120) }); }
-      }
-      if (due.length) await write(env, data => { data.sweeps = Object.fromEntries(Object.entries({ ...(data.sweeps || {}), ...done }).filter(([, d]) => d >= addDays(today, -7)));
+      }, { keyOf:watchKey });
+      if (due.length) await write(env, data => { if (Object.keys(tiers).length) data.reconTiers = { ...(data.reconTiers || {}), ...tiers }; data.sweeps = Object.fromEntries(Object.entries({ ...(data.sweeps || {}), ...done }).filter(([, d]) => d >= addDays(today, -7)));
         data.lookbackLog = [{ at:new Date().toISOString(), checked:swept.length, found:swept.reduce((n, x) => n + (x.found || 0), 0), added:swept.reduce((n, x) => n + (x.added || 0), 0), remaining:swept.reduce((n, x) => n + (x.remaining || 0), 0), errors:swept.filter(x => x.error).length,
           molecules:swept.filter(x => x.added || x.error || x.remaining || x.incomplete).map(x => ({ client:x.portfolio, molecule:x.molecule, from:x.from, to:x.to, fields:x.fields, found:x.found || 0, otherDates:x.otherDates || 0, added:x.added || 0, remaining:x.remaining || 0, incomplete:x.incomplete || 0, error:x.error || "", recovered:(x.recovered || []).slice(0, 50) })).slice(0, 40) }, ...(data.lookbackLog || [])].slice(0, 60); });
       for (const x of swept) if (x.added || x.error) results.push({ portfolio:x.portfolio, molecule:x.molecule, sweep:true, added:x.added || 0, error:x.error });
@@ -13283,7 +13455,7 @@ async function apiCore(request, env, path) {
       schedEnd(left0.size, true); }
     else if (schedSession.state === "running" && body.probe !== true && !schedBusy()) schedEnd(0);
     const remaining = Math.max(0, plan.length - maxWatchesPerRun), failed = results.filter(r => r.error), good = results.filter(r => !r.error && r.runId && ["reconciled", "zero_results"].includes(r.coverage)).pop();
-    await resumePullJobs(env).catch(() => []);
+    await resumePullJobs(env, { beside:true }).catch(() => []);
     // The scheduled call only takes a few; the background queue on the host works through the backlog, so the pull schedule is never held up by it.
     // While more batches of the same pull follow at once, the housekeeping waits for the last one, so a big pull is not slowed (and the server kept busy) by it every few seconds.
     const between = remaining > 0;
@@ -14050,7 +14222,7 @@ dialog.cwin[open]{display:grid;grid-template-rows:auto auto minmax(0,1fr)}
 .cw-top{align-items:center;padding:16px 24px 12px;gap:12px 20px}.cw-head{display:grid;grid-template-columns:1fr auto;gap:4px 20px;align-items:center;flex:1 1 520px}.cw-head>div:first-child{min-width:0}.cw-title{max-width:none;font-size:13.5px;margin-top:4px}.cw-status{flex-direction:row!important;align-items:center;gap:8px!important;white-space:nowrap}.cw-status select{min-width:160px}
 .cw-actions{gap:8px;justify-content:flex-end}.cw-actions .btn{padding:8px 14px}
 .cw-more[open]>.cw-menu{display:flex}.cw-menu{right:0}
-#extractbox .card>b,#extractbox .card b:first-child,#extractbox .card strong{font-size:15px!important;line-height:1.3!important;letter-spacing:0!important}.ctry{display:inline-block;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:600;background:#fff4d6;color:#8a5a00;border:1px solid #f0b429;margin-left:6px;white-space:nowrap}.ctry.pt{background:#dff5ec;color:#0b5d4f;border-color:#2fa58f}.ctry.none{background:#fde8e8;color:#9b1c1c;border-color:#e08a8a}.ctry.big{font-size:14px;padding:4px 12px;margin-left:0}.molstrip{display:flex;align-items:center;gap:8px;overflow-x:auto;scrollbar-width:thin;padding:2px;margin:0 0 10px;min-width:0}.molstrip.open{flex-wrap:wrap;overflow:auto;max-height:46vh;padding:10px;border:1px solid var(--border);border-radius:10px;background:var(--card)}.molh{flex:none;font-size:12px;font-weight:600;color:var(--muted)}.molb{flex:none;border:1px solid var(--border);border-radius:8px;background:var(--card);color:var(--fg);font:inherit;font-size:13px;padding:6px 11px;cursor:pointer;white-space:nowrap;max-width:260px;overflow:hidden;text-overflow:ellipsis}.molb[hidden]{display:none}.molb b{color:var(--muted);font-size:inherit;font-variant-numeric:tabular-nums}.molb:hover{border-color:var(--ring)}.molb.on{background:var(--brand);border-color:var(--brand);color:var(--primary-fg)}.molb.on b{color:inherit}.molstrip .linkbtn{flex:none;white-space:nowrap}.molstrip .molfind{flex:1 1 160px;max-width:260px;margin:0}html[data-mw] :is(.molb,.molstrip .linkbtn){min-height:44px}@media(max-width:699px){.molh{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}.molstrip:not(.open){margin-right:-12px;padding-right:12px;scrollbar-width:none}.molstrip .molfind{flex:1 1 100%;max-width:none}}label.check{user-select:none;-webkit-user-select:none}.spset label.check{display:block}.spset label.check b{display:inline;font-size:inherit;letter-spacing:0;font-weight:600}.alcboard{margin:12px 0}.alcbteams{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px;margin-top:8px}.alcbteam{border:1px solid var(--border);border-radius:12px;padding:12px 14px;background:var(--card)}.alcbh{display:flex;justify-content:space-between;align-items:center}.alcbrow{display:flex;justify-content:space-between;gap:8px;padding:5px 0;border-bottom:1px solid var(--border);font-size:13px}.alcbrow:last-child{border-bottom:0}.alcpoolrow{display:flex;gap:12px;align-items:center;flex-wrap:wrap;justify-content:space-between;border:1px solid var(--border);border-radius:12px;padding:10px 14px;margin-top:8px;background:var(--card)}.alcgive{display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:13px}.alcgive input{width:64px}.cwkeys{padding:12px 8px;font-size:11px;line-height:1.6;opacity:.8}.cn-link.on{background:var(--brand-soft);font-weight:600}.srcstrip{position:sticky;bottom:0;z-index:5;background:var(--card);border-top:1px solid var(--border);padding:8px 12px;font-size:12.5px;box-shadow:0 -6px 14px -10px #0d151266;display:none}.srcq{font-style:italic}.orow{border:1px solid var(--border);border-radius:12px;padding:10px 12px;margin-bottom:8px;background:var(--card)}.orow-top{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:6px}.ogrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.oc{display:flex;flex-direction:column;gap:2px;margin:0}.oc input,.oc select{width:100%}.hcpchip{font-size:11px}.cw-nav{order:1}.cw-art{order:2;overflow:auto;padding:14px 16px;border-right:1px solid var(--border);background:var(--card);min-height:0}.cw-main{order:3}.cw-assist{order:4}.cw-body.hasart{grid-template-columns:184px minmax(300px,.9fr) minmax(0,1.1fr) 380px}.cwa-h{display:flex;gap:10px;align-items:center;margin-bottom:6px}.cwa-t{margin:4px 0;font-size:16px;line-height:1.35;letter-spacing:0}.cwa-abs{font-size:13.5px;line-height:1.65;margin-top:8px}mark.srcmark{background:#bfe7d8;color:inherit;border-radius:3px;padding:0 2px;outline:2px solid #2fa58f}#cwartbtn.on{background:var(--brand-soft)}@media(max-width:1250px){#cwartbtn,.cw-art{display:none!important}}.wlsch{display:flex;gap:10px;align-items:end;flex-wrap:wrap}.wltools .ccreasons{margin-top:8px}.ftsec{margin-bottom:10px}.ftsh{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);font-weight:600;margin:8px 0 2px}.ftsec p{margin:0 0 6px}.ftbody{max-width:100%;overflow-wrap:anywhere}.cwsaved{font-size:12px;color:var(--muted);margin-right:8px;white-space:nowrap}.cwsaved.ok{color:var(--green)}.cwsaved.work{color:var(--amber)}.cwsaved.bad{color:var(--red);font-weight:600}.cwprog{padding:6px 8px 10px;margin-bottom:6px;border-bottom:1px solid var(--border)}.cnp{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:8px;flex:none;border:2px solid var(--border);background:transparent}.cnp.done{background:#2fa58f;border-color:#2fa58f}.cnp.part{background:linear-gradient(90deg,#d9822b 50%,transparent 50%);border-color:#d9822b}.cnp.none{border-color:#c0392b}.cnp.opt{border-color:var(--border);opacity:.6}.cn-link{display:flex;align-items:center;justify-content:flex-start;text-align:left}.cn-link span{margin-left:auto}.wlgrid{display:grid;grid-template-columns:260px 1fr;gap:16px;align-items:start;margin-top:12px}@media(max-width:860px){.wlgrid{grid-template-columns:1fr}}.wlrail{display:flex;flex-direction:column;gap:6px;position:sticky;top:8px}.wlci{display:flex;align-items:center;gap:10px;text-align:left;border:1px solid var(--border);background:var(--card);border-radius:12px;padding:9px 10px;cursor:pointer}.wlci.on{border-color:var(--primary);background:var(--brand-soft)}.wlci-t{display:flex;flex-direction:column;min-width:0;flex:1}.wlci-t b{font-size:14px;letter-spacing:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.wldot{width:9px;height:9px;border-radius:50%;flex:none}.wlhead{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.wlmain{min-width:0}.appanel{border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin:12px 0;background:var(--panel,#fff)}.livepull{flex:none;display:inline-flex;align-items:center;gap:6px;margin-left:8px;padding:5px 11px;border-radius:999px;border:1px solid #0e6a5d33;background:#e6f4f1;color:#0e6a5d;font:600 12.5px/1.2 inherit;cursor:pointer;white-space:nowrap;max-width:min(260px,40vw);overflow:hidden;text-overflow:ellipsis}.livepull[hidden]{display:none}.livepull::before{content:"";flex:none;width:8px;height:8px;border-radius:50%;background:#0e6a5d;animation:lpPulse 1.4s ease-in-out infinite}.livepull.fin{background:#eaf6ee;color:#1a7f37;border-color:#1a7f3733}.livepull.fin::before{background:#1a7f37;animation:none}@keyframes lpPulse{0%,100%{opacity:1}50%{opacity:.25}}@media (prefers-reduced-motion:reduce){.livepull::before{animation:none}}.bg-runs{display:grid;gap:4px;margin:6px 0 14px}.bg-run{display:flex;gap:10px;flex-wrap:wrap;font-size:13px;padding:6px 10px;border-radius:8px;background:var(--panel,#fff);border:1px solid var(--line)}.bg-run b{font-variant-numeric:tabular-nums}.bg-tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:0 0 14px}.bg-tile{border:1px solid var(--line);border-radius:12px;padding:12px 14px;background:var(--panel,#fff)}.bg-tile b{display:block;font-size:26px;font-variant-numeric:tabular-nums;line-height:1.2}.bg-tile.warn b{color:var(--amber,#b26b00)}.bg-tile.bad b{color:var(--red,#c0392b)}.bg-tile.run b{color:#0e6a5d}.bg-c{border:1px solid var(--line);border-radius:12px;margin:0 0 12px;background:var(--panel,#fff);overflow:hidden}.bg-ch{display:flex;gap:10px 16px;align-items:center;flex-wrap:wrap;padding:12px 16px}.bg-ch h3{margin:0;font-size:16px}.bg-ch .figs{display:flex;gap:6px;flex-wrap:wrap;margin-left:auto}.bg-bar{display:flex;height:6px;background:var(--line)}.bg-bar i{display:block;height:100%}.bg-c .tablewrap{margin:0;border:0;border-top:1px solid var(--line);border-radius:0}.bg-st{display:inline-flex;align-items:center;gap:6px;font-weight:600;font-size:13px}.bg-st::before{content:"";width:8px;height:8px;border-radius:50%;background:currentColor}.bg-st.done{color:#1a7f37}.bg-st.pending{color:#b26b00}.bg-st.failed{color:#c0392b}.bg-st.running{color:#0e6a5d}.bg-st.off{color:var(--muted,#6b7280)}.bg-n{font-variant-numeric:tabular-nums;text-align:right}.linkbtn{background:none;border:0;padding:0;color:var(--blue,#1a56db);cursor:pointer;font:inherit;text-decoration:underline;text-underline-offset:2px}.amchip{display:inline-block;padding:1px 8px;border-radius:99px;background:var(--blue-soft,#e8f0fe);color:var(--blue,#1a56db);font-size:12px;line-height:1.6;margin:2px 4px 2px 0;max-width:100%;overflow-wrap:anywhere}.am-h{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;margin-bottom:6px}.emx{margin-top:6px;padding:6px 8px;border-radius:8px;background:var(--amber-soft,#fff4d6)}.plv{border:1px solid var(--line);border-left:4px solid #0e6a5d;border-radius:12px;padding:12px 16px;margin:12px 0;background:var(--panel,#fff)}.plv.fin{border-left-color:#2fa58f}.plv.bad{border-left-color:#c0392b}.plv-h{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.plv-h b{font-size:15px}.plv-tot{margin-left:auto;font-variant-numeric:tabular-nums;font-weight:700}.plv-bar{height:6px;border-radius:99px;background:var(--line);margin:8px 0 6px;overflow:hidden}.plv-bar i{display:block;height:100%;background:#0e6a5d;transition:width .4s}.plv-m{display:grid;grid-template-columns:minmax(120px,1.4fr) 2fr auto;gap:4px 12px;font-size:13px;align-items:baseline}.plv-m .n{text-align:right;font-variant-numeric:tabular-nums;font-weight:600}.plv-m details{grid-column:1/-1}@media (prefers-reduced-motion:reduce){.plv-bar i{transition:none}}.ap-top{display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start}.ap-when{display:flex;flex-direction:column;gap:2px;flex:1 1 260px;min-width:0}.ap-big{font-size:20px;line-height:1.25;letter-spacing:0}.ap-side{display:flex;flex-direction:column;gap:6px;flex:1 1 260px;font-size:14px}.ap-btns{display:flex;gap:6px;flex-wrap:wrap;margin-top:2px}.ap-issues{list-style:none;margin:12px 0 0;padding:0;display:flex;flex-direction:column;gap:6px}.ap-issues li{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:8px 10px;border-radius:8px;border-left:4px solid var(--line);background:var(--soft,#f5f7f8);font-size:14px}.ap-issues li>span:first-child{flex:1 1 240px}.ap-issues li.ap-red{border-left:4px solid #c0392b!important;background:rgba(192,57,43,.08)!important}.ap-issues li.ap-amber{border-left:4px solid #d9822b!important;background:rgba(217,130,43,.10)!important}.ap-issues li.ap-blue{border-left:4px solid #2f6fb5!important;background:rgba(47,111,181,.08)!important}.ap-fix{display:flex;gap:6px}.ap-ok{margin-top:12px;padding:8px 10px;border-radius:8px;border-left:4px solid var(--green,#2fa58f);background:var(--soft,#f5f7f8);font-size:14px}.ap-form{margin-top:14px;padding-top:12px;border-top:1px solid var(--line)}.ap-fields{display:flex;gap:10px;flex-wrap:wrap;align-items:end}.ap-fields .fl input,.ap-fields .fl select{min-height:40px}.ap-help{margin-top:8px}.ap-week{display:flex;flex-direction:column;justify-content:flex-end;min-height:40px}@media (max-width:640px){.ap-big{font-size:17px}.ap-fields .fl{flex:1 1 45%}.ap-fields .btn{flex:1 1 100%}}.wlbulk{display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:var(--brand-soft);border-radius:10px;padding:8px 12px;margin-bottom:8px}.wlname{border:0;background:none;padding:0;cursor:pointer;text-align:left;color:var(--fg)}.wlname b{font-size:14px;letter-spacing:0}.wltbl td{vertical-align:middle;padding-left:6px;padding-right:6px}.wltbl th{padding-left:6px;padding-right:6px}.wltbl td.sub{max-width:140px}.wladd{margin-top:14px;border:1px solid var(--border);border-radius:12px;padding:10px 14px;background:var(--card)}.wladd>summary{cursor:pointer}#wldlg h4{font-size:13px;letter-spacing:0}#cmdk{width:min(620px,94vw);padding:0;border:1px solid var(--border);border-radius:14px;margin-top:12vh;overflow:hidden}#cmdk::backdrop{background:#0d151a66}#cmdq{width:100%;border:0;border-bottom:1px solid var(--border);border-radius:0;padding:14px 16px;font-size:15px;outline:none;background:var(--card)}#cmdlist{max-height:46vh;overflow:auto;padding:6px}.cmdg{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);padding:8px 8px 3px}.cmdrow{display:block;width:100%;text-align:left;border:0;background:none;padding:8px 10px;border-radius:9px;cursor:pointer;font-size:14px}.cmdrow.on,.cmdrow:hover{background:var(--brand-soft)}.mrpanel table{font-size:12px}.mrpanel th,.mrpanel td{padding:6px 7px}.mrpanel th{letter-spacing:0;text-transform:none;font-size:11px}.basisseg{display:flex;border:1px solid var(--border);border-radius:10px;overflow:hidden;user-select:none;-webkit-user-select:none;max-width:100%}.basisseg label{position:relative;display:block;flex:1 1 auto;padding:7px 10px;cursor:pointer;border-right:1px solid var(--border);margin:0;background:var(--card)}.basisseg label:last-child{border-right:0}.basisseg input{position:absolute;opacity:0;pointer-events:none}.basisseg label span{display:flex;flex-direction:column;gap:1px;line-height:1.25}.basisseg label b{font-size:13px;font-weight:600}.basisseg label small{font-size:11px;color:var(--muted)}.basisseg label:has(input:checked) small{color:inherit;opacity:.9}.basisseg label:has(input:checked){background:#0e6a5d;color:#fff}.basisseg label:has(input:focus-visible){outline:2px solid #f0b429;outline-offset:-2px}.basisseg.off label{cursor:not-allowed;background:var(--accent)}.basisseg.off{border-style:dashed}#dispo label.check b{font-size:14px;line-height:1.3;letter-spacing:0;display:inline;font-weight:600}#rvnav .rvpos{font-size:13px;white-space:nowrap}#rvnav .rvpos b{font-size:15px}.csec label{justify-content:flex-end}.csec .lbl{min-height:20px;flex-wrap:nowrap;white-space:normal}.pdot{font-size:11px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;padding:1px 6px;border-radius:999px;background:var(--amber-soft,#fbecd0);color:var(--amber);white-space:nowrap}
+#extractbox .card>b,#extractbox .card b:first-child,#extractbox .card strong{font-size:15px!important;line-height:1.3!important;letter-spacing:0!important}.pctl{display:inline-flex;gap:6px;flex-wrap:wrap}.pctl.end{margin-left:auto}.plv-h .pctl{flex-basis:100%}.swal{margin:0 0 10px;padding-left:18px}@media(max-width:699px){.pctl .btn{min-height:44px;flex:1 1 120px}#cpdepth{min-height:44px;font-size:16px;width:100%;max-width:100%;min-width:0}label:has(>#cpdepth){flex:1 1 100%;min-width:0}}.ctry{display:inline-block;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:600;background:#fff4d6;color:#8a5a00;border:1px solid #f0b429;margin-left:6px;white-space:nowrap}.ctry.pt{background:#dff5ec;color:#0b5d4f;border-color:#2fa58f}.ctry.none{background:#fde8e8;color:#9b1c1c;border-color:#e08a8a}.ctry.big{font-size:14px;padding:4px 12px;margin-left:0}.molstrip{display:flex;align-items:center;gap:8px;overflow-x:auto;scrollbar-width:thin;padding:2px;margin:0 0 10px;min-width:0}.molstrip.open{flex-wrap:wrap;overflow:auto;max-height:46vh;padding:10px;border:1px solid var(--border);border-radius:10px;background:var(--card)}.molh{flex:none;font-size:12px;font-weight:600;color:var(--muted)}.molb{flex:none;border:1px solid var(--border);border-radius:8px;background:var(--card);color:var(--fg);font:inherit;font-size:13px;padding:6px 11px;cursor:pointer;white-space:nowrap;max-width:260px;overflow:hidden;text-overflow:ellipsis}.molb[hidden]{display:none}.molb b{color:var(--muted);font-size:inherit;font-variant-numeric:tabular-nums}.molb:hover{border-color:var(--ring)}.molb.on{background:var(--brand);border-color:var(--brand);color:var(--primary-fg)}.molb.on b{color:inherit}.molstrip .linkbtn{flex:none;white-space:nowrap}.molstrip .molfind{flex:1 1 160px;max-width:260px;margin:0}html[data-mw] :is(.molb,.molstrip .linkbtn){min-height:44px}@media(max-width:699px){.molh{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}.molstrip:not(.open){margin-right:-12px;padding-right:12px;scrollbar-width:none}.molstrip .molfind{flex:1 1 100%;max-width:none}}label.check{user-select:none;-webkit-user-select:none}.spset label.check{display:block}.spset label.check b{display:inline;font-size:inherit;letter-spacing:0;font-weight:600}.alcboard{margin:12px 0}.alcbteams{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px;margin-top:8px}.alcbteam{border:1px solid var(--border);border-radius:12px;padding:12px 14px;background:var(--card)}.alcbh{display:flex;justify-content:space-between;align-items:center}.alcbrow{display:flex;justify-content:space-between;gap:8px;padding:5px 0;border-bottom:1px solid var(--border);font-size:13px}.alcbrow:last-child{border-bottom:0}.alcpoolrow{display:flex;gap:12px;align-items:center;flex-wrap:wrap;justify-content:space-between;border:1px solid var(--border);border-radius:12px;padding:10px 14px;margin-top:8px;background:var(--card)}.alcgive{display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:13px}.alcgive input{width:64px}.cwkeys{padding:12px 8px;font-size:11px;line-height:1.6;opacity:.8}.cn-link.on{background:var(--brand-soft);font-weight:600}.srcstrip{position:sticky;bottom:0;z-index:5;background:var(--card);border-top:1px solid var(--border);padding:8px 12px;font-size:12.5px;box-shadow:0 -6px 14px -10px #0d151266;display:none}.srcq{font-style:italic}.orow{border:1px solid var(--border);border-radius:12px;padding:10px 12px;margin-bottom:8px;background:var(--card)}.orow-top{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:6px}.ogrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.oc{display:flex;flex-direction:column;gap:2px;margin:0}.oc input,.oc select{width:100%}.hcpchip{font-size:11px}.cw-nav{order:1}.cw-art{order:2;overflow:auto;padding:14px 16px;border-right:1px solid var(--border);background:var(--card);min-height:0}.cw-main{order:3}.cw-assist{order:4}.cw-body.hasart{grid-template-columns:184px minmax(300px,.9fr) minmax(0,1.1fr) 380px}.cwa-h{display:flex;gap:10px;align-items:center;margin-bottom:6px}.cwa-t{margin:4px 0;font-size:16px;line-height:1.35;letter-spacing:0}.cwa-abs{font-size:13.5px;line-height:1.65;margin-top:8px}mark.srcmark{background:#bfe7d8;color:inherit;border-radius:3px;padding:0 2px;outline:2px solid #2fa58f}#cwartbtn.on{background:var(--brand-soft)}@media(max-width:1250px){#cwartbtn,.cw-art{display:none!important}}.wlsch{display:flex;gap:10px;align-items:end;flex-wrap:wrap}.wltools .ccreasons{margin-top:8px}.ftsec{margin-bottom:10px}.ftsh{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);font-weight:600;margin:8px 0 2px}.ftsec p{margin:0 0 6px}.ftbody{max-width:100%;overflow-wrap:anywhere}.cwsaved{font-size:12px;color:var(--muted);margin-right:8px;white-space:nowrap}.cwsaved.ok{color:var(--green)}.cwsaved.work{color:var(--amber)}.cwsaved.bad{color:var(--red);font-weight:600}.cwprog{padding:6px 8px 10px;margin-bottom:6px;border-bottom:1px solid var(--border)}.cnp{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:8px;flex:none;border:2px solid var(--border);background:transparent}.cnp.done{background:#2fa58f;border-color:#2fa58f}.cnp.part{background:linear-gradient(90deg,#d9822b 50%,transparent 50%);border-color:#d9822b}.cnp.none{border-color:#c0392b}.cnp.opt{border-color:var(--border);opacity:.6}.cn-link{display:flex;align-items:center;justify-content:flex-start;text-align:left}.cn-link span{margin-left:auto}.wlgrid{display:grid;grid-template-columns:260px 1fr;gap:16px;align-items:start;margin-top:12px}@media(max-width:860px){.wlgrid{grid-template-columns:1fr}}.wlrail{display:flex;flex-direction:column;gap:6px;position:sticky;top:8px}.wlci{display:flex;align-items:center;gap:10px;text-align:left;border:1px solid var(--border);background:var(--card);border-radius:12px;padding:9px 10px;cursor:pointer}.wlci.on{border-color:var(--primary);background:var(--brand-soft)}.wlci-t{display:flex;flex-direction:column;min-width:0;flex:1}.wlci-t b{font-size:14px;letter-spacing:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.wldot{width:9px;height:9px;border-radius:50%;flex:none}.wlhead{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.wlmain{min-width:0}.appanel{border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin:12px 0;background:var(--panel,#fff)}.livepull{flex:none;display:inline-flex;align-items:center;gap:6px;margin-left:8px;padding:5px 11px;border-radius:999px;border:1px solid #0e6a5d33;background:#e6f4f1;color:#0e6a5d;font:600 12.5px/1.2 inherit;cursor:pointer;white-space:nowrap;max-width:min(260px,40vw);overflow:hidden;text-overflow:ellipsis}.livepull[hidden]{display:none}.livepull::before{content:"";flex:none;width:8px;height:8px;border-radius:50%;background:#0e6a5d;animation:lpPulse 1.4s ease-in-out infinite}.livepull.fin{background:#eaf6ee;color:#1a7f37;border-color:#1a7f3733}.livepull.fin::before{background:#1a7f37;animation:none}@keyframes lpPulse{0%,100%{opacity:1}50%{opacity:.25}}@media (prefers-reduced-motion:reduce){.livepull::before{animation:none}}.bg-runs{display:grid;gap:4px;margin:6px 0 14px}.bg-run{display:flex;gap:10px;flex-wrap:wrap;font-size:13px;padding:6px 10px;border-radius:8px;background:var(--panel,#fff);border:1px solid var(--line)}.bg-run b{font-variant-numeric:tabular-nums}.bg-tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:0 0 14px}.bg-tile{border:1px solid var(--line);border-radius:12px;padding:12px 14px;background:var(--panel,#fff)}.bg-tile b{display:block;font-size:26px;font-variant-numeric:tabular-nums;line-height:1.2}.bg-tile.warn b{color:var(--amber,#b26b00)}.bg-tile.bad b{color:var(--red,#c0392b)}.bg-tile.run b{color:#0e6a5d}.bg-c{border:1px solid var(--line);border-radius:12px;margin:0 0 12px;background:var(--panel,#fff);overflow:hidden}.bg-ch{display:flex;gap:10px 16px;align-items:center;flex-wrap:wrap;padding:12px 16px}.bg-ch h3{margin:0;font-size:16px}.bg-ch .figs{display:flex;gap:6px;flex-wrap:wrap;margin-left:auto}.bg-bar{display:flex;height:6px;background:var(--line)}.bg-bar i{display:block;height:100%}.bg-c .tablewrap{margin:0;border:0;border-top:1px solid var(--line);border-radius:0}.bg-st{display:inline-flex;align-items:center;gap:6px;font-weight:600;font-size:13px}.bg-st::before{content:"";width:8px;height:8px;border-radius:50%;background:currentColor}.bg-st.done{color:#1a7f37}.bg-st.pending{color:#b26b00}.bg-st.failed{color:#c0392b}.bg-st.running{color:#0e6a5d}.bg-st.off{color:var(--muted,#6b7280)}.bg-n{font-variant-numeric:tabular-nums;text-align:right}.linkbtn{background:none;border:0;padding:0;color:var(--blue,#1a56db);cursor:pointer;font:inherit;text-decoration:underline;text-underline-offset:2px}.amchip{display:inline-block;padding:1px 8px;border-radius:99px;background:var(--blue-soft,#e8f0fe);color:var(--blue,#1a56db);font-size:12px;line-height:1.6;margin:2px 4px 2px 0;max-width:100%;overflow-wrap:anywhere}.am-h{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;margin-bottom:6px}.emx{margin-top:6px;padding:6px 8px;border-radius:8px;background:var(--amber-soft,#fff4d6)}.plv{border:1px solid var(--line);border-left:4px solid #0e6a5d;border-radius:12px;padding:12px 16px;margin:12px 0;background:var(--panel,#fff)}.plv.fin{border-left-color:#2fa58f}.plv.bad{border-left-color:#c0392b}.plv-h{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.plv-h b{font-size:15px}.plv-tot{margin-left:auto;font-variant-numeric:tabular-nums;font-weight:700}.plv-bar{height:6px;border-radius:99px;background:var(--line);margin:8px 0 6px;overflow:hidden}.plv-bar i{display:block;height:100%;background:#0e6a5d;transition:width .4s}.plv-m{display:grid;grid-template-columns:minmax(120px,1.4fr) 2fr auto;gap:4px 12px;font-size:13px;align-items:baseline}.plv-m .n{text-align:right;font-variant-numeric:tabular-nums;font-weight:600}.plv-m details{grid-column:1/-1}@media (prefers-reduced-motion:reduce){.plv-bar i{transition:none}}.ap-top{display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start}.ap-when{display:flex;flex-direction:column;gap:2px;flex:1 1 260px;min-width:0}.ap-big{font-size:20px;line-height:1.25;letter-spacing:0}.ap-side{display:flex;flex-direction:column;gap:6px;flex:1 1 260px;font-size:14px}.ap-btns{display:flex;gap:6px;flex-wrap:wrap;margin-top:2px}.ap-issues{list-style:none;margin:12px 0 0;padding:0;display:flex;flex-direction:column;gap:6px}.ap-issues li{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:8px 10px;border-radius:8px;border-left:4px solid var(--line);background:var(--soft,#f5f7f8);font-size:14px}.ap-issues li>span:first-child{flex:1 1 240px}.ap-issues li.ap-red{border-left:4px solid #c0392b!important;background:rgba(192,57,43,.08)!important}.ap-issues li.ap-amber{border-left:4px solid #d9822b!important;background:rgba(217,130,43,.10)!important}.ap-issues li.ap-blue{border-left:4px solid #2f6fb5!important;background:rgba(47,111,181,.08)!important}.ap-fix{display:flex;gap:6px}.ap-ok{margin-top:12px;padding:8px 10px;border-radius:8px;border-left:4px solid var(--green,#2fa58f);background:var(--soft,#f5f7f8);font-size:14px}.ap-form{margin-top:14px;padding-top:12px;border-top:1px solid var(--line)}.ap-fields{display:flex;gap:10px;flex-wrap:wrap;align-items:end}.ap-fields .fl input,.ap-fields .fl select{min-height:40px}.ap-help{margin-top:8px}.ap-week{display:flex;flex-direction:column;justify-content:flex-end;min-height:40px}@media (max-width:640px){.ap-big{font-size:17px}.ap-fields .fl{flex:1 1 45%}.ap-fields .btn{flex:1 1 100%}}.wlbulk{display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:var(--brand-soft);border-radius:10px;padding:8px 12px;margin-bottom:8px}.wlname{border:0;background:none;padding:0;cursor:pointer;text-align:left;color:var(--fg)}.wlname b{font-size:14px;letter-spacing:0}.wltbl td{vertical-align:middle;padding-left:6px;padding-right:6px}.wltbl th{padding-left:6px;padding-right:6px}.wltbl td.sub{max-width:140px}.wladd{margin-top:14px;border:1px solid var(--border);border-radius:12px;padding:10px 14px;background:var(--card)}.wladd>summary{cursor:pointer}#wldlg h4{font-size:13px;letter-spacing:0}#cmdk{width:min(620px,94vw);padding:0;border:1px solid var(--border);border-radius:14px;margin-top:12vh;overflow:hidden}#cmdk::backdrop{background:#0d151a66}#cmdq{width:100%;border:0;border-bottom:1px solid var(--border);border-radius:0;padding:14px 16px;font-size:15px;outline:none;background:var(--card)}#cmdlist{max-height:46vh;overflow:auto;padding:6px}.cmdg{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);padding:8px 8px 3px}.cmdrow{display:block;width:100%;text-align:left;border:0;background:none;padding:8px 10px;border-radius:9px;cursor:pointer;font-size:14px}.cmdrow.on,.cmdrow:hover{background:var(--brand-soft)}.mrpanel table{font-size:12px}.mrpanel th,.mrpanel td{padding:6px 7px}.mrpanel th{letter-spacing:0;text-transform:none;font-size:11px}.basisseg{display:flex;border:1px solid var(--border);border-radius:10px;overflow:hidden;user-select:none;-webkit-user-select:none;max-width:100%}.basisseg label{position:relative;display:block;flex:1 1 auto;padding:7px 10px;cursor:pointer;border-right:1px solid var(--border);margin:0;background:var(--card)}.basisseg label:last-child{border-right:0}.basisseg input{position:absolute;opacity:0;pointer-events:none}.basisseg label span{display:flex;flex-direction:column;gap:1px;line-height:1.25}.basisseg label b{font-size:13px;font-weight:600}.basisseg label small{font-size:11px;color:var(--muted)}.basisseg label:has(input:checked) small{color:inherit;opacity:.9}.basisseg label:has(input:checked){background:#0e6a5d;color:#fff}.basisseg label:has(input:focus-visible){outline:2px solid #f0b429;outline-offset:-2px}.basisseg.off label{cursor:not-allowed;background:var(--accent)}.basisseg.off{border-style:dashed}#dispo label.check b{font-size:14px;line-height:1.3;letter-spacing:0;display:inline;font-weight:600}#rvnav .rvpos{font-size:13px;white-space:nowrap}#rvnav .rvpos b{font-size:15px}.csec label{justify-content:flex-end}.csec .lbl{min-height:20px;flex-wrap:nowrap;white-space:normal}.pdot{font-size:11px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;padding:1px 6px;border-radius:999px;background:var(--amber-soft,#fbecd0);color:var(--amber);white-space:nowrap}
 .serbar{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:14px 18px;margin-bottom:16px}.serhead{display:flex;flex-wrap:wrap;gap:4px 12px;align-items:baseline;margin-bottom:10px}
 .serchips{display:flex;flex-wrap:wrap;gap:8px}.serchip{display:inline-flex;cursor:pointer}.serchip input{position:absolute;opacity:0;pointer-events:none}.serchip span{padding:6px 14px;border:1px solid var(--border);border-radius:999px;font-size:13px;text-transform:capitalize;background:var(--bg)}.serchip input:checked+span{background:var(--red);border-color:var(--red);color:#fff}.serchip input:focus-visible+span{box-shadow:0 0 0 3px #b4232a33}
 .cw-tabs{overflow-x:auto;scrollbar-width:none}.cw-tab{white-space:nowrap;font-size:12.5px;padding:7px 12px;flex:0 0 auto}
@@ -16798,7 +16970,7 @@ function bgServicesHtml(m){if(!m||!m.services)return "";const nf=v=>v==null?"":N
   const dead=dl.length?table(["Kind","What","Tries","Last error","Since",""],dl.slice(0,50).map(x=>[esc(x.kind),esc(x.what),x.attempts==null?"":String(x.attempts),'<span class="sub">'+esc(x.error)+'</span>',x.since?esc(istT(x.since)):"",go(x.open)]),"")+(dl.length>50?'<p class="sub">Showing 50 of '+dl.length+'.</p>':""):'<div class="sub">Nothing has stopped retrying.</div>';
   const cad='<form class="row" data-route="surveillance-cadence" style="gap:8px;align-items:center;margin-top:8px"><label class="sub">Continuous discovery every <input name="minutes" type="number" min="5" max="1440" value="'+esc(String(m.cadenceMinutes||15))+'" style="width:5em"> minutes</label><button class="btn outline sm">Save</button><span class="sub">Client pull times are not changed by this. It applies when continuous surveillance is switched on in Settings.</span></form>';
   return panel("Monitoring centre",'<div class="sub" style="margin-bottom:6px">'+m.services.length+' services · '+(bad?'<b style="color:var(--red)">'+bad+' failing</b>':"none failing")+(warn?' · '+warn+' need a look':"")+' · checked '+esc(istT(m.at))+'</div>'+table(["Service","State","Last heartbeat","Last success","Next run","Queue","Retries","Failure","Last run took",""],rows,"")+'<h3 class="mqh" style="margin:10px 0 2px">Stopped retrying ('+dl.length+')</h3>'+dead+cad,"Every timed job of the server in one place. A count waits in the queue; retries are work that failed and is tried again.");}
-function bgHtml(){const core=bgHtmlCore(),d=bgState.data;return (d&&!d.error&&d.services?bgServicesHtml(d.services):"")+core;}
+function bgHtml(){const core=bgHtmlCore(),d=bgState.data;return (d&&!d.error&&d.swift?bgSwiftHtml(d.swift):"")+(d&&!d.error&&d.services?bgServicesHtml(d.services):"")+core;}
 function bgHtmlCore(){const d=bgState.data;if(!d)return '<div class="skel"></div>';if(d.error)return '<div class="empty" style="color:var(--red)">'+esc(d.error)+'</div>';
   const nf=v=>Number(v||0).toLocaleString("en-IN"),t=d.totals,when=x=>x?istT(x):"never",slot=x=>{if(!x)return "not yet";const p=x.split(" ");return esc(istT(p[0]+"T"+p[1]+":00+05:30"));};
   const tile=(k,label,n,sub)=>'<div class="bg-tile '+k+'"><span class="sub">'+label+'</span><b>'+nf(n)+'</b>'+(sub?'<span class="sub">'+sub+'</span>':"")+'</div>';
@@ -17138,13 +17310,21 @@ async function loadFlags(){const box=$("flagbox");if(!box)return;
     box.querySelectorAll("[data-flag]").forEach(el=>el.onchange=async()=>{try{await api("feature-flags",{id:el.dataset.flag,on:el.checked});message("Saved. The change is in the audit trail.");await refresh();}catch(e){message(e.message,true);el.checked=!el.checked;}});
   }catch(e){box.innerHTML='<div class="sub">'+esc(e.message)+'</div>';}}
 function pmErr(e){e=String(e||"");const m=/HTTP (429|5\d\d)/.exec(e);return m?"PubMed was unavailable (HTTP "+m[1]+"). These days are tried again by the next automatic pull, or now with Pull now.":e;}
+function pullCtl(id,state,cls){return '<span class="pctl'+(cls?" "+cls:"")+'">'+(state==="paused"?'<button type="button" class="btn outline sm" data-pctl="'+esc(id)+'" data-pact="resume">Resume</button>':'<button type="button" class="btn outline sm" data-pctl="'+esc(id)+'" data-pact="pause">Pause</button>')+'<button type="button" class="btn outline sm" data-pctl="'+esc(id)+'" data-pact="cancel">Cancel</button></span>';}
+document.addEventListener("click",async ev=>{const b=ev.target.closest&&ev.target.closest("[data-pctl]");if(!b)return;const act=b.dataset.pact;
+  if(act==="cancel"&&!confirm("Cancel this pull? Articles already stored are kept. Dates not searched yet stay listed as not done."))return;
+  b.disabled=true;try{const r=await api("pull-control",{id:b.dataset.pctl,action:act});message(r.state==="paused"?"Paused. The part in hand is finished first.":r.state==="cancelled"?"Cancelled. Everything stored so far is kept.":"Resumed.");wlPullsSoon();}catch(e){message(e.message,true);}b.disabled=false;});
+// Swift Search & Pull: how PubMed is answering and how far behind discovery is (managers, Background tasks).
+function bgSwiftHtml(w){const sec=v=>v==null?"-":(v/1000).toFixed(1)+" s",nf=v=>Number(v||0).toLocaleString("en-IN"),n=w.ncbi,k=w.shared,cell=(l,v,x)=>'<div class="bg-tile"><span class="sub">'+l+'</span><b>'+v+'</b><span class="sub">'+x+'</span></div>';
+  return panel("Swift Search & Pull",(w.alerts.length?'<ul class="swal">'+w.alerts.map(a=>'<li>'+esc(a)+'</li>').join("")+'</ul>':'<div class="sub" style="margin-bottom:6px">'+badge("No problems","green")+'</div>')+
+    '<div class="bg-tiles">'+cell("PubMed answers in",sec(n.medianMs),"95 of 100 within "+sec(n.p95Ms))+cell("Requests sent",nf(n.sent),"at most "+n.perSecond+" a second")+cell("Waiting for a turn",nf(n.waiting),n.throttled?nf(n.throttled)+" times asked to slow down":"never asked to slow down")+cell("Downloads saved",nf(k.citations+k.reused+k.searches),nf(k.searches)+" searches, "+nf(k.citations+k.reused)+" citations")+cell("Molecules due",w.discovery.on?nf(w.discovery.due):"-",w.discovery.on?"searched every "+w.discovery.everyMinutes+" minutes":"continuous surveillance is off")+'</div>',"Since the server last started. A saved download is never used to prove that a search is complete.");}
 function wlPullsHtml(d){if(!d||!(d.pulls||[]).length)return "";const num=v=>Number(v||0).toLocaleString("en-IN");
-  return d.pulls.map(p=>{const run=p.state==="running",bad=p.state==="failed"||p.molecules.some(m=>m.error),tot=p.molecules.reduce((n,m)=>n+(m.articles||0),0),added=p.molecules.reduce((n,m)=>n+(m.added||0),0),fin=p.molecules.filter(m=>m.stage==="done"||m.stage==="failed").length,pct=p.kind==="auto"?Math.round(100*p.molecules.reduce((n,m)=>n+(m.windows?m.windowsDone/m.windows:0),0)/Math.max(1,p.molecules.length)):Math.round(100*(run?fin:p.total)/Math.max(1,p.total));
+  return d.pulls.map(p=>{const held=p.state==="paused",run=p.state==="running"||held,bad=p.state==="failed"||p.molecules.some(m=>m.error),tot=p.molecules.reduce((n,m)=>n+(m.articles||0),0),added=p.molecules.reduce((n,m)=>n+(m.added||0),0),fin=p.molecules.filter(m=>m.stage==="done"||m.stage==="failed").length,pct=p.kind==="auto"?Math.round(100*p.molecules.reduce((n,m)=>n+(m.windows?m.windowsDone/m.windows:0),0)/Math.max(1,p.molecules.length)):Math.round(100*(run?fin:p.total)/Math.max(1,p.total));
     const who=p.kind==="auto"?"Automatic pull":p.by==="Pull now"?"Pull now":p.by?"Pull by "+p.by:"Manual pull",title=(p.clientName||"No client")+" · "+who;
-    const st=run?badge("Running","blue"):p.state==="failed"?badge("Failed","red"):badge("Finished","green");
+    const st=held?badge("Paused","amber"):run?badge("Running","blue"):p.state==="cancelled"?badge("Cancelled","amber"):p.state==="failed"?badge("Failed","red"):badge("Finished","green");
     const rows=p.molecules.map(m=>'<span><b>'+esc(m.molecule)+'</b></span><span class="sub"'+(m.error?' style="color:var(--red,#c0392b)"':m.note?' style="color:var(--amber,#b26a00)"':'')+'>'+esc(m.error?pmErr(m.error):m.note||wlPullStage(m))+(m.from?' · '+esc(m.from)+' to '+esc(m.to):'')+'</span><span class="n">'+num(m.articles||0)+(m.expected!=null&&m.stage!=="done"?' <span class="sub">of '+num(m.expected)+'</span>':'')+(m.added!=null?' <span class="sub">· '+num(m.added)+' new</span>':'')+'</span>').join("");
     const many=p.molecules.length>8;
-    return '<section class="plv'+(bad?" bad":run?"":" fin")+'" aria-live="polite"><div class="plv-h"><b>'+esc(title)+'</b>'+st+'<span class="sub">'+(p.kind==="auto"?p.molecules.length+" molecule"+(p.molecules.length===1?"":"s"):fin+" of "+p.total+" molecule"+(p.total===1?"":"s")+" done")+(p.startedAt?" · started "+esc(istT(p.startedAt)):"")+'</span><span class="plv-tot">'+num(tot)+' article'+(tot===1?"":"s")+(run?"":" · "+num(added)+" new")+'</span></div>'+
+    return '<section class="plv'+(bad?" bad":run?"":" fin")+'" aria-live="polite"><div class="plv-h"><b>'+esc(title)+'</b>'+st+'<span class="sub">'+(p.kind==="auto"?p.molecules.length+" molecule"+(p.molecules.length===1?"":"s"):fin+" of "+p.total+" molecule"+(p.total===1?"":"s")+" done")+(p.startedAt?" · started "+esc(istT(p.startedAt)):"")+'</span><span class="plv-tot">'+num(tot)+' article'+(tot===1?"":"s")+(run?"":" · "+num(added)+" new")+'</span>'+(run&&p.canControl?pullCtl(p.id,p.state):"")+'</div>'+
       '<div class="plv-bar" role="progressbar" aria-label="'+esc(title)+'" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+pct+'"><i style="width:'+pct+'%"></i></div>'+
       (many?'<details'+(run?' open':'')+'><summary class="sub">Molecules ('+p.molecules.length+')</summary><div class="plv-m">'+rows+'</div></details>':'<div class="plv-m">'+rows+'</div>')+(p.error?'<div class="sub" style="color:var(--red,#c0392b)">'+esc(p.error)+'</div>':'')+'</section>';}).join("");}
 function wlPullsPaint(){const b=$("wlpulls");if(b&&b.__last!==JSON.stringify(wlPulls.data)){b.innerHTML=wlPullsHtml(wlPulls.data);b.__last=JSON.stringify(wlPulls.data);}}
@@ -18248,7 +18428,7 @@ function clientPullHtml(title,sub,def){
     '<div class="wide filtrow"><label class="check"><input type="checkbox" name="humans">&nbsp;Humans</label><label class="check"><input type="checkbox" name="caseReports">&nbsp;Case reports</label><label class="check"><input type="checkbox" name="english">&nbsp;English</label><label class="check"><input type="checkbox" name="noReviews">&nbsp;No reviews</label></div>'+
     '<label class="check wide"><input type="checkbox" name="broad" checked>&nbsp;Broad search, like the PubMed website (finds several times more than the precise title/abstract/MeSH search)</label>'+
     '<label class="check wide"><input type="checkbox" name="pmc">&nbsp;Also search NCBI PubMed Central (full texts: finds drugs named only in the body of a paper)</label>'+
-    '<div class="wide" style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn" data-cppull="1">Pull this client</button><button type="button" class="btn outline" data-cpcompare="1">Compare with PubMed</button></div></form><div id="cpout">'+(cpState.out||"")+'</div>',sub);
+    '<div class="wide" style="display:flex;gap:8px;flex-wrap:wrap;align-items:end">'+(flagOnC("swift_engine")?'<label>How thorough<select id="cpdepth"><option value="swift">Swift: the saved search, checked PMID by PMID</option><option value="deep">Deep: also every other PubMed date and PubMed Central</option><option value="audit">Audit: as Deep, every citation downloaded again</option></select></label>':'')+'<button type="button" class="btn" data-cppull="1">Pull this client</button><button type="button" class="btn outline" data-cpcompare="1">Compare with PubMed</button></div></form><div id="cpout">'+(cpState.out||"")+'</div>',sub);
 }
 // ---- Search & Pull: one place, one engine. Pick what to pull (a client, one molecule, a PMID list, other sources, patient posts); the dates, search style,
 // NCBI sources and filters are shared and kept while you move between them. There is no date-field choice: an article counts if it was created in PubMed or published in the dates.
@@ -18439,7 +18619,7 @@ function spClientHtml(){
   return panel("Saved searches",'<div class="grid"><label>Client<select id="cpclient">'+opts.map(x=>'<option value="'+esc(x[0])+'"'+(x[0]===cpState.client?" selected":"")+'>'+esc(x[1])+' ('+clientMols(x[0]).length+')</option>').join("")+'</select></label>'+
     (mgr?'<div class="wide" id="ssbulkbox">'+(cpState.client&&cpState.client!=="none"?ssBulkHtml(cpState.client,"sp"):"")+'</div>':"")+
     '<div class="wide"><span class="sub">One saved search per molecule. Untick a molecule to leave it out of this pull.</span><div class="sslist" id="cpmols"><div class="sub">Loading the saved searches…</div></div></div>'+
-    '<div class="wide" style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn" data-cppull="1">Pull this client</button><button type="button" class="btn outline" data-cpcompare="1">Compare with PubMed</button></div></div><div id="cpout">'+(cpState.out||"")+'</div>',mgr?"Every ticked molecule runs its saved search for the dates above, one at a time, and each row compares the stored PMIDs with the exact set PubMed returns. Edit a saved search to change what is searched; the change applies to pulls and to the automatic pull from today.":"The molecules of this client that you work on run their saved searches, into your own queue.");
+    '<div class="wide" style="display:flex;gap:8px;flex-wrap:wrap;align-items:end">'+(flagOnC("swift_engine")?'<label>How thorough<select id="cpdepth"><option value="swift">Swift: the saved search, checked PMID by PMID</option><option value="deep">Deep: also every other PubMed date and PubMed Central</option><option value="audit">Audit: as Deep, every citation downloaded again</option></select></label>':'')+'<button type="button" class="btn" data-cppull="1">Pull this client</button><button type="button" class="btn outline" data-cpcompare="1">Compare with PubMed</button></div></div><div id="cpout">'+(cpState.out||"")+'</div>',mgr?"Every ticked molecule runs its saved search for the dates above, "+(flagOnC("swift_engine")?"several side by side":"one at a time")+", and each row compares the stored PMIDs with the exact set PubMed returns. Edit a saved search to change what is searched; the change applies to pulls and to the automatic pull from today.":"The molecules of this client that you work on run their saved searches, into your own queue.");
 }
 function spMoleculeHtml(){
   return panel("Pull one molecule",'<form class="grid" id="molpullform" data-own="1" data-pull="1">'+drugFinderHtml()+'<label>Molecule (INN)<input name="molecule" required placeholder="Filled by the lookup, or type it"></label><label>Other names, optional (brands, salts)<input name="synonyms" placeholder="Zovirax, acyclovir"></label>'+
@@ -18495,7 +18675,7 @@ async function runPullJobs(btn,list,bodyFor,route,done){
       return '<div class="sub" style="color:var(--blue)">'+sh.length+' also found by '+esc(w.join(", "))+' (screened once)'+(once?' · counted here: '+cnt:'')+'</div>';};
     const runIds=rows.filter(x=>x&&x.runId).map(x=>x.runId);
     if(runFor&&cpState.client!==runFor)return;
-    cpState.outFor=runFor;cpState.out='<div class="purgesum" style="margin-top:12px"><b>'+(runName?esc(runName)+': ':'')+fin+' of '+list.length+' molecule'+(list.length===1?"":"s")+' done · '+(idsKnown?ids.size+' unique PMID'+(ids.size===1?"":"s")+' across them · ':'')+tot("retrieved")+' stored per molecule, '+tot("added")+' new this time</b><span class="sub">'+Math.round((Date.now()-started)/1000)+' s'+(late?' · '+late+' not complete: use Retry missing PMIDs':"")+(bad?' · '+bad+' failed: use Try again':"")+'</span>'+(runIds.length?'<span style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap"><button type="button" class="btn outline sm" data-xlsx="'+esc(runIds.join(","))+'">Excel (.xlsx)</button><button type="button" class="btn outline sm" data-recocsv="'+esc(runIds.join(","))+'">Reconciliation (CSV)</button></span>':"")+'</div>'+
+    cpState.outFor=runFor;cpState.out='<div class="purgesum" style="margin-top:12px"><b>'+(runName?esc(runName)+': ':'')+fin+' of '+list.length+' molecule'+(list.length===1?"":"s")+' done · '+(idsKnown?ids.size+' unique PMID'+(ids.size===1?"":"s")+' across them · ':'')+tot("retrieved")+' stored per molecule, '+tot("added")+' new this time</b><span class="sub">'+Math.round((Date.now()-started)/1000)+' s'+(late?' · '+late+' not complete: use Retry missing PMIDs':"")+(bad?' · '+bad+' failed: use Try again':"")+'</span>'+(runIds.length?'<span style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap"><button type="button" class="btn outline sm" data-xlsx="'+esc(runIds.join(","))+'">Excel (.xlsx)</button><button type="button" class="btn outline sm" data-recocsv="'+esc(runIds.join(","))+'">Reconciliation (CSV)</button></span>':"")+(cpState.job?pullCtl(cpState.job.id,cpState.job.state,runIds.length?"":"end"):"")+'</div>'+
     table(["Molecule","PubMed matched","Citation stored","Linked to molecule","Unavailable","New this time","Check",""],list.map((it,i)=>{const x=rows[i];
       if(x)return ['<b>'+esc(x.molecule||it.name)+'</b>'+shareNote(x)+molLine(x)+(x.portfolio?'<div class="sub">'+esc(x.portfolio)+(x.names?' · +'+x.names+' approved name'+(x.names===1?"":"s"):"")+'</div>':"")+(x.modeLabel?'<div class="sub">'+esc(x.modeLabel)+' · '+esc(x.dateBasisLabel||"")+(x.from?' · '+esc(x.from)+' to '+esc(x.to)+' inclusive':' · all dates')+(x.queryVersion?' · query v'+esc(String(x.queryVersion)):"")+'</div>':"")+(x.term?'<details class="sub"><summary>Executed term</summary><code>'+esc(x.term)+'</code>'+(x.translation?'<div><b>PubMed read it as</b> <code>'+esc(x.translation)+'</code></div>':"")+'</details>':"")+(x.pubmedUrl?'<div class="sub"><a href="'+esc(x.pubmedUrl)+'" target="_blank" rel="noopener">Same search on PubMed</a></div>':""),
         x.error?"-":num(x.expected),x.error?"-":num(x.withCitation!=null?x.withCitation:x.retrieved),x.error?"-":num(x.linked),x.error?"-":num(x.unavailable),x.error?"-":String(x.added),
@@ -18507,8 +18687,16 @@ async function runPullJobs(btn,list,bodyFor,route,done){
   const runOne=async i=>{try{let r=await api(route,{...bodyFor(list[i]),background:true});
       while(r.job){await new Promise(ok=>setTimeout(ok,2500));const pj=await api("pull-job",{id:r.job});prog[i]=(pj.progress||[])[0]||null;draw();if(pj.state==="failed")throw new Error(pj.error||"The pull failed.");if(pj.state==="done"){r=pj.payload;break;}}
       rows[i]=r.results[0];}catch(err){rows[i]={molecule:list[i].name,error:err.message};}draw();};
+  // Swift: one job for all molecules that share the same dates and settings; the server takes them side by side, and the page may be closed meanwhile.
+  const runMany=async idx=>{const first=bodyFor(list[idx[0]]),depth=$("cpdepth"),keyOf=x=>encodeURIComponent(x.portfolio||"")+"|"+encodeURIComponent(x.molecule||""),
+      at=x=>{const k=keyOf(x),i=idx.find(j=>list[j].key===k);return i===undefined?idx.find(j=>list[j].name===x.molecule):i;};
+    const take=(pj)=>{(pj.progress||[]).forEach(p=>{const i=at(p);if(i!==undefined)prog[i]=p;});((pj.payload&&pj.payload.results)||pj.results||[]).forEach(x=>{if(!x)return;const i=at(x);if(i!==undefined)rows[i]=x;});};
+    try{const r=await api(route,{...first,molecules:idx.map(i=>list[i].key),background:true,...(depth?{depth:depth.value}:{})});
+      if(!r.job)take({payload:r});else for(;;){await new Promise(ok=>setTimeout(ok,2000));const pj=await api("pull-job",{id:r.job});take(pj);cpState.job=["running","paused"].includes(pj.state)?{id:r.job,state:pj.state}:null;draw();if(pj.state==="failed")throw new Error(pj.error||"The pull failed.");if(pj.state==="done"||pj.state==="cancelled")break;}
+    }catch(err){idx.forEach(i=>{if(!rows[i])rows[i]={molecule:list[i].name,error:err.message};});}cpState.job=null;draw();};
   draw();let next=0;
-  await Promise.all(Array.from({length:1},async()=>{while(next<list.length){await runOne(next++);}}));
+  if(flagOnC("swift_engine")&&route==="pull-client"&&list.length){const groups=new Map();list.forEach((it,i)=>{const b={...bodyFor(it)};delete b.molecules;const k=JSON.stringify(b);if(!groups.has(k))groups.set(k,[]);groups.get(k).push(i);});for(const idx of groups.values())await runMany(idx);}
+  else await Promise.all(Array.from({length:1},async()=>{while(next<list.length){await runOne(next++);}}));
   cpState.retry=async(i,b)=>{if(!list[i])return;b.disabled=true;rows[i]=null;prog[i]=null;draw();await runOne(i);try{await refresh();}catch(_){}};
   cpState.repair=async(runId,i,b)=>{b.disabled=true;b.textContent="Repairing…";try{const r=await api("run-repair",{runId});const a=r.after||{};const x=rows[i];if(x){x.notStored=a.missing;x.unexpected=a.unexpected;x.linked=a.linked;x.withCitation=a.withCitation;x.unavailable=a.unavailable;x.missingSample=a.missingSample;x.unexpectedSample=a.unexpectedSample;x.complete=!a.missing;}draw();message(a.filled?a.filled+" missing PMID"+(a.filled===1?"":"s")+" stored and linked.":"Nothing more could be fetched; see the CSV for reasons.");}catch(err){message(err.message,true);b.disabled=false;b.textContent="Retry missing PMIDs";}};
   try{await refresh();}catch(_){}btn.disabled=false;if(done)done({found:tot("retrieved"),added:tot("added"),failed:rows.filter(x=>x&&x.error).length});

@@ -59,7 +59,8 @@ export class SqliteBucket {
     const db = this.db, cond = options.onlyIf;
     db.exec("BEGIN IMMEDIATE");
     try {
-      const current = this.#row(String(key));
+      // Only the audit log needs the bytes already stored; for everything else the version tag is enough (reading the whole state back on each save was slow).
+      const current = String(key).startsWith("audit2/") ? this.#row(String(key)) : this.db.prepare("SELECT etag FROM objects WHERE key = ?").get(String(key));
       if (cond?.etagMatches && current?.etag !== cond.etagMatches) { db.exec("ROLLBACK"); return null; }
       if (cond?.etagDoesNotMatch === "*" && current) { db.exec("ROLLBACK"); return null; }
       if (cond?.etagDoesNotMatch && cond.etagDoesNotMatch !== "*" && current?.etag === cond.etagDoesNotMatch) { db.exec("ROLLBACK"); return null; }
@@ -73,7 +74,7 @@ export class SqliteBucket {
       db.prepare("INSERT INTO objects (key, etag, size, content_type, data, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET etag = excluded.etag, size = excluded.size, content_type = excluded.content_type, data = excluded.data, updated_at = excluded.updated_at")
         .run(String(key), etag, data.length, options.httpMetadata?.contentType || null, data, at);
       if (key === STATE_KEY) {
-        this.#addVersion(data, { etag, at, note: options.note || null });
+        this.#addVersion(data, { etag, at, note: options.note || null, split: this.#given(value, options.parts) });
         this.#convertLegacy(CONVERT_PER_WRITE);
       }
       db.exec("COMMIT");
@@ -92,9 +93,13 @@ export class SqliteBucket {
   #manifest(version) { const r = this.db.prepare("SELECT raw, parts FROM state_versions WHERE version = ?").get(version); return r ? { raw: Boolean(r.raw), parts: JSON.parse(r.parts) } : null; }
   #blob(hash) { const r = this.db.prepare("SELECT data FROM state_blobs WHERE hash = ?").get(hash); if (!r) throw new Error("State history is missing a stored part (" + hash.slice(0, 12) + ")."); return Buffer.from(r.data).toString("utf8"); }
   #build(m) { return Buffer.from(m.raw ? this.#blob(m.parts[0][1]) : "{" + m.parts.map(([k, h]) => JSON.stringify(k) + ":" + this.#blob(h)).join(",") + "}"); }
+  // The parts a writer hands over with the document are used only when they rebuild exactly that document; otherwise it is split here as before.
+  #given(value, parts) { return Array.isArray(parts) && typeof value === "string" && joinState(parts) === value ? parts : null; }
+  // Most parts do not change between two saves. Their text is compared with the last one seen, and only a changed part is hashed again.
+  #hashOf(k, text) { const last = this.lastParts ||= new Map(), was = last.get(k); if (was && was.text === text) return was.hash; const hash = sha(text); last.set(k, { text, hash }); return hash; }
   // Stores one version as a manifest. Runs inside the caller's transaction. Returns the version number.
-  #addVersion(data, { etag, at, note, version = null, previous = undefined }) {
-    const db = this.db, split = splitState(data), parts = split || [["", data.toString("utf8")]], manifest = [];
+  #addVersion(data, { etag, at, note, version = null, previous = undefined, split: given = null }) {
+    const db = this.db, split = given || splitState(data), parts = split || [["", data.toString("utf8")]], manifest = [];
     // The previous version, for the list of what changed: the newest manifest, or else the newest full copy from an earlier release.
     const prev = previous !== undefined ? previous : (() => {
       const r = db.prepare("SELECT version FROM state_versions ORDER BY version DESC LIMIT 1").get(), l = db.prepare("SELECT version, data FROM state_history ORDER BY version DESC LIMIT 1").get();
@@ -103,7 +108,7 @@ export class SqliteBucket {
     const known = new Map((prev && !prev.raw ? prev.parts : []).map(([k, h]) => [k, h]));
     // A part unchanged since the previous manifest is already stored (that manifest references it); every other part is offered to the content-addressed table.
     const insert = db.prepare("INSERT OR IGNORE INTO state_blobs (hash, data) VALUES (?, ?)"), stored = prev && !prev.legacy ? known : new Map();
-    for (const [k, text] of parts) { const h = sha(text); if (stored.get(k) !== h) insert.run(h, Buffer.from(text)); manifest.push([k, h]); }
+    for (const [k, text] of parts) { const h = this.#hashOf(k, text); if (stored.get(k) !== h) insert.run(h, Buffer.from(text)); manifest.push([k, h]); }
     const changed = !split || !prev || prev.raw ? (split ? manifest.map(([k]) => k) : ["(whole document)"])
       : [...new Set([...manifest.filter(([k, h]) => known.get(k) !== h).map(([k]) => k), ...[...known.keys()].filter(k => !manifest.some(([n]) => n === k))])];
     const v = version ?? this.#maxVersion() + 1;
@@ -202,13 +207,14 @@ export class SqliteBucket {
   }
 }
 
+export const joinState = parts => "{" + parts.map(([k, t]) => JSON.stringify(k) + ":" + t).join(",") + "}";
 // Splits a state document into [name, JSON text] per top-level key, only when the parts rebuild the exact same bytes (compact JSON.stringify output).
 export function splitState(data) {
   const text = Buffer.isBuffer(data) ? data.toString("utf8") : String(data);
   let obj; try { obj = JSON.parse(text); } catch { return null; }
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
   const parts = Object.keys(obj).map(k => [k, JSON.stringify(obj[k])]);
-  return "{" + parts.map(([k, t]) => JSON.stringify(k) + ":" + t).join(",") + "}" === text ? parts : null;
+  return joinState(parts) === text ? parts : null;
 }
 
 // Restores a backup file over a database path after checking its checksum. The previous database is kept beside it, so a restore can be undone.
