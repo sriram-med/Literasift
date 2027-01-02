@@ -104,3 +104,18 @@ Left as they are, on purpose: the pull's own search (callers split it), the Safe
 **Measured (simulated PubMed, `node scripts/bench/complete-sets-bench.mjs`):** 800 records: 500 found before, 800 now, still 1 request. 12,000 records: 9,999 before, 12,000 now, 28 requests (about 9 s at 3 a second, 3 s with an NCBI key). 40,000 records: 9,999 before, 40,000 now, 45 requests. Not measured against real PubMed: this container cannot reach it.
 
 No data changes and no new setting: it applies with or without `swift_engine`. To go back, revert the merge commit.
+
+## Server restart drill (2 January 2027)
+Measured on the real server (`server/index.mjs`) with a slow fake PubMed (150 ms a request, no outside network): a 20-molecule background pull of 800 articles, the server killed with `kill -9` after 6 molecules, then started again. Run it again with `bash scripts/restart-drill/run.sh`.
+
+| | Before | Now |
+|---|---|---|
+| Pull picked up again | about 2 minutes after the start (first full scheduled run) | about 20 seconds after the start |
+| Pull finished | about 2 min 15 s after the start | about 45 to 50 s after the start |
+| Page while it waits | 0 of 20 molecules done | the 6 finished molecules shown as finished |
+| Paused before the restart, then resumed | waited for the scheduler's next look (up to 5 minutes) | picked up at once |
+| Stored PMIDs at the end | 800 of 800, one assignment each | same |
+
+What changed: the host records when it started (`BOOT_AT`) and, 20 seconds after starting, asks the app to pick up pulls (`/api/scheduled` with `resume:true`). A pull whose last report is older than the server process is known to have been cut off, so it does not have to wait two minutes of silence first. A paused pull stays paused after a restart. Tests: `test/swift-restart.test.mjs`.
+
+Still as before: a search window that was mid-way when the server died keeps its claim for about 3 minutes, then the next scheduled run finishes it. Until then Background tasks lists it under windows still to finish. The resumed pull searches that molecule again in a new run, so no article is missing and none is assigned twice, but those few PubMed requests are made twice.
